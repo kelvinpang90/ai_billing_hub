@@ -7,10 +7,11 @@
 | **修订** | 2026-09-10 勘误：nonce 过期改为「请求 timestamp + 5 分钟」；主密钥文件属主按容器运行 UID；撤回「表结构不变」并列出出站 webhook schema 待定项；补 runbook 公私边界（PR #6） |
 | **修订** | 2026-09-25 补完：出站 webhook 密钥 schema 选定方案 i（新建 `project_webhook_secrets`），见第 4a 节（PR #119） |
 | **修订** | 2026-09-28 补完：第 4a 节「随发送 webhook 的代码一起做」拆成两步 —— 密钥表、管理端操作与签名库先做（设计闸门 #135 已批准 v1，实现登记为 AIH-TASK-019），投递随 Phase 3 的状态 webhook 投递设计闸门。决策人 2026-09-28 同意 |
+| **修订** | 2026-11-30 拆分：原文捆了四个决策，第 4a 节（签名密钥轮换）拆到 [ADR-0019](ADR-0019-signing-key-rotation.md)，第 5 节与「重放保护在哪个时刻起作用」拆到 [ADR-0020](ADR-0020-replay-protection-store.md)，第 3 节与第 6 节拆到 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)；正文原样迁走、决策未变，原节号保留为指向新 ADR 的一行，代码与文档里「ADR-0004 第 N 节」的引用照旧有效。收口条件随正文分到各 ADR |
 | **决策人** | Kelvin Peng |
 | **来源** | spec §36、§74.4、§96、§98.1 已定原则；本 ADR 定具体机制 |
-| **影响** | `integration_credentials` / `projects` 表（出站 webhook 密钥可能新增 `project_webhook_secrets`，见第 4a 节）、Phase 0 密钥方案、Phase 2/3 验签实现 |
-| **相关** | `REQ-AUTH-001`、[TODO.md](../TODO.md) 的 D4 与 R4（R4 所在的 P-2 2026-09-30 起在 [归档](../archive/TODO_RECORDS_2026-09-30.md)） |
+| **影响** | `integration_credentials` / `projects` / `project_webhook_secrets` 的加密列、Phase 0 密钥方案、Phase 2/3 验签实现 |
+| **相关** | `REQ-AUTH-001`、[TODO.md](../TODO.md) 的 D4；拆出的 [ADR-0019](ADR-0019-signing-key-rotation.md)、[ADR-0020](ADR-0020-replay-protection-store.md)、[ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md) |
 
 ---
 
@@ -35,7 +36,7 @@ v1.1 已修正，§36 现在明确要求**认证式可逆加密**，并写死「
 
 `integration_credentials` 已有 `encrypted_secret` 与 `key_version`（§74.4），`projects` 有 `encrypted_webhook_secret` 与 `webhook_key_version`（§76）。
 
-⚠️ 早期草稿在此写「表结构不因本 ADR 而变」——**这句不成立**：入站凭据的轮换重叠期现有结构支持，但出站 webhook 密钥的重叠期需要一处暂存，现有单槽结构放不下。详见第 4a 节。
+⚠️ 早期草稿在此写「表结构不因本 ADR 而变」——**这句不成立**：入站凭据的轮换重叠期现有结构支持，但出站 webhook 密钥的重叠期需要一处暂存，现有单槽结构放不下。详见第 4a 节（现在 [ADR-0019](ADR-0019-signing-key-rotation.md)）。
 
 ---
 
@@ -85,15 +86,11 @@ Docker Compose 的 `file:` 型 secret 走 **bind mount**，`uid` / `gid` / `mode
 
 - compose 文件里**只写路径不写值**
 - 不进仓库、不进镜像
-- ⚠️ **路径与文件名本身也不写进本仓库**（仓库是公开的，见 [ADR-0001](ADR-0001-repository-visibility.md)），只写在私有附录里（边界见第 6 节）
+- ⚠️ **路径与文件名本身也不写进本仓库**（仓库是公开的，见 [ADR-0001](ADR-0001-repository-visibility.md)），只写在私有附录里（边界见第 6 节，现在 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)）
 
-### 3. 备份：与数据库备份**分开存放，两套访问控制**
+### 3. 备份：与数据库备份分开存放，两套访问控制
 
-> **主密钥若与加密后的数据库躺在同一个备份里，加密等于没做。** 一次泄露两样全丢。
-
-- 数据库备份 → §98.1 的加密异地存储
-- 主密钥 → 另一处、另一套凭据，外加一份离线副本
-- **两者的访问权限不得由同一个凭据打开**
+2026-11-30 拆到 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md) 决策第 1 条，内容未变。
 
 ### 4. 轮换 —— 两种「版本」必须分开，不能混
 
@@ -104,51 +101,9 @@ Docker Compose 的 `file:` 型 secret 走 **bind mount**，`uid` / `gid` / `mode
 | **签名密钥版本** | `key_version` / `webhook_key_version`（§36、§37、§74.4） | **可见**，随 `X-Acuven-Key-Version` 请求头传 | HMAC 密钥**明文本身**换了 |
 | **加密封装版本** | 加密层内部元数据，不在上表字段里 | **不可见** | 只是密文的包裹方式换了，明文没变 |
 
-#### 4a. 签名密钥轮换 —— **入站与出站不是一回事**
+#### 4a. 签名密钥轮换 —— 入站与出站不是一回事
 
-⚠️ 早期草稿用一套流程覆盖两者，但**谁在验签**不同，重叠期落在谁身上也不同（Codex 审查发现，2026-09-10）。
-
-##### 入站：集成凭据（`integration_credentials`，平台验签）
-
-平台是验签方，所以重叠期由**平台**承担：同时接受旧、新两个 `key_version`。
-
-```text
-1. 新增一行凭据，分配新 key_version，与旧行并存
-2. 【重叠期开始】平台同时接受两个版本的签名
-3. 应用后端切换到新密钥（改配置，重启）
-4. 监控旧行的 last_used_at，确认不再有旧签名到达
-5. 【重叠期结束】旧行置 revoked，此后一律拒绝（§36）
-```
-
-✅ **现有表结构支持**：§74.4 的 `integration_credentials` 是**一凭据一行**，且已有 `key_version` / `status` / `valid_from` / `valid_until` / `last_used_at` / `revoked_at`，多行并存天然可行。
-
-##### 出站：Webhook 签名密钥（`projects`，平台签名、应用后端验签）
-
-平台是**签名方**，任一时刻只用一把密钥；验签的是应用后端，**重叠期落在后端那边**。
-
-```text
-1. 生成新 webhook secret，先送达应用后端
-2. 【重叠期开始】应用后端同时接受旧、新两个 webhook_key_version
-3. 平台切换到新密钥签名（原子切换，不需要并存）
-4. 确认新签名被接受后，通知后端停止接受旧版本
-```
-
-⚠️ **现有表结构不完全支持**：§76 的 `projects` 只有**一组** `encrypted_webhook_secret` + `webhook_key_version`，没有 `last_used_at`、没有 revoked 状态、**也没有暂存「下一把密钥」的位置**。第 1 步（先送达再切换）在当前 schema 上无处安放。
-
-因此**本 ADR 修正一处早先的说法**：并非「表结构完全不变」。Phase 1 实现凭据管理时必须二选一：
-
-- **方案 i（推荐）**：新建 `project_webhook_secrets` 表，结构对齐 `integration_credentials`（多行、带版本与状态）。与入站语义统一，将来支持多下游也不用再改
-- **方案 ii**：`projects` 加一组暂存列（`next_encrypted_webhook_secret` / `next_webhook_key_version`）。改动小，但只能暂存一把，且语义与入站不一致
-
-选定后按 [README](README.md) 的「修订规则」补完本节（属**补完待定项**，需在文件头追加一行修订记录），并在 Phase 1 的设计闸门里体现。
-
-**已选定（2026-09-25，Kelvin Peng）：方案 i**，新建 `project_webhook_secrets` 表，结构对齐 `integration_credentials`（多行、签名版本与主密钥版本分列、状态、`valid_from` / `valid_until`）。入站凭据的设计闸门 #118 已按此预留（该设计 §1「明确不做」与 §10）；出站 webhook 密钥表本身的实现**另过设计闸门**，随发送 webhook 的代码一起做。
-
-##### 两者共同的约束
-
-- 重叠期长度必须配置化并写进 runbook，**不得硬编码**
-- 重叠期结束前必须确认旧版本已无流量，否则会出现全量验签失败
-- §37 已明确签名时间戳是**本次发送时刻**、每次重试重新生成，所以 outbox 积压不需要额外延长重叠期
+2026-11-30 拆到 [ADR-0019](ADR-0019-signing-key-rotation.md)，内容未变：入站由平台承担重叠期，出站由应用后端承担；出站密钥选定方案 i，新建 `project_webhook_secrets`。
 
 #### 4b. 加密封装轮换（换 DEK 或换主密钥）
 
@@ -161,53 +116,9 @@ Docker Compose 的 `file:` 型 secret 走 **bind mount**，`uid` / `gid` / `mode
 
 > **绝不要因为重新加密而递增 `key_version`。** 那会让客户端以为签名密钥换了，触发一次没有必要的、且没有对应新明文密钥的轮换。
 
-### 5. 重放保护存储：Redis，**过期时刻 = 请求 timestamp + 5 分钟**
+### 5. 重放保护存储：Redis，过期时刻 = 请求 timestamp + 5 分钟
 
-⚠️ 早期草稿写的「TTL = 6 分钟」**是错的**，会留下约 4 分钟的重放窗口。推导：
-
-```text
-签名时间窗是 ±5 分钟，所以带「未来 5 分钟」时间戳的请求也会被接受。
-
-T+0    请求首次到达，其 timestamp = T+5（未来 5 分钟，合法）
-       → 记下 nonce，若 TTL = 6 分钟，则 T+6 过期
-T+6    nonce 已过期
-       → 但该请求的时间戳有效期是 timestamp ± 5 分钟 = 到 T+10 才失效
-T+6 ~ T+10   两道防线同时失效，重放通过  ← 洞
-```
-
-**正确做法：nonce 的过期时刻按请求自己的 timestamp 算，而不是「记录时刻 + 固定 TTL」。**
-
-```text
-nonce 过期时刻 = 请求 timestamp + 时间窗（5 分钟）
-```
-
-这样精确覆盖该请求的整个有效期，不多不少。
-
-若实现上必须用固定 TTL，则 **TTL ≥ 2 × 时间窗 = 10 分钟**（取 11 分钟留余量），因为最坏情况下一个请求从首次出现到彻底失效跨度是两个窗口。
-
-#### 存储按端点分两类（2026-09-10 定，采纳部分审查意见）
-
-§37 要求「不得把 Redis 硬编码为唯一重放存储，持久化选择必须扛得住要求的故障模型」。分析结果是**分两类处理**，不是一刀切：
-
-| 端点 | 改钱？ | 已有的**永久**防护 | nonce 存储 |
-| --- | --- | --- | --- |
-| `POST /integration/usage-events` | 是 | `usage_events.event_id` UNIQUE（永久，无 TTL） | Redis |
-| `POST /integration/usage-events/batch` | 是 | 同上，逐条生效 | Redis |
-| `GET /integration/effective-status` | 否 | 只读，重放无害 | Redis |
-| `GET /integration/health` | 否 | 只读，重放无害 | Redis |
-| **`POST` 支付 Webhook（§91）** | 是 | `(gateway, gateway_event_id)` UNIQUE | **数据库（持久）** |
-
-**为什么支付 Webhook 落库**：它是**唯一真正来自外部**的入站端点——由支付网关打进来，不是 Acuven 自己的机器。量小（每笔充值一次），写库的代价可以忽略，换来重启不丢的重放防护。
-
-**为什么其余四个用 Redis 就够**：
-
-- 前两个已经有**永久、无 TTL 的持久化重放防护**——`event_id` 唯一约束。Redis 丢了，重复的用量事件照样被数据库挡住，至多产生一次财务效果（Invariant 11）
-- 后两个不改任何状态，重放本身无害
-- §37 原文要求的是把重放保护**与**领域幂等**结合**（combine），不是要求两层各自独立达标
-
-**这是一次显式的风险接受**：Redis 重启或被清空后，上述四个端点在一个时间窗内失去 nonce 层保护。财务上无缺口，但认证层的纵深确实短暂降级。若将来这四个端点中出现**没有领域幂等键**的写操作，本决定必须重新评估。
-
-> 审查方（Codex）主张五个端点全部落库。分歧点在于「领域幂等能否折抵认证层要求」。决策人裁定采用上面的分类方案，理由与代价如上。记录见 [REVIEW-LOG.md](../REVIEW-LOG.md)。
+2026-11-30 拆到 [ADR-0020](ADR-0020-replay-protection-store.md)，内容未变：过期时刻按请求自己的 timestamp 算；支付 Webhook 的 nonce 落库，其余四个端点走 Redis。
 
 ---
 
@@ -244,71 +155,17 @@ nonce 过期时刻 = 请求 timestamp + 时间窗（5 分钟）
 
 管理员为新 project 建凭据 → 生成 secret → 加密入库 → 只在创建那一刻返回一次明文，之后永不再返回（§36）。
 
-> ⚠️ §98.1 要求的「加密的异地备份」用的是**另一把钥匙**，管的是备份文件本身。和主密钥是两回事，**不得共用同一把**——否则备份泄露等于两样一起丢。
+> ⚠️ §98.1 要求的「加密的异地备份」用的是**另一把钥匙**，管的是备份文件本身。和主密钥是两回事，**不得共用同一把**——见 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)。
 
 ### 重放保护在哪个时刻起作用
 
-**位置**：平台的 API 入口，对每个带签名的请求检查「这个 `X-Acuven-Request-Id` 见过没有」。
-
-**为什么光有签名不够**：重放是把同一份字节原样再发一次——字节没变，**签名当然还是有效的**。签名证明「这是谁发的、没被篡改」，证明不了「这是个新请求」。
-
-时间线：
-
-```text
-10:00:00  worker 发请求  Request-Id=req_abc  Timestamp=10:00:00
-10:00:01  平台：签名有效 → 查 Redis 无 req_abc
-          → 记下 req_abc，过期时刻 = Timestamp + 5 分钟 = 10:05:00
-          → 正常处理
-
-10:00:30  同一份字节被原样重发
-10:00:31  平台：签名【仍然有效】——字节没变，签名当然还对
-          → 查 Redis → req_abc 已存在 → 拒绝
-
-10:07:00  同一份字节又被重发
-10:07:01  平台：Timestamp 10:00:00 已超出 ±5 分钟窗口
-          → 直接拒绝，连 Redis 都不用查
-```
-
-**nonce 的过期时刻必须跟着请求自己的 timestamp 走**，两道防线才严丝合缝：nonce 一过期，时间戳检查正好接上。
-
-⚠️ 用「记录时刻 + 固定 TTL」会错，因为时间窗是 **±**5 分钟——带未来时间戳的请求，其有效期会超出 nonce 的存活期。详见上面第 5 节的推导。
-
-**谁会重放**（按现实程度排）：
-
-1. **最常见的不是攻击，是 bug** —— outbox 重试逻辑写错，同一份请求发了 10 次
-2. 内部日志或反向代理记下了完整请求体，后来被翻出来重发
-3. Acuven 自己某台机器被拿下
-4. 网络中间人抓包 —— 生产是 HTTPS，这条基本被 TLS 挡住
-
-**为什么 Redis 够用**：两端都是 Acuven 自己的机器、走 HTTPS（§2.1），威胁本就低；而且真被重放，**财务上也没事**——
-
-- 重放用量事件 → `event_id` 全局唯一约束挡住，至多一次财务效果（Invariant 11）
-- 重放支付回调 → `(gateway, gateway_event_id)` 唯一挡住，不会重复入账（§74.7）
-
-所以 §37 才要求「财务性请求必须把重放保护**和**领域幂等结合」：**幂等是安全网，重放保护是纵深防御的第二层。** Redis 丢失只让第二层临时失效，不会捅出财务窟窿。
-
-> 失效时长的准确说法是**最长约 10 分钟**，不是 5 分钟：时间窗是 ±5 分钟，一个带未来时间戳的请求从首次出现到彻底失效跨两个窗口（推导见第 5 节）。早期草稿写「5 分钟」是同一处 ± 疏忽的连带错误。
-
-> 唯一真正来自外部的入口是支付 Webhook（§91，由网关打进来）。**该入口的 nonce 落数据库**（见第 5 节），且**选定网关时需额外确认其回调是否自带幂等标识**——并入 [TODO.md](../TODO.md) 的 D6 选型评估。
+2026-11-30 拆到 [ADR-0020](ADR-0020-replay-protection-store.md)，内容未变。
 
 ---
 
 ## 6. runbook 的公私边界
 
-spec §136 要求**仓库内**的 `docs/runbook.md` 覆盖 `encryption master-key recovery`；[ADR-0001](ADR-0001-repository-visibility.md) 又规定敏感细节不得进公开仓库。早期草稿只写了「不进本仓库」，没定义两者怎么共存（Codex 审查发现，2026-09-10）。边界定义如下：
-
-| 放哪 | 写什么 | 举例 |
-| --- | --- | --- |
-| **`docs/runbook.md`**（本仓库，公开） | **流程**：步骤顺序、判断点、前置条件、验证方法、找谁 | 「确认主密钥备份可读 → 恢复到临时位置 → 验证能解密一条已知凭据 → 重启 API → 抽查一条验签」 |
-| **私有附录**（仓库外，受控） | **具体值**：主机路径、文件名、备份存储位置、访问凭据、联系人 | 实际路径、实际桶名、谁持有访问权 |
-
-规则：
-
-- `docs/runbook.md` 用**占位符**指代具体值，并注明「实际值见私有附录 §master-key」
-- 私有附录的**存放位置本身**也不写进仓库
-- 判断标准：**一个拿到公开仓库的人，应该能看懂流程，但拿不到任何一个能用于访问的具体值**
-
-这样 spec §136 的「仓库内覆盖」与 ADR-0001 的公开约束同时满足。
+2026-11-30 拆到 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md) 决策第 2 条，内容未变。
 
 ---
 
@@ -344,21 +201,15 @@ spec §136 要求**仓库内**的 `docs/runbook.md` 覆盖 `encryption master-ke
 ### 负面 —— 已知代价
 
 - **主密钥的保管完全是自建流程**，没有托管服务兜底。流程写不清楚就是最大的单点风险
-- **主密钥丢失 = 所有 secret 不可恢复。** 不是「数据丢了」，而是所有集成凭据与 webhook 签名密钥全部作废，**每个 Integrated Application Backend 都要重新配置**
-- 因此 §98.1 的季度恢复演练**必须真的演练主密钥恢复**，否则备份等于从未验证过；§136 的 runbook 已列「encryption master-key recovery」
-- 密钥管理相关的主机路径、文件名等细节不得写进本仓库，运维文档要分两处存放，维护成本上升
+- **主密钥丢失 = 所有 secret 不可恢复**，每个 Integrated Application Backend 都要重新配置；由此而来的备份、季度演练与 runbook 两处存放的代价见 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)
 
 ## 收口条件
 
 - [x] 加密机制选定：应用层信封加密（A）
 - [x] 主密钥注入方式选定：Docker Compose `secrets:`（file 源）
-- [x] 备份与访问控制策略选定：与数据库备份分离
-- [x] 重放存储与过期策略选定：支付 Webhook 落库，其余走 Redis；过期时刻 = 请求 timestamp + 5 分钟（R4 关闭）
-- [ ] Phase 0 的「备份、恢复、加密密钥方案设计」验收通过
+- [ ] Phase 0 的「备份、恢复、加密密钥方案设计」验收通过（备份与恢复那一半的决策在 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)）
 - [x] Phase 0 确定 API / Celery 容器的运行 UID —— `10001`，见第 2 节（T0.6，2026-09-12）
 - [x] 宿主机主密钥文件属主设为 `10001`、权限 `0400`（**不得为读密钥把容器改回 root**）—— 要有生产主机才做得了，归 T0.9。2026-09-15 在生产 VPS 核对：`master.key` 为 `10001:10001 400`，api / celery-worker / celery-beat 以 uid `10001` 运行
-- [x] Phase 1 前选定出站 webhook 密钥的 schema（方案 i / ii），更新第 4a 节并走设计闸门 —— 2026-09-25 已选定方案 i、第 4a 节已补完；设计闸门 #135 于 2026-09-27 批准 v1，AIH-TASK-019 实现（2026-11-16 勾选）
-- [ ] `docs/runbook.md` 写入主密钥恢复**流程**（脱敏），私有附录写入具体值，边界按第 6 节
-- [ ] 季度恢复演练含主密钥恢复
 - [ ] 密钥泄露测试（§113 的 secret-leak tests）覆盖日志、审计、API 响应、异常栈四条路径
-- [ ] D6 选型时确认支付网关回调的幂等标识
+
+拆出去的收口条件：备份分离、runbook 流程、季度演练见 [ADR-0021](ADR-0021-master-key-backup-and-runbook-boundary.md)；出站 webhook 密钥 schema 见 [ADR-0019](ADR-0019-signing-key-rotation.md)；重放存储与 D6 网关幂等标识见 [ADR-0020](ADR-0020-replay-protection-store.md)。

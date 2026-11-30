@@ -491,7 +491,7 @@ Phase 全做完还不能上，以下五条必须全过：
 
 - [ ] 准入查询的瞬态空结果：`gh pr checks --watch` 刚返回时立刻跑 `codex-review.ps1`，`gh pr checks --json` 曾报「no checks reported」（复制延迟），几秒后正常。现在是 fail-closed（退出 2），但紧跟 CI 跑审查是最常见的用法。给这一种报错加有界重试（只读查询，≤3 次），**不是本轮顺手修的范围**，另开 PR
 - [ ] `.ps1` 文件 UTF-8 BOM 检查（Codex 建议时看的是无 `.ps1` 的分支才暂缓；现在 main 上有三个）
-- [ ] `ADR-0004`（355 行，是其余 ADR 的 3–4 倍）实为四个决策捆在一起：凭据加密 + 密钥轮换流程 + 备份恢复 + 未决的出站 webhook 密钥 schema。最后一项本来就要走设计闸门、本来就要写新 ADR，可借机拆分。**未做**
+- [x] `ADR-0004`（355 行，是其余 ADR 的 3–4 倍）实为四个决策捆在一起：凭据加密 + 密钥轮换流程 + 备份恢复 + 未决的出站 webhook 密钥 schema。最后一项本来就要走设计闸门、本来就要写新 ADR，可借机拆分。2026-11-30 已拆：出站 webhook 密钥 schema 早在 2026-09-25 原地补完，不再是待定项，于是按实际内容拆成签名密钥轮换（[ADR-0019](adr/ADR-0019-signing-key-rotation.md)）、重放保护存储（[ADR-0020](adr/ADR-0020-replay-protection-store.md)）、主密钥备份与 runbook 公私边界（[ADR-0021](adr/ADR-0021-master-key-backup-and-runbook-boundary.md)），ADR-0004 留加密机制、主密钥注入与加密封装轮换。决策都没变，原节号保留为指向新 ADR 的一行，代码里「ADR-0004 第 N 节」的引用不用改；ADR 修订规则补了「拆分」一种
 
 ### 来自「AIH-TASK-005 的前置：MySQL 允许应用账号建触发器（2026-09-19）」
 
