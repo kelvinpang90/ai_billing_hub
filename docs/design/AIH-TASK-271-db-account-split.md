@@ -1,10 +1,10 @@
-# AIH-TASK-271..273 设计：数据库账号拆分——运行账号只有 DML，迁移账号单独用于部署（已批准 v2）
+# AIH-TASK-271..273 设计：数据库账号拆分——运行账号只有 DML，迁移账号单独用于部署（已批准 v3）
 
-> **来源**：设计闸门 Issue #881。本文件是 `APPROVED: design v2` 那一版正文的**逐字副本**（送审时状态行为 `READY_FOR_REVIEW`）。审查：v1、v2 都由 Claude Code 审查（Kelvin 2026-11-23 定以后一律由 Claude Code 审查）。v1 批准时有两条建议（缺键时备份 cron 一起失败、同一主机换库名恢复要收回旧库授权）；登记预审又对 AIH-TASK-273 报了两条设计缺陷（迁移账号在新库上没有授权、应急退回的失败点与 §2 不一致）。v2 把这四处并进正文，见 §12。
+> **来源**：设计闸门 Issue #881。本文件是 `APPROVED: design v3` 那一版正文的**逐字副本**（送审时状态行为 `READY_FOR_REVIEW`）。审查：v1、v2、v3 都由 Claude Code 审查（Kelvin 2026-11-23 定以后一律由 Claude Code 审查），三版都没有阻断项。v1 → v2 并入了 v1 审查的两条建议，以及登记预审对 AIH-TASK-273 报的两条设计缺陷；v2 → v3 并入了登记预审再报的两条（季度演练没有东西建运行账号；轮换没有逐字语句），轮换改为换名轮换。见 §12。
 > 放进仓库，是因为 OpenClaw Worker 在沙箱里不联网、读不到 GitHub Issue。
-> **实现以本文件为准**；与 Issue 不一致时，以 Issue #881 上被批准的 v2 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
+> **实现以本文件为准**；与 Issue 不一致时，以 Issue #881 上被批准的 v3 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
 
-状态：`READY_FOR_REVIEW` · 设计版本：`v2` · 目标 PR：待开（登记 PR 在本设计批准后开）
+状态：`READY_FOR_REVIEW` · 设计版本：`v3` · 目标 PR：待开（登记 PR 在本设计批准后开）
 负责人：Claude
 对应需求：`docs/TODO.md`「后续计划」的「数据库账号权限拆分，迁移账号与运行账号分开（运维，管理员执行）」；它是以下设计与文档里一直挂着的残余风险：设计闸门 #88 v6（`docs/design/AIH-TASK-005-wallet-ledger.md` §1「明确不做」、§9 第 2、3 行、§10 残余风险）、#200（`docs/design/AIH-TASK-045-lock-tables-no-update.md` §6）、`docs/database-schema.md` 第 225、477–478、1485、1809 行、`docs/data-governance.md` 第 425 行，以及迁移 0006、0010、0013–0018、0022 等文件头。Kelvin 2026-12-06 同意登记，生产上的建号与切换由 Claude 直接在 VPS 上做
 
@@ -34,7 +34,7 @@
 - 不按表细分运行账号的权限（例如对账本表不给 UPDATE / DELETE）。DML 路径已由触发器覆盖；表级授权的代价见 §9 第 3 行。
 - 不改备份、binlog 推送、恢复、恢复演练、`restore-verify`：它们本来就用 root（`deploy/backup.sh:111`、`binlog_ship.sh:136`、`restore.sh:82`、`restore_drill.sh:74`、`app/cli.py:186`）。
 - 不收紧迁移账号 `billing` 与 root：它们仍有 DDL。本设计要防的是常驻运行进程，不是拿到宿主机 `.env` 的人（§6）。
-- 不做运行账号口令的自动轮换。轮换步骤写进 runbook（AIH-TASK-273）。
+- 不做运行账号口令的自动轮换，也不用 `ALTER USER` 改口令。轮换改用「换一个新的运行账号名」（§6），步骤写进 runbook（AIH-TASK-273）。
 - 不改压测脚本：它们本来就用调用者给的 `--database-url`（`docs/perf-baseline.md:199-202` 用 root）。
 - CI 的整套后端测试仍以 root 连库（`.github/workflows/ci.yml:131`），不改。权限问题由本设计新增的专门用例覆盖（§7）。
 
@@ -140,7 +140,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 - 并发：`deploy.sh` 持主机级部署锁（`deploy.sh:278-284` 的 flock，AIH-TASK-226），同一时间只有一个部署在跑。即使两个 `db-runtime-account` 同时跑，`IF NOT EXISTS` 与可重复的 `GRANT` 也不会产生不同结果。
 - 数据库负责的唯一性：`mysql.user` 的 (user, host) 主键。
 - 幂等键：(用户名, `%`)。
-- 相同 ID、不同载荷：账号已存在但口令不同 → 不改口令，第 5 步登录失败、部署停下（§5）。不自动 `ALTER USER`，理由：改口令的瞬间，正在跑的旧版本容器的新连接会全部失败；轮换要按 runbook 人工安排。
+- 相同 ID、不同载荷：账号已存在但口令不同 → 不改口令，第 5 步登录失败、部署停下（§5）。不自动 `ALTER USER`，理由：改口令的瞬间，正在跑的旧版本容器的新连接会全部失败。处理方式是 §6 的「换名轮换」：`.env` 里的口令留着，把运行账号名换成一个新名字再部署，不需要知道、也不去改旧账号的口令。
 - 重试：不在命令内重试。部署失败后由人重跑 `deploy.sh`，与现在一致。
 
 ## 5. 失败与恢复矩阵
@@ -151,7 +151,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | 口令或名字不合规（校验失败） | `db-runtime-account` 退出码 2，部署 die | 没连库，旧版本照跑 | 改 `.env` 后重跑 | `.env` | 同上 |
 | root 登录失败 / mysql 不可达 | 退出码 1，部署 die | 旧版本照跑 | 查明原因后重跑（按 CLAUDE.md 高风险操作规则，只试一次） | — | 同上 |
 | 授权不恰好（多或少） | 退出码 1，列出差异，部署 die | 账号保持原状，旧版本照跑 | 人工 `REVOKE` 多出的权限后重跑；少的那项下次运行会由 `GRANT` 补上 | runbook | 同上 |
-| 运行账号口令与 `.env` 不一致 | 退出码 1，部署 die | 旧版本照跑 | 按 runbook 轮换步骤对齐后重跑 | runbook | 同上 |
+| 运行账号口令与 `.env` 不一致 | 退出码 1，部署 die | 旧版本照跑 | 按 §6 换名轮换：`.env` 的 `BILLING_MYSQL_RUNTIME_USER` 换成新名字（口令沿用 `.env` 里的）后重跑部署，旧账号按 §6 第 3 步删除。不去对齐旧账号的口令 | runbook | 同上 |
 | 迁移失败 | 与现在相同：die，旧版本照跑 | 迁移不回滚（`deploy.sh:341`） | 修复后重跑 | — | 同上 |
 | 新版本因权限缺失而不健康（例如某条路径要用一个没授权的语句） | `deploy.sh` 现有的自动回滚：旧镜像 + 新 compose（运行账号）；若旧镜像也不健康就停在「需要人工」 | 账本不变；失败的请求返回 5xx，用量事件留在 outbox / 待计费，靠现有扫描恢复 | 回退 AIH-TASK-272 的 PR 再部署（旧 compose 用 `billing`） | git revert | 服务维度告警、`/readyz` |
 | 上线后某条低频路径（例如月度对账单生成、留存清理）才撞到缺权限 | 该任务报错（ERROR 1142），本轮无副作用（事务回滚） | 不变 | 修复后下一轮自动重跑 | 现有任务的重试与扫描 | 现有任务失败日志与告警维度 |
@@ -169,7 +169,10 @@ deploy.sh：拉镜像 → 起 mysql、等健康
   - 运行账号口令：经 compose 插值进入常驻容器的 `BILLING_DATABASE_URL`，与现在的 `billing` 口令方式相同（数据库口令本来就不是 compose secret）。
   - 迁移账号口令与 root 口令：只在一次性容器里，经 `-e 变量名` 从 `deploy.sh` 的进程环境传入，不出现在 docker 命令行（`ps`）上，容器以 `--rm` 运行后即删除。
 - 日志：`db-runtime-account` 不打印口令、连接串，也不打印 `SHOW GRANTS` 的原文（原文不含口令，但只打印解析后的作用域与权限名就够了）。SQLAlchemy 不开 echo。
-- 密钥存储与轮换（对照 ADR-0004）：ADR-0004 管应用层加密的凭据；数据库口令不在它的范围内，沿用现有做法（`.env`，权限 600，由 `config_snapshot.sh` 防止进快照）。轮换写进 runbook（AIH-TASK-273）：`ALTER USER` → 改 `.env` → `docker compose up -d`，中间有秒级窗口，安排在低峰。
+- 密钥存储与轮换（对照 ADR-0004）：ADR-0004 管应用层加密的凭据；数据库口令不在它的范围内，沿用现有做法（`.env`，权限 600，由 `config_snapshot.sh` 防止进快照）。轮换写进 runbook（AIH-TASK-273），采用「换名轮换」，不用 `ALTER USER`：
+  1. 在 `.env` 里把 `BILLING_MYSQL_RUNTIME_USER` 换成一个新名字（例如带年月后缀），`BILLING_MYSQL_RUNTIME_PASSWORD` 换成新口令（先备份 `.env`）。
+  2. 照 runbook 手工部署当前生产 SHA 的做法重跑 `deploy.sh`：`db-runtime-account` 建出新账号并核对，常驻服务换成新账号。切换前旧容器继续用旧账号，旧账号一直有效，所以没有断连窗口。
+  3. 部署健康后，用 `SELECT user, COUNT(*) FROM information_schema.processlist GROUP BY user` 确认旧账号已没有连接，再由 root 执行 `DROP USER IF EXISTS '<旧名>'@'%'`。root 语句一律经 `docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'`，SQL 从标准输入给、第一句是 `SET SESSION sql_log_bin = 0;`（root 口令只在 mysql 容器自己的环境变量里，不出现在任何命令行上）。
 - prompt / response 与客户数据：不处理。
 - 数据保留与删除：不涉及。留存清理用运行账号做 DELETE，与 `docs/data-governance.md:246` 的「用运行账号执行」一致，从此由权限而不是约定保证它不能 TRUNCATE。
 
@@ -224,7 +227,8 @@ deploy.sh：拉镜像 → 起 mysql、等健康
   - 生产库名变了的情况（runbook 恢复步骤 9 改 `BILLING_MYSQL_DATABASE`，或在原主机恢复到新库后切过去）：
     - 迁移账号：镜像入口只在 mysql 卷第一次初始化时给 `BILLING_MYSQL_DATABASE` 那个库授权，所以 `billing` 在新库上没有权限，部署的迁移步骤会失败。这个缺口今天的单账号就存在（今天连常驻服务都连不上新库），不是拆分引入的。下次部署前由 root 补上与镜像入口相同的授权：``GRANT ALL PRIVILEGES ON `<新库>`.* TO '<迁移账号>'@'%'``。
     - 运行账号：`db-runtime-account` 会给新库授权，但 MySQL 删库或换库都不会收回旧库上的库级授权，第 4 步会判为作用域多出而停下。所以如果运行账号已存在，下次部署前由 root 收回它在旧库上的授权：``REVOKE SELECT, INSERT, UPDATE, DELETE ON `<旧库>`.* FROM '<运行账号>'@'%'``。在新主机上恢复时运行账号不存在，不需要这一步。
-    - 这两条都以 root 执行、先 `SET SESSION sql_log_bin = 0`，由 AIH-TASK-273 写进 runbook 的恢复章节；部署流水线不自动做，因为「库名变了」只在恢复这一人工流程里发生。
+    - 这两条都以 root 执行，执行方式同 §6 的 root 语句（`docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'`，SQL 从标准输入给、第一句是 `SET SESSION sql_log_bin = 0;`（root 口令只在 mysql 容器自己的环境变量里，不出现在任何命令行上）），由 AIH-TASK-273 写进 runbook 的恢复章节；部署流水线不自动做，因为「库名变了」只在恢复这一人工流程里发生。
+  - 季度演练（runbook「季度演练」）不跑 `deploy.sh`，只 `docker compose up -d --no-deps redis api`，所以没有任何东西会建运行账号，api 会连不上库。演练在起 api 之前先跑一次 `docker compose run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`（与 `up` 同样在命令行给出 `BILLING_IMAGE`，root 口令先 export 到 shell 环境）。演练恢复库若改了 `BILLING_MYSQL_DATABASE`，这条命令按新库名授权；演练不跑迁移，所以迁移账号那一步不需要。每周日的自动演练（`deploy/restore_drill.sh`）只用 root、不起应用，不受影响。
 - 监控与告警负责人：不新增维度（Healthchecks 已用满，Kelvin 2026-10-17 定不新增检查）。运行账号失效表现为 `/readyz` 失败，落在现有的服务维度；部署失败走现有部署通知。负责人 Kelvin。
 
 ## 9. 方案取舍
@@ -238,6 +242,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | 在镜像的 initdb 脚本里建运行账号 | 全新卷自动有 | 只对空卷生效，现有生产卷不会执行；口令还要另想办法传进 mysql 容器 | 覆盖不了现有生产，部署时幂等建号已经覆盖全新卷 |
 | 一次性人工建号，不进部署流水线 | 代码最少 | 恢复或换主机后会漏建，栈起不来；授权漂移（有人顺手多 GRANT）没人发现 | 失去自检 |
 | 部署时 `ALTER USER` 同步口令 | 改 `.env` 就能轮换 | 每次部署都改口令，旧版本容器在切换前的新连接全部失败；口令写错会让当前生产立刻断库 | 轮换应是人工安排的操作 |
+| 人工 `ALTER USER` 轮换（v2 的写法） | 账号名不变 | 改口令到容器重建之间，旧容器的新连接全部失败；新口令要手写进 SQL；口令不一致时还得决定对齐哪一边 | 换名轮换没有断连窗口、口令不进手写 SQL、不一致时处理方式相同 |
 
 ## 10. 未决问题与假设
 
@@ -266,7 +271,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | --- | --- | --- | --- |
 | AIH-TASK-271 | 服务与命令 | `app/services/db_runtime_account.py`、`app/cli.py` 的 `db-runtime-account`、`tests/backend/test_db_runtime_account.py`（§7 前 12 行） | — |
 | AIH-TASK-272 | 部署接线 | `docker-compose.yml`、`deploy/deploy.sh`、`deploy/config_snapshot.sh`、`.env.example`、`.github/workflows/ci.yml`、`tests/backend/test_compose.py`、`tests/backend/test_deploy.py`（`config_snapshot.sh` 的守卫也在这个文件）；管理员前置条件见 §8 第 2 步 | 271 |
-| AIH-TASK-273 | 文档 | `docs/deployment.md`（账号一节）、`docs/runbook.md`（轮换、核对失败的处理、恢复步骤里库名变了时两个账号的授权调整、§5 第 1 行的 cron 影响、应急、人工查询用哪个账号、本地开发第一次建号）、`docs/database-schema.md` 与 `docs/data-governance.md` 里残余风险的措辞改为「已由账号拆分封住，迁移账号仍有 DDL」 | 272 |
+| AIH-TASK-273 | 文档 | `docs/deployment.md`（账号一节）、`docs/runbook.md`（换名轮换、核对失败的处理、恢复步骤里库名变了时两个账号的授权调整、季度演练起 api 之前建号、§5 第 1 行的 cron 影响、应急、人工查询用哪个账号、本地开发第一次建号）、`docs/database-schema.md` 与 `docs/data-governance.md` 里残余风险的措辞改为「已由账号拆分封住，迁移账号仍有 DDL」 | 272 |
 
 ### 设计闸门判定
 
@@ -286,3 +291,4 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | --- | --- | --- | --- |
 | v1 | 2026-12-06 | 初稿 | — |
 | v2 | 2026-12-06 | §5 第 1 行补上缺键时备份与 binlog cron 一起失败、由心跳告警；§5 应急退回的失败点改为 deploy.sh 的账号名检查；§8 第 2 步加 `docker compose config` 前置检查；§8「恢复」拆出库名变了时迁移账号要补授权、运行账号要收回旧库授权两步；§11 的 273 一行随之补全 | v1 审查的两条建议项；登记预审（`worker.design_precheck`）对 AIH-TASK-273 报的两条 DESIGN_DEFECT：迁移账号在新库上无授权、应急失败点与 §2 不一致 |
+| v3 | 2026-12-06 | 轮换改为换名轮换（§1、§4、§5「口令不一致」一行、§6），不用 `ALTER USER`；root 语句的执行方式写成逐字命令（§6、§8）；§8「恢复」加季度演练起 api 之前建号；§9 加一行取舍；§11 的 273 一行随之补全 | 登记预审对 AIH-TASK-273 再报的两条：季度演练不跑 deploy.sh、没有东西建运行账号；轮换没有逐字语句、口令不一致时对齐哪一边没定 |
