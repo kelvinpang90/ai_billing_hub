@@ -15573,3 +15573,162 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+  # 数据库账号拆分（设计闸门 #881 已批准 v3，docs/design/AIH-TASK-271-db-account-split.md）：
+  # 271 建号命令 → 272 部署接线 → 273 文档。.env.example 的两个新键已由管理员在 #882 写出（Worker 改不了 .env*）。
+  # ⚠️ 272 合并前有管理员前置条件（设计 §8 第 2 步）：生产 .env 加 BILLING_MYSQL_RUNTIME_PASSWORD，用 271 已部署的
+  #    镜像预跑一次 db-runtime-account 并回读 SHOW GRANTS，再用 272 的 compose 跑一次 docker compose config 确认插值通过
+  #    （设计 v3 §5 第 1 行：缺这个键时部署失败后留下的新 compose 会让备份与 binlog 推送的 cron 一起失败）。
+  - id: AIH-TASK-271
+    title: 数据库运行账号建号命令：用 root 幂等建出只有 DML 的运行账号并核对授权与口令
+    purpose: >-
+      按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §2「新命令」：新增 app/services/db_runtime_account.py 与 python -m app.cli db-runtime-account，用 root 在运行账号连接串指向的 MySQL 上幂等建出运行账号、只授 SELECT / INSERT / UPDATE / DELETE，核对 SHOW GRANTS 恰好等于期望并用运行账号登录一次；附 CI MySQL 上证明运行账号做不了 DDL、应用路径照常工作的测试。本任务不接线：compose、deploy.sh、.env.example 都不改，合并后生产没有任何变化。
+    status: ready
+    depends_on: []
+    acceptance_criteria:
+      - '实现与 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3）逐条一致，以 §2「新命令」、§4、§6「日志」与 §7 表的前 12 行（到「日志不泄密」为止）为准；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/services/db_runtime_account.py：模块级常量 RUNTIME_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE")，建号与核对都从它取；输入只有运行账号连接串（解析出用户名、口令、主机、端口、库名）与 root 口令；校验照设计（mysql+pymysql、用户名与库名 [A-Za-z0-9_]{1,32}、用户名不得是 root、口令 [A-Za-z0-9]{24,}、root 口令非空），不过就返回校验失败且不建任何连接；步骤 1–6 照设计的顺序与语句：SET SESSION sql_log_bin = 0，CREATE USER IF NOT EXISTS 的口令走驱动参数绑定，GRANT 只授常量里的四项，SHOW GRANTS 解析成作用域到权限集合后与期望恰好相等（不比较原文顺序；多出的权限、作用域或 WITH GRANT OPTION 与缺少的项都算不等），再用运行账号新开连接执行 SELECT 1；不执行 ALTER USER、REVOKE、DROP USER；engine 一律用 app/core/database.py 的现有工厂 create_database_engine 建（它开了 hide_parameters，CREATE USER 出错时异常文本不带绑定的口令；#881 v3 审查提醒），用完即 dispose'
+      - 'app/cli.py：新增子命令 db-runtime-account，照 restore-verify 的分工只做参数与退出码：运行账号取自 get_settings().database_url，root 口令只从环境变量 BILLING_MYSQL_ROOT_PASSWORD 读，不设命令行口令参数；退出码 0 成功、1 核对或登录失败、2 校验失败；成功时打印一行 db runtime account <用户名>@% ok on <库名>；失败时标准错误只列出多出或缺少的作用域与权限名，任何输出都不含运行口令、root 口令与连接串'
+      - '新增 tests/backend/test_db_runtime_account.py，覆盖设计 §7 前 12 行：建号、幂等、DDL 被拒（以运行账号对本 worker 的测试库执行 TRUNCATE TABLE wallet_transactions、DROP TABLE、ALTER TABLE ADD COLUMN、CREATE TABLE、CREATE TRIGGER、DROP TRIGGER trg_wallet_transactions_before_update、CREATE DATABASE，每条都抛 MySQL 权限错误 1142 / 1044 / 1227 之一，表与触发器仍在、行数不变）、应用语句（DML、GET_LOCK 与 RELEASE_LOCK、SET SESSION innodb_lock_wait_timeout、READ COMMITTED 事务、SELECT FOR UPDATE SKIP LOCKED）、触发器照常（运行账号插入一条账本行后钱包余额与 version 按触发器推进，对它 UPDATE 以 SQLSTATE 45000 被拒）、授权多出、作用域多出、误配成全权限、口令不一致（旧口令仍能登录）、输入校验（用不会被调用的引擎替身断言没有连库）、日志不泄密'
+      - '端到端：同一测试文件里用运行账号建 engine，跑一次 app/services/usage_billing.py 的现有计费扫描，结果与 root 下相同（事件计费、一行账本、钱包扣减）；需要的造数照 tests/backend/test_usage_billing_concurrency.py 的做法写在本文件里，可以原样复制那里的造数函数，不从 test_ 开头的模块导入、不改那个文件'
+      - 'MySQL 用例在 BILLING_TEST_DATABASE_URL 未设置时 skip（CI 必跑，CI 上不出现 skipped）；用例以 BILLING_TEST_DATABASE_URL 的 root 建运行账号，用户名带 xdist worker 后缀（MySQL 账号是全局的），fixture 结束时由 root DROP USER IF EXISTS；库名用该 worker 自己的测试库；root 连接负责建号（CREATE USER / GRANT / DROP USER）、本 worker 测试库的 alembic upgrade head、造数与清理，后两者照现有 MySQL 测试世界的做法（例如 tests/backend/payment_world.py：账本表有触发器挡 DELETE，所以由 root 关外键检查后 TRUNCATE 清场）；运行账号执行的 TRUNCATE、DROP 等 DDL 只作为预期被拒的语句出现；后端测试照 CLAUDE.md「写后端测试的约定」（不写死方言字面量）'
+      - '设计里两处关键控制逐个手工变异并在 PR 里写明各自变红的用例：核对改成只要求期望是子集（接受多出的权限）；去掉第 5 步的运行账号登录'
+      - '只改本任务 allowed_change_paths 里的文件；不改 docker-compose 文件、deploy/、.env.example、alembic/、app/ai_api/；不导入 app.ai_api；不装依赖；除测试夹具对本 worker 测试库执行的 alembic upgrade head（照现有 MySQL 测试世界）外，不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #881'
+    allowed_change_paths:
+      - app/services/db_runtime_account.py
+      - app/cli.py
+      - tests/backend/test_db_runtime_account.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-272
+    title: 数据库账号拆分接线：常驻服务改用运行账号，部署在迁移前建号核对并以迁移账号迁移
+    purpose: >-
+      按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §2「接线」：docker-compose.yml 的 x-backend 连接串改用 BILLING_MYSQL_RUNTIME_USER / BILLING_MYSQL_RUNTIME_PASSWORD；deploy/deploy.sh 在等到 mysql 健康之后、迁移之前跑 db-runtime-account（AIH-TASK-271），迁移那一条改用迁移账号的连接串，口令只经环境变量名传；deploy/config_snapshot.sh 的防泄漏检查加上运行口令；CI 的 compose 校验 job 补上新的必填键。.env.example 已由管理员在 #882 写出，本任务不改。合并前的管理员前置条件见本条目上方注释，Worker 不做。
+    status: ready
+    depends_on:
+      - AIH-TASK-271
+    acceptance_criteria:
+      - '实现与 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3）逐条一致，以 §2「接线」、§5 与 §7 表的最后三行（接线、部署顺序、快照防泄漏）为准；以下一处以本契约为准（登记时定，不算冲突）：设计 §2「接线」与 §11 任务拆分里列给本任务的 .env.example 改动已由管理员在 #882 完成，本任务不改 .env.example。除此之外，设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'docker-compose.yml：x-backend.environment 的 BILLING_DATABASE_URL 只换账号部分：用户名改为 ${BILLING_MYSQL_RUNTIME_USER:-billing_app}，口令改为 ${BILLING_MYSQL_RUNTIME_PASSWORD:?set BILLING_MYSQL_RUNTIME_PASSWORD in .env (copy .env.example)}，驱动、主机（compose 的 mysql 服务名）、端口、库名插值与 charset 参数照原来那一行不变；mysql 服务之外，任何服务的 environment 都不出现 BILLING_MYSQL_PASSWORD 与 BILLING_MYSQL_ROOT_PASSWORD；mysql 服务不改（log-bin-trust-function-creators 保留），只把那段注释里的应用账号改成迁移账号'
+      - 'deploy/deploy.sh：从 $ENV_FILE 读 BILLING_MYSQL_ROOT_PASSWORD、BILLING_MYSQL_USER（缺省 billing）、BILLING_MYSQL_PASSWORD、BILLING_MYSQL_DATABASE（缺省 billing）与 BILLING_MYSQL_RUNTIME_USER（缺省 billing_app），缺必填值就 die；运行账号名等于迁移账号名时 die；在 wait_for_health mysql 之后、迁移之前 export BILLING_MYSQL_ROOT_PASSWORD 并执行 $COMPOSE run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account，失败即 die 且消息写明应用容器未动；迁移那一条只对它自己设置 BILLING_DATABASE_URL 为迁移账号连接串（与 compose 同一格式，主机 mysql、端口 3306、charset=utf8mb4），以 -e BILLING_DATABASE_URL 只写变量名的方式传入；任何口令都不出现在 docker 命令行与日志里；其余步骤（取镜像、换版本、等健康、自动回滚）不改'
+      - 'deploy/config_snapshot.sh：已有的口令防泄漏循环加上 BILLING_MYSQL_RUNTIME_PASSWORD，其余不改。.github/workflows/ci.yml：只在 compose 校验 job 的环境里加 BILLING_MYSQL_RUNTIME_PASSWORD: ci-validation-only，其余不改'
+      - '测试：tests/backend/test_compose.py 断言 x-backend 的连接串用 BILLING_MYSQL_RUNTIME_USER / BILLING_MYSQL_RUNTIME_PASSWORD 且口令必填、mysql 之外的服务 environment 不含 BILLING_MYSQL_PASSWORD 与 BILLING_MYSQL_ROOT_PASSWORD，已有关于 BILLING_DATABASE_URL 的断言随之更新、不放宽；tests/backend/test_deploy.py 用已有的 uncommented() 断言 db-runtime-account 在 wait_for_health mysql 之后、alembic upgrade head 之前且失败即 die、迁移与建号两条 compose run 的 -e 后只有变量名（不带等号）、运行账号名等于迁移账号名时 die、config_snapshot.sh 的防泄漏循环包含 BILLING_MYSQL_RUNTIME_PASSWORD'
+      - '两处控制逐个手工变异并在 PR 里写明各自变红的用例：把建号挪到迁移之后；把 -e BILLING_DATABASE_URL 写成带值的形式'
+      - 'PR 正文「已知未做 / 留给后续」逐字写出合并前的管理员前置条件：生产 .env 已有 BILLING_MYSQL_RUNTIME_PASSWORD；已用 AIH-TASK-271 的镜像预跑 db-runtime-account 并回读 SHOW GRANTS；已用本 PR 的 compose 跑 docker compose config 通过。Worker 不做这几步、不连生产'
+      - '只改本任务 allowed_change_paths 里的文件；不改 .env.example、app/、alembic/、Dockerfile 与 deploy/ 下其他脚本；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #881'
+    allowed_change_paths:
+      - docker-compose.yml
+      - deploy/deploy.sh
+      - deploy/config_snapshot.sh
+      - .github/workflows/ci.yml
+      - tests/backend/test_compose.py
+      - tests/backend/test_deploy.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-273
+    title: 数据库账号拆分文档：部署与运维手册写明两个账号、轮换、恢复与应急，残余风险改为已封住
+    purpose: >-
+      按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §5、§6、§8 与 §11 任务拆分的第 3 行：docs/deployment.md 写明 root、迁移账号、运行账号三者的权限与用途和部署顺序；docs/runbook.md 写换名轮换、建号核对失败的处理、缺键时 cron 的影响、应急退回、恢复时库名变了的两个账号授权调整、季度演练起 api 之前建号；docs/database-schema.md 与 docs/data-governance.md 里「TRUNCATE / DROP 归账号拆分」的残余风险措辞改为已由拆分封住。只改文档。
+    status: ready
+    depends_on:
+      - AIH-TASK-272
+    acceptance_criteria:
+      - '内容以设计文件 §1「明确不做」、§2「账号」「接线」、§5（含第 1 行与末尾应急）、§6、§8（含「恢复」）为准；只写已合并的实现（AIH-TASK-271、272）实际的命令名、变量名与顺序，引用写 文件:行 或章节锚点；不新增政策，不写主机名、IP、地址、邮箱、凭据；涉及数据库的命令给只读查询，改账号的语句（GRANT、REVOKE、DROP USER）只写在轮换、核对失败处理与恢复步骤里，语句与 root 的执行方式（设计 §6 的 docker compose exec 写法，SQL 从标准输入给、第一句 SET SESSION sql_log_bin = 0）逐字照设计 §6、§8；授权多出时的 REVOKE 按 db-runtime-account 列出的差异逐项写成 REVOKE <列出的权限> ON <列出的作用域> FROM 运行账号（多出 WITH GRANT OPTION 时写 REVOKE GRANT OPTION ON <作用域> FROM 运行账号），执行方式同上；需要先把 root 口令放进 shell 环境的地方（季度演练、本地第一次建号）照 deploy/restore_verify.sh 的 env_value 从 .env 读出后 export，不手敲口令、不 echo；不写 ALTER USER'
+      - 'docs/deployment.md：新增「数据库账号」一节，用表列出 root、迁移账号、运行账号的权限、谁用、口令在 .env 的哪个键（照设计 §2「账号」表）；部署顺序处写明迁移前的建号核对与迁移改用迁移账号；写明本地已有 mysql 卷第一次要手工跑的 db-runtime-account 命令（与 .env.example 那句一致）'
+      - 'docs/runbook.md：新增「数据库账号」一节，照「本文件的写法」的结构，覆盖：换名轮换（照设计 §6 的三步）；部署因授权多出停下时（列出的多出项由 root REVOKE 后重跑部署）与因口令不一致停下时（按换名轮换处理，不对齐旧账号口令）的处理；设计 §5 末尾的应急退回（把运行账号的两个键临时改成迁移账号的值再 docker compose up -d；之后的部署停在 deploy.sh 的运行账号名等于迁移账号名检查，直到回退或修复）；人工查询仍在 mysql 容器里用迁移账号'
+      - 'docs/runbook.md 同一节照设计 §5 第 1 行写明：.env 缺 BILLING_MYSQL_RUNTIME_PASSWORD 时部署在取镜像处停下，但磁盘上已是新 compose，backup.sh、binlog_ship.sh、monitor.sh 也会在 compose 插值处失败，备份与 binlog 推送暂停、由心跳维度告警发现，补上键即恢复；并照设计 §8「恢复」写明库名变了时的两步：root 给迁移账号补上新库的授权（与镜像入口相同），运行账号已存在时由 root 收回它在旧库上的授权，在新主机上恢复则运行账号由第一次部署重建。runbook 已有的恢复章节（灾难恢复第 9 步）在相应位置加一句指向这一节；「季度演练」一节在第 9 步起 redis 与 api 之前加上设计 §8 的建号命令'
+      - 'docs/database-schema.md 第 225、477–478、1485、1809 行附近与 docs/data-governance.md 第 425 行附近：把「TRUNCATE / DROP 归迁移账号与运行账号拆分」「完成前只靠约定」一类的说法改为：运行账号已没有 DDL 权限（设计 #881、AIH-TASK-272），迁移账号与 root 仍有，口令只在宿主机 .env；测试库用 root 与 TRUNCATE 清场的说法不改'
+      - '只改本任务 allowed_change_paths 里的文件；不改代码、测试、.env.example、.platform/ 与 .github/；不改已批准的设计文件与迁移文件头；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #881'
+    allowed_change_paths:
+      - docs/deployment.md
+      - docs/runbook.md
+      - docs/database-schema.md
+      - docs/data-governance.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
