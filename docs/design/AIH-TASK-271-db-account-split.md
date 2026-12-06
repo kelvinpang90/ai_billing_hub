@@ -1,10 +1,10 @@
-# AIH-TASK-271..273 设计：数据库账号拆分——运行账号只有 DML，迁移账号单独用于部署（已批准 v1）
+# AIH-TASK-271..273 设计：数据库账号拆分——运行账号只有 DML，迁移账号单独用于部署（已批准 v2）
 
-> **来源**：设计闸门 Issue #881。本文件是 `APPROVED: design v1` 那一版正文的**逐字副本**（送审时状态行为 `READY_FOR_REVIEW`）。审查：v1 由 Claude Code 审查（Kelvin 2026-11-23 定以后一律由 Claude Code 审查），无阻断项；两条建议项（缺键时备份 cron 一起失败、同一主机换库名恢复时要收回旧库授权）写进了 AIH-TASK-272 的前置条件与 AIH-TASK-273 的验收标准，不改设计正文。
+> **来源**：设计闸门 Issue #881。本文件是 `APPROVED: design v2` 那一版正文的**逐字副本**（送审时状态行为 `READY_FOR_REVIEW`）。审查：v1、v2 都由 Claude Code 审查（Kelvin 2026-11-23 定以后一律由 Claude Code 审查）。v1 批准时有两条建议（缺键时备份 cron 一起失败、同一主机换库名恢复要收回旧库授权）；登记预审又对 AIH-TASK-273 报了两条设计缺陷（迁移账号在新库上没有授权、应急退回的失败点与 §2 不一致）。v2 把这四处并进正文，见 §12。
 > 放进仓库，是因为 OpenClaw Worker 在沙箱里不联网、读不到 GitHub Issue。
-> **实现以本文件为准**；与 Issue 不一致时，以 Issue #881 上被批准的 v1 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
+> **实现以本文件为准**；与 Issue 不一致时，以 Issue #881 上被批准的 v2 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
 
-状态：`READY_FOR_REVIEW` · 设计版本：`v1` · 目标 PR：待开（登记 PR 在本设计批准后开）
+状态：`READY_FOR_REVIEW` · 设计版本：`v2` · 目标 PR：待开（登记 PR 在本设计批准后开）
 负责人：Claude
 对应需求：`docs/TODO.md`「后续计划」的「数据库账号权限拆分，迁移账号与运行账号分开（运维，管理员执行）」；它是以下设计与文档里一直挂着的残余风险：设计闸门 #88 v6（`docs/design/AIH-TASK-005-wallet-ledger.md` §1「明确不做」、§9 第 2、3 行、§10 残余风险）、#200（`docs/design/AIH-TASK-045-lock-tables-no-update.md` §6）、`docs/database-schema.md` 第 225、477–478、1485、1809 行、`docs/data-governance.md` 第 425 行，以及迁移 0006、0010、0013–0018、0022 等文件头。Kelvin 2026-12-06 同意登记，生产上的建号与切换由 Claude 直接在 VPS 上做
 
@@ -84,7 +84,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 
 1. `SET SESSION sql_log_bin = 0`。账号语句不进 binlog：binlog 回放只针对业务库（`restore.sh:243-249`），账号由每次部署重建（§8「恢复」）。
 2. `CREATE USER IF NOT EXISTS '<u>'@'%' IDENTIFIED BY %s`：口令走驱动参数绑定，标识符已按上面的正则校验。账号已存在时不改口令。
-3. `GRANT SELECT, INSERT, UPDATE, DELETE ON \`<db>\`.* TO '<u>'@'%'`：可重复执行，已有时不变。
+3. ``GRANT SELECT, INSERT, UPDATE, DELETE ON `<db>`.* TO '<u>'@'%'``：可重复执行，已有时不变。
 4. `SHOW GRANTS FOR '<u>'@'%'`，解析成「作用域 → 权限集合」，必须**恰好**等于 `{*.*: {USAGE}, <db>.*: {SELECT, INSERT, UPDATE, DELETE}}`。多出任何权限、作用域或 `WITH GRANT OPTION`，或者少了任何一项，退出码 1，标准错误只列出多出 / 缺少的作用域与权限名（不含口令）。把运行账号误配成迁移账号（`billing` 有 ALL）时也在这一步失败。
 5. 用运行账号的连接串新开一个连接，执行 `SELECT 1`。登录失败（账号已存在但 `.env` 的口令不对）时退出码 1，提示按 runbook 的轮换步骤处理。
 6. 成功时打印一行 `db runtime account <u>@% ok on <db>` 并退出 0。
@@ -147,7 +147,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 
 | 失败点 | 对外结果 | 数据最终状态 | 是否可重试 | 恢复来源 | 告警 |
 | --- | --- | --- | --- | --- | --- |
-| `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD` | compose 插值报必填错误：`deploy.sh:302` 的 `ps` 吞掉错误，接着 `deploy.sh:324` 的 `pull` 失败，脚本以 "pull failed; nothing has been changed yet" 退出 | 什么都没动，旧版本照跑 | 补上后重跑 | `.env` | 部署工作流失败（GitHub 通知 + Telegram） |
+| `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD` | compose 插值报必填错误：`deploy.sh:302` 的 `ps` 吞掉错误，接着 `deploy.sh:324` 的 `pull` 失败，脚本以 "pull failed; nothing has been changed yet" 退出 | 应用容器与数据库都没动，旧版本照跑；但部署工作流已把宿主机检出切到新提交，磁盘上是新 compose，`backup.sh`、`binlog_ship.sh`、`monitor.sh` 用同一份 compose（`deploy/backup.sh:33`、`binlog_ship.sh:28`、`monitor.sh:53`），也会在插值处失败：夜间全量与 binlog 离机推送暂停，RPO 窗口随时间变大 | 补上后重跑部署；cron 下一轮自动恢复 | `.env` | 部署工作流失败（GitHub 通知 + Telegram）；备份与 binlog 由已有的心跳维度告警。§8 第 2 步的前置检查让这一行在正常上线中不会发生 |
 | 口令或名字不合规（校验失败） | `db-runtime-account` 退出码 2，部署 die | 没连库，旧版本照跑 | 改 `.env` 后重跑 | `.env` | 同上 |
 | root 登录失败 / mysql 不可达 | 退出码 1，部署 die | 旧版本照跑 | 查明原因后重跑（按 CLAUDE.md 高风险操作规则，只试一次） | — | 同上 |
 | 授权不恰好（多或少） | 退出码 1，列出差异，部署 die | 账号保持原状，旧版本照跑 | 人工 `REVOKE` 多出的权限后重跑；少的那项下次运行会由 `GRANT` 补上 | runbook | 同上 |
@@ -158,7 +158,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | DB 提交失败、Redis/Celery 丢失、重复请求 | 本设计不改这些路径 | 与现在相同 | — | — | — |
 | 外部服务超时 | 不涉及外部服务 | — | — | — | — |
 
-应急（不等回退 PR）：把 `.env` 的 `BILLING_MYSQL_RUNTIME_USER` / `_PASSWORD` 临时改成迁移账号的值，再 `docker compose up -d`，常驻服务立刻退回旧的单账号行为。之后的部署会在第 4 步故意失败，直到回退或修复。runbook 写明这是临时手段。
+应急（不等回退 PR）：把 `.env` 的 `BILLING_MYSQL_RUNTIME_USER` / `_PASSWORD` 临时改成迁移账号的值，再 `docker compose up -d`，常驻服务立刻退回旧的单账号行为。之后的部署会在 `deploy.sh` 的「运行账号名等于迁移账号名」检查（§2「接线」第 2 步）处故意失败，早于建号核对与迁移，直到回退或修复。runbook 写明这是临时手段。
 
 ## 6. 数据与安全边界
 
@@ -207,6 +207,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
      - 生成 32 位字母数字口令，写进 `.env` 的 `BILLING_MYSQL_RUNTIME_PASSWORD`，用户名用缺省 `billing_app`。
      - 用 271 已部署的镜像预跑一次：`docker compose run --rm --no-deps -T -e BILLING_DATABASE_URL -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`。两个变量都从当前 shell 环境传入，`BILLING_DATABASE_URL` 临时设为运行账号的连接串。
      - 确认退出 0，并用 `SHOW GRANTS` 回读。
+     - 用 272 PR 头部的 `docker-compose.yml` 和生产 `.env` 跑一次 `docker compose config --quiet`，确认新的必填插值能通过（防止 §5 第 1 行）。
   3. **AIH-TASK-272** 合并、部署：`db-runtime-account` 是空操作 → 以迁移账号迁移（没有新迁移，也是空操作）→ 常驻服务改用运行账号 → 健康检查。
   4. **上线后核对（Claude）**：
      - `SELECT user, COUNT(*) FROM information_schema.processlist GROUP BY user`：应用连接都来自 `billing_app`，不再有来自 `billing` 的连接。
@@ -220,7 +221,10 @@ deploy.sh：拉镜像 → 起 mysql、等健康
   - 业务库的 dump 不含 `mysql` 系统库；账号语句以 `sql_log_bin=0` 执行，也不进 binlog。
   - 新主机上镜像入口照旧建出 `billing`，所以 dump 里 DEFINER 为 `billing` 的触发器照常可用。
   - `billing_app` 由恢复后的第一次部署重建。
-  - runbook 的恢复步骤 9 会把恢复库改名或改 `BILLING_MYSQL_DATABASE`；之后的部署按新库名授权。AIH-TASK-273 把这一点写进 runbook 的恢复章节。
+  - 生产库名变了的情况（runbook 恢复步骤 9 改 `BILLING_MYSQL_DATABASE`，或在原主机恢复到新库后切过去）：
+    - 迁移账号：镜像入口只在 mysql 卷第一次初始化时给 `BILLING_MYSQL_DATABASE` 那个库授权，所以 `billing` 在新库上没有权限，部署的迁移步骤会失败。这个缺口今天的单账号就存在（今天连常驻服务都连不上新库），不是拆分引入的。下次部署前由 root 补上与镜像入口相同的授权：``GRANT ALL PRIVILEGES ON `<新库>`.* TO '<迁移账号>'@'%'``。
+    - 运行账号：`db-runtime-account` 会给新库授权，但 MySQL 删库或换库都不会收回旧库上的库级授权，第 4 步会判为作用域多出而停下。所以如果运行账号已存在，下次部署前由 root 收回它在旧库上的授权：``REVOKE SELECT, INSERT, UPDATE, DELETE ON `<旧库>`.* FROM '<运行账号>'@'%'``。在新主机上恢复时运行账号不存在，不需要这一步。
+    - 这两条都以 root 执行、先 `SET SESSION sql_log_bin = 0`，由 AIH-TASK-273 写进 runbook 的恢复章节；部署流水线不自动做，因为「库名变了」只在恢复这一人工流程里发生。
 - 监控与告警负责人：不新增维度（Healthchecks 已用满，Kelvin 2026-10-17 定不新增检查）。运行账号失效表现为 `/readyz` 失败，落在现有的服务维度；部署失败走现有部署通知。负责人 Kelvin。
 
 ## 9. 方案取舍
@@ -262,7 +266,7 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | --- | --- | --- | --- |
 | AIH-TASK-271 | 服务与命令 | `app/services/db_runtime_account.py`、`app/cli.py` 的 `db-runtime-account`、`tests/backend/test_db_runtime_account.py`（§7 前 12 行） | — |
 | AIH-TASK-272 | 部署接线 | `docker-compose.yml`、`deploy/deploy.sh`、`deploy/config_snapshot.sh`、`.env.example`、`.github/workflows/ci.yml`、`tests/backend/test_compose.py`、`tests/backend/test_deploy.py`（`config_snapshot.sh` 的守卫也在这个文件）；管理员前置条件见 §8 第 2 步 | 271 |
-| AIH-TASK-273 | 文档 | `docs/deployment.md`（账号一节）、`docs/runbook.md`（轮换、恢复步骤、应急、人工查询用哪个账号、本地开发第一次建号）、`docs/database-schema.md` 与 `docs/data-governance.md` 里残余风险的措辞改为「已由账号拆分封住，迁移账号仍有 DDL」 | 272 |
+| AIH-TASK-273 | 文档 | `docs/deployment.md`（账号一节）、`docs/runbook.md`（轮换、核对失败的处理、恢复步骤里库名变了时两个账号的授权调整、§5 第 1 行的 cron 影响、应急、人工查询用哪个账号、本地开发第一次建号）、`docs/database-schema.md` 与 `docs/data-governance.md` 里残余风险的措辞改为「已由账号拆分封住，迁移账号仍有 DDL」 | 272 |
 
 ### 设计闸门判定
 
@@ -281,3 +285,4 @@ deploy.sh：拉镜像 → 起 mysql、等健康
 | 版本 | 日期 | 改了什么 | 触发原因 |
 | --- | --- | --- | --- |
 | v1 | 2026-12-06 | 初稿 | — |
+| v2 | 2026-12-06 | §5 第 1 行补上缺键时备份与 binlog cron 一起失败、由心跳告警；§5 应急退回的失败点改为 deploy.sh 的账号名检查；§8 第 2 步加 `docker compose config` 前置检查；§8「恢复」拆出库名变了时迁移账号要补授权、运行账号要收回旧库授权两步；§11 的 273 一行随之补全 | v1 审查的两条建议项；登记预审（`worker.design_precheck`）对 AIH-TASK-273 报的两条 DESIGN_DEFECT：迁移账号在新库上无授权、应急失败点与 §2 不一致 |
