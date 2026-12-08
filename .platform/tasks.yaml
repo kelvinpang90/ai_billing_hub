@@ -15732,3 +15732,181 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+  # 只读管理员角色（设计闸门 #886 已批准 v2，docs/design/AIH-TASK-274-acceptance-admin-readonly.md）：
+  # 274 后端角色与改角色命令 → 275 前端外壳与验收脚本接受新角色 → 生产降权 → 276 文档。
+  # ⚠️ 生产降权（设计 §2「上线顺序与生产操作」第 3 步）在 275 部署之后、276 合并之前由 Claude 在业务主机上做：
+  #    api 容器里跑 admin-role 把 users 第 2 行降为 ADMIN_READONLY，原样重跑回读 unchanged，下一次部署后浏览器验收 PASS。
+  #    Worker 不做、不连生产。274 部署后、275 部署前不要降权（前端会把新角色画成未知角色，设计 §5）。
+  - id: AIH-TASK-274
+    title: 只读管理员角色后端：新角色只放行管理端 GET，并新增改角色的运维命令
+    purpose: >-
+      按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §2「授权判定」「改角色命令」与 §4：UserRole 新增 ADMIN_READONLY 与 ADMIN_ROLES，require_admin 对只读角色只放行 GET / HEAD、其余 403 ADMIN_REQUIRED，2FA 对只读角色同样强制；AuditAction 新增 USER_ROLE_CHANGED（同步前端 AUDIT_ACTIONS）；新增 app/services/admin_roles.py 与 python -m app.cli admin-role；附设计 §7 的后端用例。不加迁移、不改前端外壳与验收脚本（AIH-TASK-275），合并后没有任何账号是新角色，生产行为不变。
+    status: ready
+    depends_on: []
+    acceptance_criteria:
+      - '实现与 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2）逐条一致，以 §2「授权判定」「改角色命令」、§4、§5、§6 与 §7 表里后端层级的各行为准；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/models/auth.py：UserRole 加 ADMIN_READONLY，模块级 ADMIN_ROLES = frozenset({ADMIN, ADMIN_READONLY})，AuditAction 加 USER_ROLE_CHANGED，不加迁移；app/api/auth.py 的 require_admin：ADMIN 放行任何方法，ADMIN_READONLY 只在 request.method 为 GET 或 HEAD 时放行，其余 403 ADMIN_REQUIRED（错误码与 message 不变），判定只看方法不看路径、没有例外清单；app/services/auth.py 第 396 行附近的 2FA 强制判断改为 role in ADMIN_ROLES；frontend/src/api/adminAudit.ts 的 AUDIT_ACTIONS 只加 USER_ROLE_CHANGED 一项（frontend/src/api/adminAudit.test.ts 与后端逐项比对）'
+      - 'app/services/admin_roles.py 与 app/cli.py 的 admin-role 子命令（--user-id、--role ADMIN|ADMIN_READONLY、--reason 必填）：照设计 §2 第 1–6 步，一个事务、一条按 id 升序的 SELECT … FOR UPDATE 同时锁目标行与全部 ACTIVE ADMIN 行；退出码 0 成功或 unchanged、1 会让 ACTIVE ADMIN 清零或数据库失败、2 参数或目标不合法；--reason 先去首尾空白，去完后非空且不超过 255 字符、超长拒绝不截断，审计里存去空白后的值（设计 §2 没写明这一点，登记时定，以本契约为准）；审计 before_state / after_state 恰好一个键 role、reason 为去空白后的传入值、actor 为空、user_agent 为 cli；stdout 只打印 user <id>: <旧> -> <新> 或 user <id>: <角色> (unchanged)；任何输出与审计都不含邮箱；不读标准输入、不提示、不吊销会话'
+      - 'tests/backend/test_admin_customers_api.py：在现有路由枚举（EXPECTED_ADMIN_ROUTES、VALID_BODIES）上加两组用例：以只读角色对每个非 GET 管理端路由带合法请求体各调一次，全部 403 ADMIN_REQUIRED 且调用前后所有表行数不变；对每个 GET 管理端路由各调一次，没有一个是 403 ADMIN_REQUIRED，且除 audit_logs 外所有表行数不变。现有 ADMIN 与 CUSTOMER 的用例不放宽'
+      - '其余后端用例照设计 §7：只读角色调每个 /api/v1/customer 路由得 403 CUSTOMER_REQUIRED（tests/backend/test_customer_api.py）；只读角色首次登录未注册 2FA 时 stage=ENROL_2FA 不发令牌（tests/backend/test_auth_service.py）；新增 tests/backend/test_admin_roles.py 覆盖 DISABLED 只读账号带有效令牌 401、降权即时生效（同一令牌 POST 403、GET 200）、降与升各一次及审计、幂等 unchanged、DISABLED 账号改角色、各种拒绝（不存在、CUSTOMER、reason 空白与超长、目标角色写 CUSTOMER）、不让 ACTIVE ADMIN 清零（含另有一个 DISABLED ADMIN 时）、审计写入抛错时角色不变、以只读角色作 tax_policy 审批人被拒，以及 MySQL 上两个线程同时各降一个 ACTIVE ADMIN 恰好一个成功一个退出 1；MySQL 用例在 BILLING_TEST_DATABASE_URL 未设置时 skip，照 CLAUDE.md「写后端测试的约定」'
+      - '两处关键控制逐个手工变异并在 PR 里写明各自变红的用例：require_admin 对只读角色不判方法（放行全部）；改角色命令去掉「不让 ACTIVE ADMIN 清零」的检查'
+      - 'docs/api.md：通用错误表与「客户请求的约定」附近写明 ADMIN_READONLY 只能调管理端 GET、写接口 403 ADMIN_REQUIRED、调客户接口 403 CUSTOMER_REQUIRED、强制 2FA；docs/database-schema.md 第 369 行附近的 users 角色说明补上 ADMIN_READONLY（没有 CHECK 约束、不加迁移）；不写主机名、邮箱、凭据'
+      - '只改本任务 allowed_change_paths 里的文件；不改 alembic/、前端其余文件、scripts/acceptance/；不装依赖；除测试夹具对本 worker 测试库执行的 alembic upgrade head 外不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；CI 的 frontend job 必须全绿；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #886'
+    allowed_change_paths:
+      - app/models/auth.py
+      - app/api/auth.py
+      - app/services/auth.py
+      - app/services/admin_roles.py
+      - app/cli.py
+      - frontend/src/api/adminAudit.ts
+      - tests/backend/test_admin_customers_api.py
+      - tests/backend/test_customer_api.py
+      - tests/backend/test_auth_service.py
+      - tests/backend/test_admin_roles.py
+      - docs/api.md
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+      - frontend.test
+      - frontend.typecheck
+      - frontend.lint
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-275
+    title: 只读管理员角色前端：管理端外壳放行新角色，验收脚本接受新角色的登录审计
+    purpose: >-
+      按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §2「前端」「验收脚本」：frontend/src/api/auth.ts 的 Role 加 ADMIN_READONLY，RequireRole 让管理端外壳对 ADMIN 与 ADMIN_READONLY 都放行、只读角色走到门户转回管理端首页；scripts/acceptance/admin_customers.mjs 的 check_audit_entry 接受 LOGIN 记录的 actor_role 为 ADMIN 或 ADMIN_READONLY。不在前端按角色隐藏写按钮。合并部署后验收账号仍是 ADMIN，验收照常 PASS。
+    status: ready
+    depends_on:
+      - AIH-TASK-274
+    acceptance_criteria:
+      - '实现与设计文件 §1「明确不做」第 2 条、§2「前端」「验收脚本」一致；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明。不改任何后端文件；不装依赖；不改 .platform/ 与 planning-v1 块'
+      - 'frontend/src/api/auth.ts：加 ROLE_ADMIN_READONLY = "ADMIN_READONLY"，Role 类型包含它；frontend/src/routes/RequireRole.tsx：未知角色仍画错误态、不默认放行；管理端外壳接受 ADMIN 与 ADMIN_READONLY，门户外壳只接受 CUSTOMER；HOME_OF 给只读角色管理端首页；frontend/src/routes/index.tsx 的管理端那一层随 RequireRole 的接口调整；其余页面与写按钮不改'
+      - 'frontend/src/routes/RequireRole.test.tsx 加用例：/me 返回 ADMIN_READONLY 时管理端页面画出、访问门户页面被转回管理端首页；CUSTOMER 访问管理端仍被转到门户首页；未知角色仍画错误态；既有用例不放宽'
+      - 'scripts/acceptance/admin_customers.mjs：check_audit_entry 对 actor_role 的断言改为 ADMIN 或 ADMIN_READONLY 之一（不接受别的值），文件头第 287 行附近的步骤说明同步；其余步骤与约束不改。部署后浏览器验收：沿用已有步骤 login、open_audit、check_audit_entry，照跑仍应 PASS；沿用验收脚本已有的约束；脚本只执行 stdin 里 steps 列出的步骤'
+      - 'allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；CI 的 frontend job（含 build）必须全绿；复选框只允许 [ ] / [x]；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #886（本任务是前端与脚本，引用它只为让审查拿到契约）'
+    allowed_change_paths:
+      - frontend/src/api/auth.ts
+      - frontend/src/routes/RequireRole.tsx
+      - frontend/src/routes/RequireRole.test.tsx
+      - frontend/src/routes/index.tsx
+      - scripts/acceptance/admin_customers.mjs
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+      - frontend.test
+      - frontend.typecheck
+      - frontend.lint
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    acceptance:
+      kind: browser
+      command: acceptance.browser
+      timeout_seconds: 300
+      writes: false
+      steps:
+        - login
+        - open_audit
+        - check_audit_entry
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-276
+    title: 只读管理员角色文档：运维手册写降权与临时升权，写入型夹具核对改为升权后降回
+    purpose: >-
+      按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §1 完成标准 6 与 §11 第 3 行：docs/runbook.md 新增「验收管理员（只读角色）」一节，写 admin-role 的降权、临时升权、降回与回读；现有用验收专用管理员做写入核对的步骤改为升权 → 核对 → 降回 → 回读；docs/TODO.md 勾掉「测试专用验收夹具」里第一个真实客户之前处置账号那一项。只改文档。合并前生产降权已由管理员完成（本条目上方注释）。
+    status: ready
+    depends_on:
+      - AIH-TASK-275
+    acceptance_criteria:
+      - '内容以设计文件 §1、§2「改角色命令」「上线顺序与生产操作」、§5、§6 残余风险为准；只写已合并的实现（AIH-TASK-274、275）实际的命令名、参数与输出；命令在 api 容器里执行，写法照 docs/runbook.md 已有的 app.cli 命令（例如首条税务政策的发布）；不写主机名、IP、地址、邮箱、凭据，验收账号只用 users 第 2 行指代'
+      - 'docs/runbook.md 新增「验收管理员（只读角色）」一节，照「本文件的写法」的结构：这个账号是什么、为什么只读（设计 §1 问题与 §6 残余风险：泄露仍能读全部客户数据）；降权命令与预期输出；临时升权做写入核对的四步（升为 ADMIN、核对、降回 ADMIN_READONLY、原样重跑降权命令回读，输出必须是 user 2: ADMIN_READONLY (unchanged)），--reason 写核对的名称、不写个人数据；时限写成：升权只为一次具体的核对，核对做完立刻降回，同一次操作内完成，不跨日、不为下一次核对预先升权（设计 §2 第 4 步只说写时限、没给数值，登记时定，以本契约为准）；验收 FAIL 时升回的应急（设计 §5）；代码回滚前先升回（设计 §8）'
+      - 'docs/runbook.md 里现有用验收专用管理员做写入的步骤（Rebill 确认前的夹具核对、夹具补退、夹具门户账号开通，约第 2385–2422、2407、2810 行）各加一句：开始前按新一节升权、做完降回并回读；第 2093、2162 行附近「不得用验收专用管理员」的两处补一句：它平时是只读角色，本来也做不了'
+      - 'docs/TODO.md：只把「测试专用验收夹具」一节里「第一个真实客户进生产之前，必须重新处置这个账号」那一项由 [ ] 改为 [x]，并在该项末尾补一句：2026-12 选定降为只读角色（设计 #886，AIH-TASK-274..276）；不改别的勾选项、不新增记录段、不改 planning-v1 块'
+      - 'PR 正文「已知未做 / 留给后续」写明：生产降权已在本 PR 合并前完成（写降权命令的输出与之后一次 PASS 的验收），Worker 没有连生产；spec §51 只列 ADMIN 与 CUSTOMER，是否补一句由 Kelvin 定'
+      - '只改本任务 allowed_change_paths 里的文件；不改代码、测试、.platform/ 与 .github/；不改已批准的设计文件；复选框只允许 [ ] / [x]；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #886'
+    allowed_change_paths:
+      - docs/runbook.md
+      - docs/TODO.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
