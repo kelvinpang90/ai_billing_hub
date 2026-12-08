@@ -15633,7 +15633,7 @@ tasks:
     title: 数据库账号拆分接线：常驻服务改用运行账号，部署在迁移前建号核对并以迁移账号迁移
     purpose: >-
       按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §2「接线」：docker-compose.yml 的 x-backend 连接串改用 BILLING_MYSQL_RUNTIME_USER / BILLING_MYSQL_RUNTIME_PASSWORD；deploy/deploy.sh 在等到 mysql 健康之后、迁移之前跑 db-runtime-account（AIH-TASK-271），迁移那一条改用迁移账号的连接串，口令只经环境变量名传；deploy/config_snapshot.sh 的防泄漏检查加上运行口令；CI 的 compose 校验 job 补上新的必填键。.env.example 已由管理员在 #882 写出，本任务不改。合并前的管理员前置条件见本条目上方注释，Worker 不做。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-271
     acceptance_criteria:
