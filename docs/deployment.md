@@ -575,7 +575,7 @@ point-in-time recovery**，而 binlog 必须**至少每 5 分钟**离机一次�
 | `full/billing-<UTC 时间戳>.sql.enc` | 每日全量 | **35 天** | R2 lifecycle |
 | `binlog/<server_uuid>/binlog.NNNNNN.enc` | binlog | **35 天** | R2 lifecycle |
 | `monthly/billing-YYYYMM.sql.enc` | 当月第一份成功的全量 | **366 天**（12 个月，闰年不少一天） | R2 lifecycle |
-| `yearly/billing-YYYY.sql.enc` | 当年第一份成功的全量 | **永久** | 无规则 |
+| `yearly/billing-YYYY.sql.enc` | 当年第一份成功的全量 | **永久**；K16（ADR-0017，2026-11-23 批准）改为 **7 年**（2557 天，含两个闰日不少一天） | R2 lifecycle `yearly-7y`，**待管理员在控制台配**，配好之前仍是永久 |
 | `logs/billing-logs-<UTC 时间戳>.tar.gz.enc` | 每天一份的容器日志归档（§7.1） | **35 天** | R2 lifecycle |
 | `config/billing-config-<UTC 时间戳>.txt.enc` | 每天一份的部署配置快照（§5.2.8） | **366 天** | R2 lifecycle。⚠️ 留得比别的久：它只有 1 KB 量级，而「机器没了 40 天后才发现」时，它是「要填哪些键」的唯一来源 |
 
@@ -602,8 +602,10 @@ point-in-time recovery**，而 binlog 必须**至少每 5 分钟**离机一次�
 | `monthly-full-366d` | `monthly/` | 366 |
 | `logs-35d` | `logs/` | 35 |
 | `config-366d` | `config/` | 366 |
+| `yearly-7y` | `yearly/` | 2557（K16，待配） |
 
-⚠️ **不要建一条前缀为空、或覆盖 `yearly/` 的规则**：那会连永久保留的年备份一起删掉。
+⚠️ **不要建一条前缀为空的规则**：那会连年备份一起按短期限删掉。`yearly/` 只能有 `yearly-7y` 这一条，天数填 2557，
+不要填成 366 或 35。2026 年的年备份（`yearly/billing-2026.sql.enc`，2026-09-15 上传）按这条规则在 2033 年 9 月前后过期。
 
 **生产上已配**（2026-09-15 三条，2026-09-16 补上 `logs-35d`，2026-09-17 补上 `config-366d`；Kelvin 在控制台配）：`full/` 35 天、`binlog/` 35 天、`monthly/` 366 天、`logs/` 35 天、`config/` 366 天，
 外加 R2 自带的「未完成分片上传 7 天中止」；`yearly/` 不受任何规则影响。⚠️ 第一次配时 `monthly` 的前缀被填成了
