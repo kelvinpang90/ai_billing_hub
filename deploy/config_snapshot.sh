@@ -137,8 +137,8 @@ log "collecting the deployment snapshot"
 # ⚠️ **上传之前先自查一遍**：万一哪天有人把 `--no-interpolate` 去掉，或者往 `.env`
 # 的键名里塞了值，这里要当场拦住 —— 一份带口令的快照传上去就收不回来了。
 LEAKED=0
-for key in BILLING_MYSQL_ROOT_PASSWORD BILLING_MYSQL_PASSWORD BILLING_BACKUP_PASSPHRASE \
-           R2_SECRET_ACCESS_KEY R2_ACCESS_KEY_ID BILLING_SMTP_PASSWORD; do
+for key in BILLING_MYSQL_ROOT_PASSWORD BILLING_MYSQL_PASSWORD BILLING_MYSQL_RUNTIME_PASSWORD \
+           BILLING_BACKUP_PASSPHRASE R2_SECRET_ACCESS_KEY R2_ACCESS_KEY_ID BILLING_SMTP_PASSWORD; do
     value="$(env_value "$key")"
     [ -n "$value" ] || continue
     if grep -qF -- "$value" "$PLAIN"; then

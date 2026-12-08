@@ -204,6 +204,7 @@ jobs:
           # 只为让 `${VAR:?}` 有值，不是任何真实环境的凭据。
           BILLING_MYSQL_ROOT_PASSWORD: ci-validation-only
           BILLING_MYSQL_PASSWORD: ci-validation-only
+          BILLING_MYSQL_RUNTIME_PASSWORD: ci-validation-only
         run: |
           docker compose --env-file .env.example config --quiet
           docker compose build api frontend
