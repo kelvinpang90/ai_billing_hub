@@ -77,6 +77,8 @@
 - 原因：Worker 的沙箱跑不了 `tests.backend`，参数化成 `[sqlite]` / `[mysql]` 的用例要到 CI 的 MySQL 分片才第一次真跑；AIH-TASK-051 run `7fe4822e` 就挂在这里（评审通过，CI 不过）
 - **跨文件共用的 fixture 在 `tests/backend/conftest.py` 里注册**，定义放在不以 `test_` 开头的辅助模块（例如 `tests/backend/ai_mysql_world.py`）。不要在用例模块里写 `mysql_world = test_xxx.mysql_world` 这种转引用：漏写一行就是 `fixture 'mysql_world' not found`，同样只在 CI 才暴露（AIH-TASK-067 run `9e7e38aa`）。辅助模块被 conftest 导入时还没执行 `pytest_configure`（xdist 换库名），环境变量要在 fixture 里读，不能在模块顶层读
 - **要确认「对方确实在等行锁」时查 `performance_schema.data_lock_waits`，不查 `information_schema.INNODB_TRX`。**INNODB_TRX 是一份不满 0.1 秒不刷新的缓存，而且不分库（xdist 各 worker 的库在同一台 MySQL 上），50 毫秒轮询可能一直读到旧快照、也可能数到别的 worker 的等待。联 `performance_schema.data_locks`，按 `DATABASE()` 与表名过滤（需要区分等待方时再经 `performance_schema.threads` 对上它的 `CONNECTION_ID()`），写法见 `tests/backend/test_session_revocation_concurrency.py` 的 `_WAITING_ON_TABLE`。AIH-TASK-131 run `07489d13` 的测试用 INNODB_TRX 等锁：Worker 的 PR 上碰巧过了，换一次 CI 就在 10 秒内一直没看到等待而失败（#496）
+- **测试里的口令、密钥、令牌字面量不带数字。**CI 的 `secret-scan`（gitleaks 默认规则）会把赋给名字里带 password / secret / token / key 的变量、带数字又够长的字面量判成泄漏（规则 `generic-api-key`）；不带数字的短语不命中，照现有测试写成 `"a-perfectly-fine-passphrase"` 这种。格式只许字母数字时（例如运行账号口令 `[A-Za-z0-9]{24,}`）用纯字母；用例确实需要数字就拼出来（`"Aa1" * 8`），不写成一整段字面量
+- 原因：Worker 的沙箱不跑 `secret-scan`，到 CI 才暴露；gitleaks 逐个扫 PR 里的提交，追加提交修不掉，只能换一个只含干净提交的 PR。AIH-TASK-271 run `9dcd9133` 挂在这里（#884：带数字的 24 位样例口令被命中，同一次扫描里紧挨着的纯字母口令没有命中）；更早的 AIH-TASK-011 是示例 uuid（#114）
 
 ## 登记任务时的浏览器验收约定
 
