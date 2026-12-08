@@ -291,6 +291,47 @@ Beat 条目 `retention-purge` 每天 20:17 UTC（马来西亚 04:17，排在 03:
 
 ---
 
+## 数据库账号
+
+依据：设计闸门 #881 v3（[AIH-TASK-271-db-account-split.md](design/AIH-TASK-271-db-account-split.md) §2「账号」「接线」、§6、§8），
+实现 AIH-TASK-271（`app/services/db_runtime_account.py`、`app/cli.py:214-231`）与 AIH-TASK-272（`docker-compose.yml:64`、
+`deploy/deploy.sh:363-395`）。轮换、核对失败、应急退回与恢复时的授权调整见 [runbook.md「数据库账号」](runbook.md#数据库账号)。
+
+| 账号 | 由谁建 | 权限 | 谁用 | 口令在 `.env` 的哪个键 |
+| --- | --- | --- | --- | --- |
+| root | `mysql:8.4` 镜像入口 | 全部 | 健康检查、备份、binlog、恢复、`restore-verify`、`db-runtime-account` | `BILLING_MYSQL_ROOT_PASSWORD` |
+| 迁移账号（`BILLING_MYSQL_USER`，缺省 `billing`） | 镜像入口（`docker-compose.yml:194-198`） | `<库名>`.* ALL；所有触发器的 DEFINER | 只在 `deploy.sh` 的迁移步骤用；人工运维查询（runbook 里 `mysql -u"$MYSQL_USER"`）照旧 | `BILLING_MYSQL_USER` / `BILLING_MYSQL_PASSWORD` |
+| 运行账号（`BILLING_MYSQL_RUNTIME_USER`，缺省 `billing_app`） | `python -m app.cli db-runtime-account`，每次部署幂等执行 | `<库名>`.* 上 SELECT、INSERT、UPDATE、DELETE（`RUNTIME_PRIVILEGES`，`app/services/db_runtime_account.py:44`），没有任何 DDL | api、worker、beat，以及在这些容器里跑的 CLI（`create-admin` 等） | `BILLING_MYSQL_RUNTIME_USER` / `BILLING_MYSQL_RUNTIME_PASSWORD`（必填，只允许字母数字、至少 24 位） |
+
+- 常驻服务的 `BILLING_DATABASE_URL` 是运行账号的连接串（`docker-compose.yml:64`），任何常驻服务的环境变量里都没有迁移账号与 root 的口令。
+  `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD` 时 compose 插值直接报错（后果见 runbook「数据库账号」）。
+- 运行账号名不得与迁移账号名相同。
+- 账号语句以 `sql_log_bin = 0` 执行，不进 binlog；运行账号不在业务库的 dump 里，恢复后由第一次部署重建（设计 §8「恢复」）。
+
+**部署顺序**（`deploy/deploy.sh`）：拉镜像 → 起 mysql、等健康 → 建号核对 → 迁移 → `compose up` → 等健康、冒烟（失败自动回滚，与以前相同）。
+
+1. 从 `.env` 字面读出 `BILLING_MYSQL_ROOT_PASSWORD`、`BILLING_MYSQL_USER`（缺省 `billing`）、`BILLING_MYSQL_PASSWORD`、`BILLING_MYSQL_DATABASE`
+   （缺省 `billing`）、`BILLING_MYSQL_RUNTIME_USER`（缺省 `billing_app`），root 或迁移账号口令缺就停（`deploy/deploy.sh:366-375`）。
+2. 运行账号名等于迁移账号名就停（`deploy/deploy.sh:379-380`）。
+3. **建号核对**：`docker compose run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`
+   （`deploy/deploy.sh:384-387`）。root 建号（已存在时不改口令）、授权、核对授权**恰好**是 USAGE 加四项 DML，再用运行账号登录一次；
+   成功打印 `db runtime account <名>@% ok on <库名>`。授权多一项少一项、口令登不进去，部署都在迁移之前停下，应用容器未动、旧版本照跑。
+4. **迁移改用迁移账号**：只对迁移那一条命令把 `BILLING_DATABASE_URL` 设成迁移账号的连接串，经 `-e BILLING_DATABASE_URL` 传入
+   （`deploy/deploy.sh:391-395`）。连接串不 export，之后的 `compose up` 与回滚看不到它。
+
+两处口令都只经 `-e 变量名` 从脚本进程的环境传给一次性容器，不出现在 docker 命令行上。
+
+**本地开发**：已有的本地 mysql 卷里没有运行账号，第一次要手工跑一次（与 `.env.example` 那句一致；`-e` 只写变量名，先在 shell 里设好 root 口令，
+做法见 runbook「数据库账号」的「本地第一次建号」）：
+
+```bash
+docker compose run --rm --no-deps -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account
+```
+
+镜像入口只建 root 与迁移账号，所以本地不走 `deploy.sh` 时，新建的卷同样要先跑这一条，api、worker、beat 才连得上库。
+
+---
+
 ## 3. 进程模型（T0.10 基线的直接输出）
 
 现状：`Dockerfile` 的 CMD 是 `uvicorn app.main:app`，**没有 `--workers`**，也就是单进程。
@@ -1386,7 +1427,7 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
 | 文件 | 干什么 | 验证到什么程度 |
 | --- | --- | --- |
 | [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | 构建镜像 → 推 ghcr → ssh 上去跑脚本 | ⚠️ **从未在真实 VPS 上执行过** |
-| [`deploy/deploy.sh`](../deploy/deploy.sh) | 等库 → 迁移 → 换版本 → 等健康 → 冒烟 → 失败回滚 | ✅ **本地栈上整套演练过**，成功与回滚两条路都跑通 |
+| [`deploy/deploy.sh`](../deploy/deploy.sh) | 等库 → 建号核对（运行账号）→ 迁移（迁移账号）→ 换版本 → 等健康 → 冒烟 → 失败回滚（账号两步见[「数据库账号」](#数据库账号)） | ✅ **本地栈上整套演练过**，成功与回滚两条路都跑通 |
 
 ⚠️ **逻辑放脚本里不放 YAML 里，只有一个理由**：YAML 里的步骤没有任何办法在生产
 之外跑一遍，而迁移顺序、健康等待、回滚恰恰是最不该第一次就在生产上验的东西。

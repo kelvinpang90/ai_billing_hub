@@ -2,7 +2,7 @@
 
 > spec §136 要求 runbook 覆盖 18 个故障场景。**这份文件按场景逐个补，不预留空条目** ——
 > 空标题会让人以为「已经有预案了」。
-> 最后更新：2026-11-27
+> 最后更新：2026-12-08
 
 ---
 
@@ -821,7 +821,9 @@ Let's Encrypt 正常在剩 30 天时续期，所以剩 21 天还没换 = **续�
    脚本会拉回全量、解密、导入，再重放它之后**全部**的 binlog（PITR）。
    要恢复到误操作之前的某一刻就给第三个参数（UTC 时间）
 8. **对账**（见下一节），**通过之后**再往下走
-9. **切换并起全栈**：把恢复库切成生产库名（改名或改 `.env` 里的 `BILLING_MYSQL_DATABASE`），然后
+9. **切换并起全栈**：把恢复库切成生产库名（改名或改 `.env` 里的 `BILLING_MYSQL_DATABASE`）。
+   ⚠️ 库名因此变了时，先按[「数据库账号」](#数据库账号)「恢复」里「恢复时库名变了」的两步调整迁移账号与运行账号的授权
+   （新主机上只需第 1 步，运行账号由这次部署重建）。然后
    ```bash
    BILLING_IMAGE_REPO=ghcr.io/<owner>/<repo> \
    BILLING_FRONTEND_IMAGE_REPO=ghcr.io/<owner>/<repo>-frontend \
@@ -893,7 +895,11 @@ BILLING_IMAGE=ghcr.io/<owner>/<repo>:<第 4 步那个 SHA> deploy/restore_verify
 但演练主机**不是**生产，下面几条与真出事时不同：
 
 - ⚠️ **不起 worker 与 beat，也不跑 `deploy/deploy.sh`**（它会起七个服务）：恢复库里的待投递事件、项目的状态 webhook 地址、
-  待发的邮件都是真的，worker 一起就会向真实客户和外部服务发出去，没有任何开关拦得住。第 9 步只起 `redis` 与 `api`，
+  待发的邮件都是真的，worker 一起就会向真实客户和外部服务发出去，没有任何开关拦得住。第 9 步只起 `redis` 与 `api`。
+  ⚠️ 不跑 `deploy.sh` 就没有东西建运行账号，api 会连不上库，所以起 api 之前先建号：按[「数据库账号」](#数据库账号)从 `.env` 读出 root 口令并 export，
+  再跑 `BILLING_IMAGE=ghcr.io/<owner>/<repo>:<SHA> docker compose run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`，
+  确认最后一行是 `db runtime account <运行账号>@% ok on <库名>` 后 unset。演练恢复库改了 `BILLING_MYSQL_DATABASE` 时这条命令按新库名授权；
+  演练不跑迁移，迁移账号那一步不需要。然后起 `redis` 与 `api`，
   镜像在命令行上给：`BILLING_IMAGE=ghcr.io/<owner>/<repo>:<SHA> docker compose up -d --no-deps redis api`，再看 `/readyz`。
   这是「不要用 `docker compose up -d` 起应用」那一条在演练里唯一的例外：镜像已经显式给出
 - ⚠️ **不装 cron**：`binlog_ship.sh` 与 `backup.sh` 会把演练主机的 binlog 与全量推进生产用的 R2，弄断真正的 binlog 链
@@ -3360,6 +3366,168 @@ SQL
 - **不跨租户转交通知**，转交时不附泄露的数据
 - **不生成新的主密钥覆盖旧的**：所有已有密文会一起解不开（见「主密钥」一节）
 - **不自行决定不通知**：是否通知专员与数据主体由 Kelvin 决定；72 小时从发现时刻起算，不要等评估完美再报
+
+---
+
+## 数据库账号
+
+**首次编写：2026-12-08（AIH-TASK-273）。依据：设计闸门 #881 v3（[AIH-TASK-271-db-account-split.md](design/AIH-TASK-271-db-account-split.md)
+§1「明确不做」、§2「账号」「接线」、§5、§6、§8「恢复」）；`deploy/deploy.sh:363-395`；`app/services/db_runtime_account.py:220-288`；
+`docker-compose.yml:64`、`:194-198`。**三个账号的权限、用途与部署顺序见 [deployment.md「数据库账号」](deployment.md#数据库账号)。
+这一节只把设计里的处理写成步骤，不新增政策。
+
+⚠️ 下面的 `<部署目录>`、`<运行账号>`、`<旧名>`、`<迁移账号>`、`<新库>`、`<旧库>`、`<SHA>`、`<列出的权限>`、`<列出的作用域>` 都是占位符。
+
+**root 语句的执行方式**（这一节所有以 root 执行的 SQL 都这样跑）：经 mysql 容器、SQL 从标准输入给、第一句是 `SET SESSION sql_log_bin = 0;`。
+root 口令只在 mysql 容器自己的环境变量里，不出现在任何命令行上：
+
+```bash
+cd <部署目录>
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+SET SESSION sql_log_bin = 0;
+-- 这里写下面各步给出的语句
+SQL
+```
+
+**只读核对**（随时可跑，同样以 root，因为看别的账号的授权与全部连接要 root）：
+
+```bash
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+SET SESSION sql_log_bin = 0;
+-- 运行账号的授权：应恰好两行，USAGE ON *.* 与 SELECT, INSERT, UPDATE, DELETE ON `<库名>`.*
+SHOW GRANTS FOR '<运行账号>'@'%';
+-- 各账号的连接数：应用连接应都来自运行账号
+SELECT user, COUNT(*) FROM information_schema.processlist GROUP BY user;
+SQL
+```
+
+**需要先把 root 口令放进 shell 环境的地方**（只有季度演练与本地第一次建号：`-e BILLING_MYSQL_ROOT_PASSWORD` 只写变量名，值从当前 shell 取）：
+照 `deploy/restore_verify.sh` 的 `env_value`，从 `.env` 字面读出后 export，不手敲口令、不 echo，用完 unset：
+
+```bash
+export BILLING_MYSQL_ROOT_PASSWORD="$(sed -n 's/^BILLING_MYSQL_ROOT_PASSWORD=//p' .env | head -1)"
+# …… 跑需要它的那条命令 ……
+unset BILLING_MYSQL_ROOT_PASSWORD
+```
+
+本地第一次建号（已有的本地 mysql 卷里没有运行账号；与 `.env.example` 那句一致）：先按上面 export，再跑
+`docker compose run --rm --no-deps -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`。
+
+**人工查询仍在 mysql 容器里用迁移账号**：runbook 各节的 `docker compose exec mysql sh -c 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE" …'`
+不变，mysql 容器里的 `MYSQL_USER` 就是迁移账号（`docker-compose.yml:197`）。⚠️ 迁移账号仍有 DDL，人工查询只用只读语句。
+
+### 怎么发现
+
+| 信号 | 说明 |
+| --- | --- |
+| 部署失败：`the runtime database account check failed; the application containers are untouched` | 建号核对（`db-runtime-account`）没过，见下面「立刻做什么」的表；上面几行是命令自己的标准错误 |
+| 部署失败：`BILLING_MYSQL_RUNTIME_USER equals BILLING_MYSQL_USER (…)` | 运行账号名配成了迁移账号名（`deploy/deploy.sh:379-380`）；应急退回之后的每次部署也停在这里 |
+| 部署失败：`pull failed; nothing has been changed yet`，前面有 `set BILLING_MYSQL_RUNTIME_PASSWORD in .env (copy .env.example)` | `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD`：compose 插值报必填错误，`deploy.sh:308` 的 `ps` 吞掉错误，`deploy.sh:330` 的 `pull` 失败 |
+| `ai_billing_hub binlog` / `ai_billing_hub full backup` 心跳 DOWN，同时上一条部署失败 | 同上：缺键时备份与 binlog 推送也停了（见「影响什么」） |
+| `/readyz` 失败、api / worker 日志里 ERROR 1142 / 1044 | 运行账号缺某条路径要用的权限，或运行账号失效；落在现有的服务维度（设计 §8「监控」） |
+
+部署失败走现有部署通知（GitHub + Telegram）。
+
+### 影响什么
+
+| 情形 | 影响 |
+| --- | --- |
+| 建号核对没过、运行账号名等于迁移账号名 | 部署在迁移之前停下：应用容器与数据库都没动，旧版本照跑 |
+| `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD` | 部署在取镜像处停下，应用容器与数据库都没动、旧版本照跑；**但**部署工作流已把宿主机检出切到新提交，磁盘上已是新 compose。`backup.sh`、`binlog_ship.sh`、`monitor.sh` 用同一份 compose（`deploy/backup.sh:33`、`deploy/binlog_ship.sh:28`、`deploy/monitor.sh:53`），也会在 compose 插值处失败：夜间全量与 binlog 离机推送暂停，RPO 窗口随时间变大，由已有的心跳维度告警发现 |
+| 应急退回期间 | 常驻服务回到旧的单账号行为（又有 DDL）；之后的部署全部停在账号名检查，直到回退或修复 |
+| 上线后某条低频路径撞到缺权限 | 该任务报 ERROR 1142、事务回滚、本轮无副作用；修复后下一轮自动重跑 |
+
+### 立刻做什么
+
+1. 看部署日志里 `db-runtime-account` 的标准错误（只含账号名、库名、作用域与权限名，不含口令），按下表处理：
+
+   | 标准错误 | 处理 |
+   | --- | --- |
+   | `grants of <运行账号>@% are not exactly …`，后面有 `extra on <作用域>: <权限>` | **授权多出**：按下面「授权多出」由 root 逐项 REVOKE，再重跑部署 |
+   | 同上，只有 `missing on …` | 授权少了：直接重跑部署，`GRANT` 会补上 |
+   | `cannot log in as <运行账号>@% (…); if the account already exists with another password, do not align it: rotate by renaming the runtime account (docs/runbook.md)` | **口令不一致**：按下面「换名轮换」处理，**不对齐旧账号的口令** |
+   | `the runtime account name must match …` / `the runtime account password must match [A-Za-z0-9]{24,}` / `the database name must match …` / `BILLING_MYSQL_ROOT_PASSWORD is not set`（退出码 2，没有连库） | 改 `.env` 里对应的键（先备份 `.env`）后重跑部署 |
+   | `could not create or check <运行账号>@% as the MySQL superuser (…)` | root 登录失败或 mysql 不可达：按「MySQL 不可用」查明原因后重跑，只试一次 |
+
+2. `.env` 缺 `BILLING_MYSQL_RUNTIME_PASSWORD`：补上这个键（先备份 `.env`；只允许字母数字、至少 24 位），重跑部署。cron 下一轮自动恢复，
+   之后按「备份失败：全量备份与 binlog 离机」的「恢复」确认两个心跳回绿。
+
+**授权多出**：标准错误每一行 `extra on <列出的作用域>: <列出的权限>` 对应一条 REVOKE（`<运行账号>` 是那一行里 `@%` 前面的名字）。
+先用上面的只读核对看一遍 `SHOW GRANTS`，再按 root 语句的执行方式执行：
+
+```bash
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+SET SESSION sql_log_bin = 0;
+REVOKE <列出的权限> ON <列出的作用域> FROM '<运行账号>'@'%';
+-- 列出的权限里有 GRANT OPTION（多出 WITH GRANT OPTION）时，那一项单独写：
+REVOKE GRANT OPTION ON <列出的作用域> FROM '<运行账号>'@'%';
+SQL
+```
+
+然后重跑部署。列出的作用域是 `(unrecognised grant)` 时它不是一个能 REVOKE 的作用域（`SHOW GRANTS` 里有认不出的行，例如角色授权），
+不套这个模板：停下，看只读核对里 `SHOW GRANTS` 的原文再定。
+
+**换名轮换**（口令不一致时，或要轮换运行账号口令时；设计 §6，不改原账号的口令）：
+
+1. 先备份 `.env`，再把 `BILLING_MYSQL_RUNTIME_USER` 换成一个新名字（例如带年月后缀），`BILLING_MYSQL_RUNTIME_PASSWORD` 换成新口令
+   （只允许字母数字、至少 24 位）。口令不一致时口令可以沿用 `.env` 里已有的那个，只换名字。用编辑器改，不 echo、不贴出来
+2. 照手工部署当前生产 SHA 的做法重跑 `deploy.sh`：GitHub Actions 的 Deploy（`workflow_dispatch`），`ref` 填 `.last-good-deploy` 里的 SHA
+   （[deployment.md](deployment.md) §9.5）。`db-runtime-account` 建出新账号并核对，常驻服务换成新账号；切换前旧容器继续用旧账号，旧账号一直有效，没有断连窗口
+3. 部署健康后，用只读核对里的 `SELECT user, COUNT(*) FROM information_schema.processlist GROUP BY user` 确认旧账号已没有连接，再由 root 删掉旧账号：
+
+   ```bash
+   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+   SET SESSION sql_log_bin = 0;
+   DROP USER IF EXISTS '<旧名>'@'%';
+   SQL
+   ```
+
+**应急退回**（新版本因运行账号权限而出问题、来不及等回退 PR 时；临时手段）：先备份 `.env`，把 `BILLING_MYSQL_RUNTIME_USER` /
+`BILLING_MYSQL_RUNTIME_PASSWORD` 临时改成迁移账号（`BILLING_MYSQL_USER` / `BILLING_MYSQL_PASSWORD`）的值，再 `docker compose up -d`，
+常驻服务立刻退回旧的单账号行为。⚠️ 之后的每一次部署都会停在 `deploy.sh` 的「运行账号名等于迁移账号名」检查（早于建号核对与迁移），
+直到回退 AIH-TASK-272 的 PR，或者修好问题、把这两个键改回运行账号的值再部署。
+
+### 恢复
+
+1. 部署成功、日志里有 `db runtime account <运行账号>@% ok on <库名>`
+2. 只读核对：`SHOW GRANTS` 恰好两行；processlist 里应用连接都来自运行账号；`/readyz` 正常
+3. 缺键的情形：`ai_billing_hub binlog` 与 `ai_billing_hub full backup` 回到 up；停推的时间窗写进事故记录，它就是那段时间的真实 RPO
+4. 应急退回过的：两个键已改回运行账号的值（或 AIH-TASK-272 已回退），且之后的一次部署成功
+
+**恢复时库名变了**（灾难恢复第 9 步改了 `BILLING_MYSQL_DATABASE`，或在原主机恢复到新库后切过去；设计 §8「恢复」）。
+业务库的 dump 不含账号，账号语句也不进 binlog。下次部署前由 root 做两步，执行方式同上：
+
+1. **迁移账号补上新库的授权**（镜像入口只在 mysql 卷第一次初始化时给 `BILLING_MYSQL_DATABASE` 那个库授权，迁移账号在新库上没有权限，
+   部署的迁移步骤会失败）。与镜像入口相同的授权：
+
+   ```bash
+   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+   SET SESSION sql_log_bin = 0;
+   GRANT ALL PRIVILEGES ON `<新库>`.* TO '<迁移账号>'@'%';
+   SQL
+   ```
+
+2. **运行账号已存在时，收回它在旧库上的授权**（`db-runtime-account` 会给新库授权，但删库、换库都不会收回旧库上的库级授权，核对会判为作用域多出而停下）：
+
+   ```bash
+   docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot' <<'SQL'
+   SET SESSION sql_log_bin = 0;
+   REVOKE SELECT, INSERT, UPDATE, DELETE ON `<旧库>`.* FROM '<运行账号>'@'%';
+   SQL
+   ```
+
+   在新主机上恢复时运行账号不存在，不需要这一步：运行账号由恢复后的第一次部署重建。
+
+部署流水线不自动做这两步：「库名变了」只在恢复这一人工流程里发生。季度演练起 api 之前的建号见[「季度演练」](#季度演练在另一台机器上走一遍)。
+
+### 绝不能做什么
+
+- **不要在原账号上改运行账号的口令，也不要去对齐旧账号的口令**：改口令到容器重建之间，旧容器的新连接全部失败；轮换只用换名轮换
+- **不要把应急退回当常态**：它让常驻服务重新拿到 DDL，账本又能被 `TRUNCATE` / `DROP`；之后的部署也全部停下
+- **旧账号还有连接时不要 `DROP USER`**：先看 processlist
+- **不要在授权多出时顺手多 GRANT 或改成整库 ALL**：核对要求恰好四项 DML，多出的只按列出的差异逐项 REVOKE
+- **不要手敲或 echo 任何数据库口令**，不要把它们写进命令行参数；不要把 `.env` 贴进工单、聊天或截图
+- **不要把迁移账号或 root 的口令放进任何常驻服务的环境变量**：拆分防的就是常驻进程失守
 
 ---
 
