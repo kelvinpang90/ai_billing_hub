@@ -221,8 +221,9 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
 | `wallets` BEFORE UPDATE | 拒绝改 `tenant_id` / `currency` / `created_at`；余额或版本的变动必须对应一行刚插入的账本（Invariant 4） |
 
 ⚠️ 前置条件：MySQL `log_bin_trust_function_creators = ON`，否则应用账号建不了触发器；迁移 0006 的
-第 0 步在任何 DDL 之前检查它。⚠️ 残余风险：`TRUNCATE` / `DROP` 是 DDL，不经触发器，由
-`verify_wallet` 发现，彻底封住要拆分迁移账号与运行账号（设计 §10）。
+第 0 步在任何 DDL 之前检查它。⚠️ `TRUNCATE` / `DROP` 是 DDL，不经触发器：常驻服务用的运行账号已没有 DDL 权限
+（设计闸门 #881、AIH-TASK-272，见 [deployment.md「数据库账号」](deployment.md#数据库账号)），迁移账号与 root 仍有，口令只在宿主机 `.env`。
+仍由 `verify_wallet` 发现账本与钱包不一致。
 
 ---
 
@@ -473,8 +474,9 @@ CUSTOMER 用户或 `INVITATION` 令牌时拒绝执行；锁表、失败处理与
 DELETE 也会被拒。迁移前已有的审计行不受影响（触发器不读不改任何行）。
 
 - ⚠️ 前置条件与账本相同：`log_bin_trust_function_creators = ON`；迁移 0010 的第 0 步在任何 DDL 之前检查它。
-- ⚠️ **残余风险**：`TRUNCATE` / `DROP` 是 DDL，不经触发器；有 `TRIGGER` / `DROP` 权限的账号也能先删触发器再改数据。
-  这两条挡不住，归「迁移账号与运行账号拆分」那项运维任务。测试库正是靠 `TRUNCATE TABLE audit_logs` 清场的
+- ⚠️ `TRUNCATE` / `DROP` 是 DDL，不经触发器；有 `TRIGGER` / `DROP` 权限的账号也能先删触发器再改数据。
+  常驻服务用的运行账号已没有 DDL 权限（设计闸门 #881、AIH-TASK-272，见 [deployment.md「数据库账号」](deployment.md#数据库账号)），
+  这两条对它已封住；迁移账号与 root 仍有，口令只在宿主机 `.env`。测试库正是靠 `TRUNCATE TABLE audit_logs` 清场的
   —— 这本身就说明了为什么生产上运行账号不该有 DDL 权限。
 - SQLite 上的单元测试用 `create_all` 建表，没有这两个触发器；只追加的行为只在真 MySQL 上验
   （`tests/backend/test_migrations.py` 的 `test_0010_*`）。
@@ -1482,8 +1484,8 @@ UPDATE 写 `PROCESSED`。
 
 **定稿的对账单不可变**（INV-12）：`FINALIZED` 与 `VOID` 行的任何 UPDATE（改哪一列都一样）与 DELETE 都被拒绝；只有 `DRAFT`
 行可改可删（V1 不产生 `DRAFT` 行）。SQLite 上没有这两个触发器（与 0006 等迁移同一惯例），服务层本来就没有更新与删除路径。
-`TRUNCATE` / `DROP` 是 DDL，不经触发器（与 0006 / 0022 相同），归「迁移账号与运行账号拆分」；测试清理用关外键检查加
-`TRUNCATE`，不删触发器。
+`TRUNCATE` / `DROP` 是 DDL，不经触发器（与 0006 / 0022 相同）；运行账号已没有 DDL 权限（设计闸门 #881、AIH-TASK-272），
+迁移账号与 root 仍有，口令只在宿主机 `.env`。测试清理用关外键检查加 `TRUNCATE`，不删触发器。
 
 **迁移与回滚**（设计 §2「数据库」、§8）：
 
@@ -1805,8 +1807,8 @@ AIH-TASK-201）。
 
 **收据行不可改、不可删**（§6「数据保留」：收据行永久保留）：任何 UPDATE（改哪一列都一样）与 DELETE 都被拒绝；没有作废与更正
 （设计 §1）。因为行不可删，编号永不复用。系列表上没有触发器（`issue_receipt` 要改 `last_sequence`）。SQLite 上没有这两个触发器
-（与 0035 同一惯例），服务层本来就没有更新与删除路径。`TRUNCATE` / `DROP` 是 DDL，不经触发器（与 0006 / 0035 相同），归「迁移
-账号与运行账号拆分」；测试清理用关外键检查加 `TRUNCATE`，不删触发器。
+（与 0035 同一惯例），服务层本来就没有更新与删除路径。`TRUNCATE` / `DROP` 是 DDL，不经触发器（与 0006 / 0035 相同）；运行账号已没有
+DDL 权限（设计闸门 #881、AIH-TASK-272），迁移账号与 root 仍有，口令只在宿主机 `.env`。测试清理用关外键检查加 `TRUNCATE`，不删触发器。
 
 ### 迁移与回滚（设计 §2「数据库」、§8）
 
