@@ -59,7 +59,9 @@ x-backend: &backend
     BILLING_DEBUG: "false"
     BILLING_LOG_LEVEL: ${BILLING_LOG_LEVEL:-INFO}
     # ⚠️ 密码里出现 @ : / # 会把 DSN 解析切错位置，见 .env.example 的说明。
-    BILLING_DATABASE_URL: mysql+pymysql://${BILLING_MYSQL_USER:-billing}:${BILLING_MYSQL_PASSWORD:?set BILLING_MYSQL_PASSWORD in .env (copy .env.example)}@mysql:3306/${BILLING_MYSQL_DATABASE:-billing}?charset=utf8mb4
+    # 常驻服务用只有 DML 的运行账号（设计闸门 #881 v3）。迁移账号与 root 的口令不进任何常驻容器：
+    # 迁移由 deploy/deploy.sh 在一次性容器里以迁移账号跑，运行账号也由它在迁移之前建好、核对。
+    BILLING_DATABASE_URL: mysql+pymysql://${BILLING_MYSQL_RUNTIME_USER:-billing_app}:${BILLING_MYSQL_RUNTIME_PASSWORD:?set BILLING_MYSQL_RUNTIME_PASSWORD in .env (copy .env.example)}@mysql:3306/${BILLING_MYSQL_DATABASE:-billing}?charset=utf8mb4
     BILLING_REDIS_URL: redis://redis:6379/0
     # ⚠️ 这里给的是**路径，不是密钥**。密钥本身由下面的 secrets 挂成文件。
     # 走环境变量的话它会进 /proc/<pid>/environ、崩溃转储，并被子进程继承
@@ -178,7 +180,7 @@ services:
       # 文件小一点，单次上传的粒度就细一点，中断重传的代价也小。
       - --max-binlog-size=${BILLING_MAX_BINLOG_SIZE:-134217728}
       # 钱包账本的数据库级强制（设计闸门 #88 v6：账本只能插入、钱包只能经账本变动）
-      # 靠触发器实现，而迁移用的是应用账号。binlog 开着、这个开关关着时，没有 SUPER
+      # 靠触发器实现，而迁移用的是迁移账号。binlog 开着、这个开关关着时，没有 SUPER
       # 的账号建不了触发器（实测 ERROR 1419）。本库 binlog 是 ROW 格式，这个开关原本
       # 要防的「按语句记录时不确定的存储程序」不适用；触发器也只做 SIGNAL 与同库更新。
       # mysqldump 会导出触发器，所以恢复出来的库也需要它 —— 恢复用的是同一份 compose。

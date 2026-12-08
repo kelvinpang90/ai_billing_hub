@@ -139,6 +139,118 @@ def test_the_script_waits_for_the_database_before_migrating() -> None:
     assert waits < migrates
 
 
+DB_RUNTIME_ACCOUNT = (
+    "$COMPOSE run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api "
+    "python -m app.cli db-runtime-account"
+)
+MIGRATE = (
+    'BILLING_DATABASE_URL="$MIGRATION_DATABASE_URL" '
+    "$COMPOSE run --rm --no-deps -e BILLING_DATABASE_URL api alembic upgrade head"
+)
+
+
+def test_the_runtime_account_is_ensured_after_the_database_and_before_migrating() -> None:
+    """设计闸门 #881 v3 §2「接线」、§5：建号核对排在等到 mysql 健康之后、迁移之前，失败即停。
+
+    ⚠️ 挪到迁移之后，授权不对或口令登不进去时迁移已经跑完了；挪到等健康之前，首次部署与
+    mysql 重启后会撞上还在初始化的数据库。失败必须 die 在应用容器换版本之前，旧版本照跑。
+    """
+    script = uncommented(SCRIPT)
+    waits = script.index("wait_for_health mysql")
+    account = script.index(DB_RUNTIME_ACCOUNT)
+    migrates = script.index("alembic upgrade head")
+    assert waits < account < migrates
+    assert script.count("db-runtime-account") == 1
+    assert re.search(
+        re.escape(DB_RUNTIME_ACCOUNT)
+        + r' \\\n\s+\|\| die "[^"]*the application containers are untouched"',
+        script,
+    )
+    # root 口令 export 进本进程环境，才能被 `-e 变量名` 取到；要在那条命令之前。
+    exported = script.index('export BILLING_MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD"')
+    assert waits < exported < account
+
+
+def test_migrations_run_as_the_migration_account_set_for_that_command_only() -> None:
+    """迁移那一条只对它自己设置迁移账号的连接串；常驻服务的 compose 里只有运行账号。
+
+    ⚠️ export 出去的话，之后的 `compose up` 与回滚也会带着它；连接串格式要与 compose 的
+    那一行相同（主机 mysql、端口 3306、charset=utf8mb4），只是账号换成迁移账号。
+    """
+    script = uncommented(SCRIPT)
+    assert MIGRATE in script
+    assert script.count("alembic upgrade head") == 1
+    assert (
+        'MIGRATION_DATABASE_URL="mysql+pymysql://${MIGRATION_USER}:${MIGRATION_PASSWORD}'
+        '@mysql:3306/${DATABASE}?charset=utf8mb4"'
+    ) in script
+    assert not re.search(r"export\s+BILLING_DATABASE_URL", script)
+    assert not re.search(r"^\s*BILLING_DATABASE_URL=", script.replace(MIGRATE, ""), re.M)
+
+
+def test_one_off_containers_get_database_secrets_by_name_only() -> None:
+    """⚠️ `-e NAME=value` 会让口令出现在 `ps` 能看到的 docker 命令行上（同机还有八个项目）。
+
+    建号与迁移两条 `compose run` 的 `-e` 后面只许是变量名，值从本进程的环境里取；
+    口令与带口令的连接串也不许进日志（`log` / `die` 的参数）。
+    """
+    script = uncommented(SCRIPT)
+    runs = [line for line in script.splitlines() if "$COMPOSE run" in line]
+    assert len(runs) == 2, runs
+    assert any("db-runtime-account" in line for line in runs)
+    assert any("alembic upgrade head" in line for line in runs)
+    for line in runs:
+        passed = re.findall(r"(?:^|\s)-e\s+(\S+)", line)
+        assert passed, line
+        for name in passed:
+            assert re.fullmatch(r"[A-Z_][A-Z0-9_]*", name), line
+    secrets = (
+        "ROOT_PASSWORD",
+        "BILLING_MYSQL_ROOT_PASSWORD",
+        "MIGRATION_PASSWORD",
+        "MIGRATION_DATABASE_URL",
+        "BILLING_MYSQL_PASSWORD",
+        "BILLING_DATABASE_URL",
+    )
+    for message in re.findall(r'\b(?:log|die) "([^"]*)"', script):
+        for secret in secrets:
+            assert f"${secret}" not in message and f"${{{secret}" not in message, message
+
+
+def test_the_deploy_reads_the_database_accounts_and_refuses_a_shared_one() -> None:
+    """从 `.env` 字面读五个值（不 source），缺必填就停；运行账号名等于迁移账号名时停。
+
+    ⚠️ 后一条是 db-runtime-account 授权核对之外的第二道（设计 §2「接线」第 2 步），
+    §5 的应急退回之后的部署也停在这里 —— 必须排在建号核对与迁移之前。
+    """
+    script = uncommented(SCRIPT)
+    assert 'sed -n "s/^${1}=//p" "$ENV_FILE"' in script
+    assert "source " not in script
+    assert not re.search(r"^\s*\.\s+\"?\$ENV_FILE", script, re.MULTILINE)
+    for key in (
+        "BILLING_MYSQL_ROOT_PASSWORD",
+        "BILLING_MYSQL_USER",
+        "BILLING_MYSQL_PASSWORD",
+        "BILLING_MYSQL_DATABASE",
+        "BILLING_MYSQL_RUNTIME_USER",
+    ):
+        assert f"$(env_value {key})" in script, key
+    assert 'MIGRATION_USER="${MIGRATION_USER:-billing}"' in script
+    assert 'DATABASE="${DATABASE:-billing}"' in script
+    assert 'RUNTIME_USER="${RUNTIME_USER:-billing_app}"' in script
+    assert re.search(r'\[ -n "\$ROOT_PASSWORD" \] \|\| die "BILLING_MYSQL_ROOT_PASSWORD', script)
+    assert re.search(r'\[ -n "\$MIGRATION_PASSWORD" \] \|\| die "BILLING_MYSQL_PASSWORD', script)
+
+    shared = re.search(
+        r'\[ "\$RUNTIME_USER" != "\$MIGRATION_USER" \] \\\n'
+        r'\s+\|\| die "BILLING_MYSQL_RUNTIME_USER equals',
+        script,
+    )
+    assert shared is not None
+    assert script.index("wait_for_health mysql") < shared.start()
+    assert shared.start() < script.index(DB_RUNTIME_ACCOUNT) < script.index("alembic upgrade head")
+
+
 def test_merging_to_main_deploys_and_manual_dispatch_stays() -> None:
     """spec §99：合并到 `main` 触发部署。2026-09-18 §9.4 的前置清单全部关闭后加回。
 
@@ -2940,6 +3052,22 @@ def test_the_snapshot_checks_itself_for_secrets_before_uploading() -> None:
         assert key in script
     # 自查必须排在加密与上传之前
     assert script.index("refusing to upload") < script.index("openssl enc -aes-256-cbc")
+
+
+def test_the_snapshot_checks_all_three_database_passwords() -> None:
+    """设计闸门 #881 v3 §2「接线」：运行账号的口令同样不许进快照。
+
+    ⚠️ 查的是那个口令循环本身，不是「脚本里某处出现了这个名字」：写进注释或别处都不算数。
+    """
+    script = uncommented(CONFIG_SNAPSHOT)
+    start = script.index("for key in BILLING_MYSQL_ROOT_PASSWORD")
+    loop = script[start : script.index("; do", start)]
+    for key in (
+        "BILLING_MYSQL_ROOT_PASSWORD",
+        "BILLING_MYSQL_PASSWORD",
+        "BILLING_MYSQL_RUNTIME_PASSWORD",
+    ):
+        assert re.search(rf"\s{key}\s", loop), key
 
 
 def test_the_snapshot_checks_every_heartbeat_url_in_the_env_file() -> None:

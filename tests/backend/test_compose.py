@@ -144,6 +144,49 @@ def test_no_password_is_hardcoded_in_the_compose_file(compose: dict) -> None:
                 assert str(value).startswith("${"), f"{name}.{key} is not read from the environment"
 
 
+RUNTIME_DATABASE_URL = (
+    "mysql+pymysql://${BILLING_MYSQL_RUNTIME_USER:-billing_app}:"
+    "${BILLING_MYSQL_RUNTIME_PASSWORD:?"
+    "set BILLING_MYSQL_RUNTIME_PASSWORD in .env (copy .env.example)}"
+    "@mysql:3306/${BILLING_MYSQL_DATABASE:-billing}?charset=utf8mb4"
+)
+BACKEND_SERVICES = ("api", "celery-worker", "celery-beat")
+
+
+def test_backend_services_connect_as_the_runtime_account(compose: dict) -> None:
+    """设计闸门 #881 v3 §2「接线」：常驻服务连库用只有 DML 的运行账号，口令必填。
+
+    ⚠️ 整串比对，不是「包含」：账号部分退回 `BILLING_MYSQL_USER` / `BILLING_MYSQL_PASSWORD`，
+    常驻服务就又拿回了 DDL（TRUNCATE、DROP TRIGGER 绕过账本触发器），而栈照样起得来。
+    口令必须是 `:?` 必填：给了缺省值的话，`.env` 漏配时会悄悄拿一个错口令去连库。
+    """
+    assert compose["x-backend"]["environment"]["BILLING_DATABASE_URL"] == RUNTIME_DATABASE_URL
+    for name in BACKEND_SERVICES:
+        url = compose["services"][name]["environment"]["BILLING_DATABASE_URL"]
+        assert url == RUNTIME_DATABASE_URL, name
+
+
+def test_no_long_running_service_sees_the_migration_or_root_password(compose: dict) -> None:
+    """迁移账号与 root 的口令只在 mysql 服务自己的环境里（镜像入口建号要用）。
+
+    ⚠️ 任何别的服务拿到它们，常驻容器被攻破后读进程环境就能拿到 DDL，
+    账号拆分等于没做（设计 §6 的威胁模型）。键名与值都查：值里引用也算。
+    """
+    forbidden = ("BILLING_MYSQL_PASSWORD", "BILLING_MYSQL_ROOT_PASSWORD")
+    environments = {"x-backend": compose["x-backend"]["environment"]}
+    for name, service in compose["services"].items():
+        if name != "mysql":
+            environments[name] = service.get("environment") or {}
+    for name, environment in environments.items():
+        for key, value in environment.items():
+            for needle in forbidden:
+                assert not re.search(rf"\b{needle}\b", f"{key}={value}"), f"{name}.{key}"
+    # mysql 服务不改：镜像入口仍按这两个口令建 root 与迁移账号。
+    mysql = compose["services"]["mysql"]["environment"]
+    assert "BILLING_MYSQL_ROOT_PASSWORD" in mysql["MYSQL_ROOT_PASSWORD"]
+    assert "BILLING_MYSQL_PASSWORD" in mysql["MYSQL_PASSWORD"]
+
+
 def test_only_the_edge_proxy_is_published_to_the_host(compose: dict) -> None:
     """MySQL / Redis / api 都不对宿主机开放，唯一入口是 nginx。"""
     published = {name for name, service in compose["services"].items() if service.get("ports")}
@@ -527,7 +570,7 @@ def test_mysql_pins_its_buffer_pool(compose: dict) -> None:
 
 
 def test_mysql_lets_the_app_account_create_triggers(compose: dict) -> None:
-    """钱包账本的不可变与一一对应靠触发器（设计闸门 #88），迁移由应用账号执行。
+    """钱包账本的不可变与一一对应靠触发器（设计闸门 #88），迁移由迁移账号执行（没有 SUPER）。
 
     binlog 开着而这个开关关着时，建触发器报 ERROR 1419，迁移在生产上失败 ——
     而且 CI 用 root 连库，**CI 看不出来**。所以把开关钉在 compose 里，并由这条测试守住。

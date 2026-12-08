@@ -41,6 +41,12 @@ ENV_FILE="${BILLING_ENV_FILE:-.env}"
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
+# ⚠️ 与 backup.sh、restore_verify.sh 同一条：字面解析 `.env`，**不 source**。
+env_value() {
+    [ -f "$ENV_FILE" ] || return 0
+    sed -n "s/^${1}=//p" "$ENV_FILE" | head -1
+}
+
 # 记下这一次成功部署。⚠️ 只在**健康检查与冒烟都过了之后**调用：
 # 记早了的话，一次失败的部署会把「上一个好的」覆盖成那个坏的。
 record_last_good() {
@@ -354,8 +360,38 @@ start_database || die "cannot start the database; the application containers are
 log "waiting for the database"
 wait_for_health mysql || die "the database did not become healthy; the application containers are untouched"
 
-log "running migrations"
-$COMPOSE run --rm --no-deps api alembic upgrade head \
+# 数据库账号拆分（设计闸门 #881 v3 §2「接线」）：常驻服务用只有 DML 的运行账号，
+# 迁移账号（`BILLING_MYSQL_USER`）只在下面那一次性的迁移容器里用。
+# ⚠️ 口令只从 `.env` 读进本进程的环境，经 `-e 变量名` 传给容器，不出现在 docker 命令行与日志里。
+ROOT_PASSWORD="$(env_value BILLING_MYSQL_ROOT_PASSWORD)"
+[ -n "$ROOT_PASSWORD" ] || die "BILLING_MYSQL_ROOT_PASSWORD is not set in $ENV_FILE; the application containers are untouched"
+MIGRATION_USER="$(env_value BILLING_MYSQL_USER)"
+MIGRATION_USER="${MIGRATION_USER:-billing}"
+MIGRATION_PASSWORD="$(env_value BILLING_MYSQL_PASSWORD)"
+[ -n "$MIGRATION_PASSWORD" ] || die "BILLING_MYSQL_PASSWORD is not set in $ENV_FILE; the application containers are untouched"
+DATABASE="$(env_value BILLING_MYSQL_DATABASE)"
+DATABASE="${DATABASE:-billing}"
+RUNTIME_USER="$(env_value BILLING_MYSQL_RUNTIME_USER)"
+RUNTIME_USER="${RUNTIME_USER:-billing_app}"
+
+# ⚠️ 运行账号配成迁移账号，常驻服务就又拿回了 DDL。db-runtime-account 的授权核对也会拦下，
+# 这里更早、更清楚（§5 末尾的应急退回也停在这一步）。
+[ "$RUNTIME_USER" != "$MIGRATION_USER" ] \
+    || die "BILLING_MYSQL_RUNTIME_USER equals BILLING_MYSQL_USER ($MIGRATION_USER); the runtime account must be a separate DML-only account; the application containers are untouched"
+
+# 幂等地建好并核对运行账号：授权多一项少一项、`.env` 的口令登不进去，都在迁移之前停下。
+# 这个容器的 BILLING_DATABASE_URL 就是 compose 里运行账号的连接串。
+log "ensuring the runtime database account $RUNTIME_USER"
+export BILLING_MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD"
+$COMPOSE run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account \
+    || die "the runtime database account check failed; the application containers are untouched"
+
+# ⚠️ 迁移连接串只对迁移那一条命令设置、不 export：之后的 `compose up` 与回滚都不该看到它。
+# 格式与 docker-compose.yml 的 BILLING_DATABASE_URL 相同，只是账号换成迁移账号。
+MIGRATION_DATABASE_URL="mysql+pymysql://${MIGRATION_USER}:${MIGRATION_PASSWORD}@mysql:3306/${DATABASE}?charset=utf8mb4"
+
+log "running migrations as $MIGRATION_USER"
+BILLING_DATABASE_URL="$MIGRATION_DATABASE_URL" $COMPOSE run --rm --no-deps -e BILLING_DATABASE_URL api alembic upgrade head \
     || die "migration failed; the previous version is still running and untouched"
 
 # --------------------------------------------------------------------------
