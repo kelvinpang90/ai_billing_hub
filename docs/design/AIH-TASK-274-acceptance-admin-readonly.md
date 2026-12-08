@@ -1,6 +1,6 @@
 # DESIGN GATE — AIH-TASK-274..276 只读管理员角色：上线前把验收管理员账号降为只读
 
-状态：`READY_FOR_REVIEW` · 设计版本：`v1` · 目标 PR：待开（登记 PR 在本设计批准后开）
+状态：`READY_FOR_REVIEW` · 设计版本：`v2` · 目标 PR：待开（登记 PR 在本设计批准后开）
 负责人：Claude
 对应需求：`docs/TODO.md`「已阻塞」第一条与「测试专用验收夹具」一节的未勾项：第一个真实客户进生产之前，验收管理员账号必须降权或撤销（三选一：降到只读 / 只限本租户的角色；只在核对期间启用；撤销并把核对改回人工）。2026-09-28 Kelvin 定浏览器验收沿用这个账号，期限到第一个真实客户进生产之前。2026-12-08 Kelvin 批准的当日计划把「上线前处置验收管理员账号」列为一项；这是系统自动开出的任务，Kelvin 不在线，三选一由 Claude 按推荐项选定（理由见 §9），Kelvin 在本闸门与登记 PR 上可以改判。spec §51（一套认证、角色决定可见路由、后端独立鉴权）、§54（ADMIN 强制 2FA）
 
@@ -23,12 +23,13 @@
 3. 新增运维命令 `python -m app.cli admin-role --user-id <id> --role ADMIN|ADMIN_READONLY --reason <文字>`，在 ADMIN 与 ADMIN_READONLY 之间切换一个账号的角色，留一条 `USER_ROLE_CHANGED` 审计；不会让库里一个 ACTIVE 的 ADMIN 都不剩。
 4. 前端管理端外壳对 `ADMIN_READONLY` 放行（看到与 ADMIN 相同的页面）；验收脚本 `check_audit_entry` 接受 LOGIN 记录的 `actor_role` 为 ADMIN 或 ADMIN_READONLY。
 5. 生产上验收管理员的角色是 `ADMIN_READONLY`；之后一次部署后浏览器验收照常 PASS；审计里有那一条 `USER_ROLE_CHANGED`。
-6. `docs/runbook.md` 里所有「用验收专用管理员做写入核对」的步骤，改成「先用 `admin-role` 临时升为 ADMIN、做完立刻降回」，两次切换都留审计。
+6. `docs/runbook.md` 里所有「用验收专用管理员做写入核对」的步骤，改成「先用 `admin-role` 临时升为 ADMIN、做完立刻降回、再原样重跑一次降权命令回读，输出必须是 `user 2: ADMIN_READONLY (unchanged)`」，两次切换都留审计。验收脚本同时接受两种角色，所以忘了降回不会被验收发现；回读这一步就是为它设的。
 
 ### 明确不做
 
 - 不做「只限本租户」的管理员：管理端的每个接口都按跨租户设计，按租户收窄要逐个改查询，代价与风险都远大于本设计（§9 第 2 行）。只读角色仍能读所有客户的资料，这是残余风险，写在 §6 与 §10。
 - 不在前端按角色隐藏写按钮。只读角色只给验收机器人用，点了写按钮得到的是已有的 403 提示；藏按钮反而会让 `check_account_status` 这类「按钮存在」的验收断言失败。
+- 不给只读角色开只读的 POST 接口。管理端有三个 POST 只计算不写库（定价预览 `app/api/admin_pricing_preview.py:32`、Rebill 预览 `app/api/admin_rebills.py:73`、供应商成本对账的预览 `app/api/admin_provider_cost_reconciliations.py:67`），只读角色调它们同样得 403，这是有意的：按方法判定不做例外清单，浏览器验收也不提交这几个表单。
 - 不加管理端「改角色」接口。改角色只走 CLI（与 `create-admin` 同一个理由：能在 HTTP 上给自己提权的端点就是后门）。
 - 不改 Kelvin 自己的账号，也不处理那个账号 TOTP 泄露过的问题（另有安排）。
 - 不改验收命令 `acceptance.browser` 的登记、凭据文件的存放与交接方式（控制面的事）。
@@ -70,10 +71,10 @@ python -m app.cli admin-role --user-id <int> --role ADMIN|ADMIN_READONLY --reaso
 
 一个事务：
 
-1. `SELECT … FROM users WHERE id = :id FOR UPDATE`。不存在：stderr 一句、退出 2，不写库。
+1. **一条语句、按主键顺序加锁**：`SELECT id, role, status FROM users WHERE id = :id OR (role = 'ADMIN' AND status = 'ACTIVE') ORDER BY id FOR UPDATE`。目标行与全部 ACTIVE ADMIN 行在同一条语句里按 id 升序上锁，两条并发命令的加锁顺序一致，不会互相死锁（分两条语句先锁目标、再锁其余，两条降权会各持一行互等）。结果里没有目标 id：stderr 一句、退出 2，不写库。
 2. 当前角色不是 ADMIN / ADMIN_READONLY（即 CUSTOMER）：拒绝，退出 2。门户账号与管理员之间不互转。
-3. 当前角色已等于目标：stdout 说「unchanged」，退出 0，不写审计（重跑是核对，不是第二次变更）。
-4. 从 ADMIN 降为 ADMIN_READONLY 时：`SELECT id FROM users WHERE role = 'ADMIN' AND status = 'ACTIVE' FOR UPDATE`，除本行外一行都没有就拒绝，退出 1，提示「会让平台没有可用的 ADMIN」。锁住这些行，两个并发降权不会各自以为还剩对方。
+3. 当前角色已等于目标：stdout 说「unchanged」并带当前角色（`user <id>: <角色> (unchanged)`），退出 0，不写审计（重跑是核对，不是第二次变更；runbook 用它做回读）。
+4. 从 ADMIN 降为 ADMIN_READONLY 时：第 1 步锁到的行里，除目标外没有 ACTIVE 的 ADMIN 就拒绝，退出 1，提示「会让平台没有可用的 ADMIN」。这些行已被锁住，并发的另一条降权要等本事务结束后才读到它们，不会各自以为还剩对方。
 5. 改 `role`、`updated_at`；`record_audit(action=USER_ROLE_CHANGED, entity_type="users", entity_id=str(id), before_state={"role": 旧}, after_state={"role": 新}, reason=<--reason>, actor=None, context=RequestContext(ip_address=None, user_agent="cli"))`；提交。
 6. stdout 只打印 `user <id>: <旧> -> <新>`。**不打印、不审计邮箱**（验收账号的标识不进仓库，也不该进终端记录）。
 
@@ -119,7 +120,7 @@ python -m app.cli admin-role --user-id <int> --role ADMIN|ADMIN_READONLY --reaso
 | CUSTOMER | 任意 | — | — | — | 退出 2，不写库 |
 
 - 账号 `status`（ACTIVE / DISABLED）不受影响；DISABLED 的账号也可以改角色（只影响它被启用之后的权限），但「至少剩一个 ADMIN」只数 ACTIVE 的。
-- 并发：两条命令都对目标行与所有 ACTIVE ADMIN 行 `FOR UPDATE`，后到的那条等锁后重读，看到的是前一条提交后的状态。
+- 并发：两条命令都用同一条语句按 id 升序锁目标行与所有 ACTIVE ADMIN 行（§2 第 1 步），后到的那条在第一把冲突的锁上等待，前一条提交后才拿到锁并读到提交后的状态；加锁顺序一致，所以不会死锁。万一仍出现锁等待超时或死锁回滚，按 §5「DB 提交失败」处理（退出 1、角色不变、可原样重跑）。
 - 幂等：「当前已是目标」直接返回，不写审计；命令可以安全重跑。
 - 请求与改角色并发：请求在 `require_current_user` 里读到的是哪一刻的角色，就按哪一刻判；判完之后被降权，正在执行的那一个 GET 照常完成（降权前它本来就有权）。非 GET 请求若在降权提交前已过判定，会以 ADMIN 身份完成 —— 与现在「停用账号」的语义相同（`require_current_user` 也只在入口判一次），可接受。
 
@@ -160,6 +161,7 @@ python -m app.cli admin-role --user-id <int> --role ADMIN|ADMIN_READONLY --reaso
 | 降权即时生效 | API | ADMIN 拿令牌 → CLI 降权 → 同一令牌调一个 POST 与一个 GET | POST 403、GET 200 |
 | CLI 正常路径与审计 | CLI（SQLite） | 降、升各一次 | 角色变了；各一条 `USER_ROLE_CHANGED`，`before_state` / `after_state` 恰好 `{"role"}`，`reason` 为传入值，输出不含邮箱 |
 | CLI 幂等 | CLI | 对已是目标角色的账号再跑 | 退出 0、输出 unchanged、审计行数不变 |
+| DISABLED 账号改角色 | CLI | 对 `status=DISABLED` 的 ADMIN 降权（另有一个 ACTIVE ADMIN） | 成功，状态仍是 DISABLED，一条审计 |
 | CLI 拒绝 | CLI | id 不存在；CUSTOMER；`--reason` 空白；`--reason` 超长；角色写 CUSTOMER | 退出 2，库不变 |
 | 不让 ADMIN 清零 | CLI | 只有一个 ACTIVE ADMIN 时降它；另有一个 DISABLED 的 ADMIN 时也降它 | 退出 1，库不变 |
 | 并发降权 | CLI（MySQL 分片） | 两个 ACTIVE ADMIN，两个线程同时各降一个 | 恰好一个成功、一个退出 1，库里仍有一个 ACTIVE ADMIN |
@@ -174,7 +176,7 @@ python -m app.cli admin-role --user-id <int> --role ADMIN|ADMIN_READONLY --reaso
 - 数据迁移：无（§1「明确不做」最后一条）。
 - 锁表与性能：无迁移；`require_admin` 多一次内存里的方法判断。
 - 兼容窗口与部署顺序：见 §2「上线顺序与生产操作」；274 → 275 → 生产降权 → 276。274 单独部署时行为与现在完全相同（没有任何账号是新角色）。
-- 回滚：代码回滚前，先把所有只读账号升回 ADMIN（否则旧代码把它们当非管理员，验收 FAIL，但不会越权 —— 旧代码对未知角色是拒绝）；不升回也只是验收失败，不是安全问题。
+- 回滚：代码回滚前，先把所有只读账号升回 ADMIN。不升回的话，旧代码的 `Enum(UserRole, native_enum=False)`（`app/models/auth.py:84-86`）读到 `ADMIN_READONLY` 会抛 `LookupError`，这个账号的每个请求都是 500 —— 拿不到任何数据、也不能登录，验收 FAIL，但不越权；升回 ADMIN 即恢复。
 - 部分部署：api 新、前端旧时，只读角色在前端看到「未知角色」错误态 —— 所以生产降权排在 275 部署之后。
 - 监控与告警负责人：部署后浏览器验收（OpenClaw）即监控；负责人 Kelvin。
 
@@ -203,10 +205,11 @@ python -m app.cli admin-role --user-id <int> --role ADMIN|ADMIN_READONLY --reaso
 | --- | --- | --- | --- |
 | AIH-TASK-274 | 后端 | `UserRole.ADMIN_READONLY`、`ADMIN_ROLES`、`require_admin` 的方法判定、2FA 判定、`AuditAction.USER_ROLE_CHANGED`（同步前端 `AUDIT_ACTIONS`）、`admin-role` CLI 与 `app/services/admin_roles.py`、§7 的后端用例、`docs/api.md` 的鉴权说明 | — |
 | AIH-TASK-275 | 前端与验收脚本 | `Role` 与 `RequireRole` 接受只读角色、vitest；验收脚本 `check_audit_entry` 接受两种 `actor_role` | 274 |
-| AIH-TASK-276 | 文档 | `docs/runbook.md` 只读角色与临时升权、写入型夹具核对改为升权 → 核对 → 降回；`docs/TODO.md` 夹具一节勾项与「已阻塞」删条、「后续计划」加一条收窄读暴露的待定项；`docs/database-schema.md` 角色取值 | 275；生产降权在 275 部署后、本任务合并前由 Claude 完成 |
+| AIH-TASK-276 | 文档 | `docs/runbook.md` 只读角色与临时升权、写入型夹具核对改为升权 → 核对 → 降回 → 重跑降权命令回读（§1 完成标准 6）；spec 不改（spec §51 只列 ADMIN 与 CUSTOMER，是否补一句由 Kelvin 定，写进 PR 的「留给后续」）；`docs/TODO.md` 夹具一节勾项与「已阻塞」删条、「后续计划」加一条收窄读暴露的待定项；`docs/database-schema.md` 角色取值 | 275；生产降权在 275 部署后、本任务合并前由 Claude 完成 |
 
 ## 12. 版本变更记录
 
 | 版本 | 日期 | 改了什么 | 触发原因 |
 | --- | --- | --- | --- |
 | v1 | 2026-12-08 | 初稿 | — |
+| v2 | 2026-12-08 | §2 CLI 第 1、4 步改为一条语句按 id 升序加锁（原写法两条降权会死锁），第 3 步 unchanged 输出带当前角色；§4 并发描述随之改准；§8 回滚写准旧代码读到新角色是 500 而不是 403；§1 写明三个只读 POST 预览对只读角色有意关闭、完成标准 6 加降回后的回读；§7 加 DISABLED 账号改角色用例；§11 的 276 写明 spec 不改 | v1 审查（#886，APPROVED: design v1）的五条非阻断建议 |
