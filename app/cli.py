@@ -8,6 +8,9 @@ T0.8d（忘记密码 / 重置密码）落地之前，**管理员密码重置也�
 
 **首条税务政策也只能在这里发布**（`publish-initial-tax-policy`，设计闸门 #332 v3 §2），
 部署后由运维执行一次，步骤见 docs/runbook.md「税务政策：首条政策的发布（只做一次）」。
+
+**管理员角色也只能在这里改**（`admin-role`，设计闸门 #886 v2 §2）：在 ADMIN 与 ADMIN_READONLY 之间
+切换，理由与 `create-admin` 相同 —— 能在 HTTP 上给自己提权的端点就是后门。
 """
 
 from __future__ import annotations
@@ -235,6 +238,55 @@ def db_runtime_account() -> int:
     return 2 if report.status is runtime_account.Status.INVALID else 1
 
 
+def admin_role(user_id: int, role: str, reason: str) -> int:
+    """Switch one account between ADMIN and ADMIN_READONLY (design gate #886 v2 §2「改角色命令」).
+
+    退出码：0 成功或 unchanged；1 会让 ACTIVE ADMIN 清零，或数据库失败；2 参数或目标不合法
+    （参数不合法时不连库）。stdout 只有 `user <id>: <旧> -> <新>` 或
+    `user <id>: <角色> (unchanged)`。
+    ⚠️ 不打印邮箱、不读标准输入、不提示（`docker compose exec -T` 能跑），不吊销会话。
+    """
+    from app.services import admin_roles
+
+    try:
+        admin_roles.parse_role(role)
+        admin_roles.normalise_reason(reason)
+    except admin_roles.AdminRoleInvalid as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    engine = create_database_engine(get_settings())
+    try:
+        change = admin_roles.change_admin_role(
+            create_session_factory(engine),
+            user_id=user_id,
+            role=role,
+            reason=reason,
+            # 这条不是 HTTP 请求，没有来源地址（同 `create_admin`）。
+            context=RequestContext(ip_address=None, user_agent="cli"),
+        )
+    except admin_roles.AdminRoleInvalid as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    except admin_roles.AdminRoleLastActiveAdmin as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except SQLAlchemyError as exc:
+        # 只打异常类名：引擎 hide_parameters=True，但这里连消息也不打，免得带出连接信息。
+        # 提交确认丢失时可能已改，原样重跑即核对（设计 §5）。
+        print(
+            f"Database error ({type(exc).__name__}); the role may be unchanged. "
+            "Run the same command again to find out.",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        engine.dispose()
+
+    print(change.describe())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -284,7 +336,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Create the DML-only runtime database account if missing, then check it.",
     )
 
+    role = sub.add_parser("admin-role", help="Switch an account between ADMIN and ADMIN_READONLY.")
+    role.add_argument("--user-id", type=int, required=True)
+    # 不用 choices：不合法的角色由服务层拒绝，退出 2，提示与其余参数错误一致。
+    role.add_argument("--role", required=True, help="ADMIN or ADMIN_READONLY")
+    role.add_argument("--reason", required=True)
+
     args = parser.parse_args(argv)
+    if args.command == "admin-role":
+        return admin_role(args.user_id, args.role, args.reason)
     if args.command == "restore-verify":
         return restore_verify(args.database)
     if args.command == "db-runtime-account":

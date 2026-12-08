@@ -560,6 +560,25 @@ def test_every_customer_route_refuses_admins_and_anonymous_callers(
     assert response.json()["data"] is None
 
 
+@pytest.mark.parametrize(("method", "path"), CUSTOMER_ROUTES)
+def test_every_customer_route_refuses_the_readonly_admin_role(
+    app, client, method: str, path: str
+) -> None:
+    """Design #886 §7: ADMIN_READONLY is not a customer, whatever the method."""
+    make_customer(app, make_tenant(app))
+    readonly = make_user(
+        app,
+        email="readonly-admin@example.com",
+        password=ADMIN_PASSWORD,
+        role=UserRole.ADMIN_READONLY,
+    )
+
+    response = client.request(method, path, headers=access_for(app, readonly))
+
+    assert error_of(response) == (403, "CUSTOMER_REQUIRED")
+    assert response.json()["data"] is None
+
+
 # --- 路由守卫 -------------------------------------------------------------------
 
 
