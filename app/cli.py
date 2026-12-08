@@ -211,6 +211,30 @@ def restore_verify(database: str) -> int:
     return 1
 
 
+def db_runtime_account() -> int:
+    """Create and check the runtime account (app/services/db_runtime_account.py).
+
+    运行账号取自 `BILLING_DATABASE_URL`；root 口令只从环境变量
+    `BILLING_MYSQL_ROOT_PASSWORD` 读，不设命令行参数（同 `restore_verify`）。
+    退出码：0 成功；1 核对或登录失败；2 校验失败（没连库）。
+    ⚠️ 只打印用户名、库名、作用域与权限名：不打印口令与连接串（设计闸门 #881 v3 §6「日志」）。
+    """
+    import os
+
+    from app.services import db_runtime_account as runtime_account
+
+    report = runtime_account.ensure_runtime_account(
+        get_settings(), os.environ.get("BILLING_MYSQL_ROOT_PASSWORD", "")
+    )
+    if report.status is runtime_account.Status.OK:
+        account = f"{report.user}@{runtime_account.ACCOUNT_HOST}"
+        print(f"db runtime account {account} ok on {report.database}")
+        return 0
+    for line in report.problems:
+        print(line, file=sys.stderr)
+    return 2 if report.status is runtime_account.Status.INVALID else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -255,9 +279,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     verify_restore.add_argument("--database", required=True)
 
+    sub.add_parser(
+        "db-runtime-account",
+        help="Create the DML-only runtime database account if missing, then check it.",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "restore-verify":
         return restore_verify(args.database)
+    if args.command == "db-runtime-account":
+        return db_runtime_account()
     if args.command == "create-admin":
         return create_admin(args.email, args.password)
     if args.command == "publish-initial-tax-policy":
