@@ -15687,7 +15687,7 @@ tasks:
     title: 数据库账号拆分文档：部署与运维手册写明两个账号、轮换、恢复与应急，残余风险改为已封住
     purpose: >-
       按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §5、§6、§8 与 §11 任务拆分的第 3 行：docs/deployment.md 写明 root、迁移账号、运行账号三者的权限与用途和部署顺序；docs/runbook.md 写换名轮换、建号核对失败的处理、缺键时 cron 的影响、应急退回、恢复时库名变了的两个账号授权调整、季度演练起 api 之前建号；docs/database-schema.md 与 docs/data-governance.md 里「TRUNCATE / DROP 归账号拆分」的残余风险措辞改为已由拆分封住。只改文档。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-272
     acceptance_criteria:
