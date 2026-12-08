@@ -4,6 +4,8 @@
  * 挂的是与 `routes/index.tsx` 同样的嵌套：`RequireAuth` 之内，管理端一组、门户一组。只测守卫本身的话，
  * 「CUSTOMER 被转到 /portal、而 /portal 又把他转走」这种两组之间的来回就看不见。
  *
+ * 管理端一组放行 ADMIN 与只读管理员 ADMIN_READONLY（设计 AIH-TASK-274 §2「前端」），门户一组只放行 CUSTOMER。
+ *
  * ⚠️ 最要紧的是**失败那一支不默认放行**：`/api/v1/me` 出错时两边的页面都不能画出来。
  */
 
@@ -13,7 +15,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "../i18n";
-import { ROLE_ADMIN, ROLE_CUSTOMER, type Me } from "../api/auth";
+import { ROLE_ADMIN, ROLE_ADMIN_READONLY, ROLE_CUSTOMER, type Me } from "../api/auth";
 import { ApiError } from "../api/client";
 import { AuthProvider } from "../auth/AuthProvider";
 import { resetTokenStore } from "../auth/tokenStore";
@@ -50,11 +52,11 @@ function renderAt(entry: string) {
           <Routes>
             <Route path={ROUTES.login} element={<div data-testid="login-page" />} />
             <Route element={<RequireAuth />}>
-              <Route element={<RequireRole role={ROLE_ADMIN} />}>
+              <Route element={<RequireRole roles={[ROLE_ADMIN, ROLE_ADMIN_READONLY]} />}>
                 <Route path={ROUTES.dashboard} element={<div data-testid="admin-home" />} />
                 <Route path={ROUTES.customers} element={<div data-testid="admin-customers" />} />
               </Route>
-              <Route element={<RequireRole role={ROLE_CUSTOMER} />}>
+              <Route element={<RequireRole roles={[ROLE_CUSTOMER]} />}>
                 <Route path={ROUTES.portalHome} element={<div data-testid="portal-home" />} />
               </Route>
             </Route>
@@ -114,6 +116,40 @@ describe("RequireRole", () => {
 
     expect(await screen.findByTestId("portal-home")).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent(ROUTES.portalHome);
+  });
+
+  it("lets a read-only administrator into the admin pages", async () => {
+    api.getMe.mockResolvedValue(me(ROLE_ADMIN_READONLY));
+
+    renderAt(ROUTES.customers);
+
+    expect(await screen.findByTestId("admin-customers")).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent(ROUTES.customers);
+    expect(screen.queryByTestId("portal-home")).not.toBeInTheDocument();
+  });
+
+  it("sends a read-only administrator who opens the portal to the admin home", async () => {
+    api.getMe.mockResolvedValue(me(ROLE_ADMIN_READONLY));
+
+    renderAt(ROUTES.portalHome);
+
+    expect(await screen.findByTestId("admin-home")).toBeInTheDocument();
+    expect(screen.getByTestId("location").textContent).toBe(ROUTES.dashboard);
+    expect(screen.queryByTestId("portal-home")).not.toBeInTheDocument();
+  });
+
+  it("does not treat a near miss of the read-only role as a known role", async () => {
+    // ⚠️ 角色按原值比对：大小写不同、少了后缀都是不认识的角色，画错误态而不是放进管理端。
+    api.getMe.mockResolvedValue(me("admin_readonly"));
+
+    renderAt(ROUTES.customers);
+
+    expect(
+      await screen.findByText("This account has a role this app does not recognise."),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("admin-customers")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("portal-home")).not.toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent(ROUTES.customers);
   });
 
   it("shows an error with the request id, and neither page, when /api/v1/me fails", async () => {

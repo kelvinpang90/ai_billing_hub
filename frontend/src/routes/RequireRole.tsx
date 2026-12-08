@@ -1,13 +1,14 @@
 /**
  * 按 `GET /api/v1/me` 的角色决定画管理端还是客户门户（AIH-TASK-096，设计 AIH-TASK-089 §11 任务 E）。
  *
- * 只放在 `RequireAuth` **里面**用：走到这里时一定已经有访问令牌。角色对就放行；ADMIN 走到门户被转回管理端首页，
- * CUSTOMER 走到管理端被转到门户首页。
+ * 只放在 `RequireAuth` **里面**用：走到这里时一定已经有访问令牌。角色在 `roles` 里就放行；ADMIN 与只读管理员
+ * ADMIN_READONLY（设计 AIH-TASK-274 §2「前端」）走到门户被转回管理端首页，CUSTOMER 走到管理端被转到门户首页。
+ * 只读管理员看到与 ADMIN 相同的页面与写按钮：点了写按钮得到的是后端已有的 403 提示，这里不按角色藏按钮。
  *
  * ⚠️ **这不是访问控制。**spec §51 要求后端独立鉴权：CUSTOMER 调 `/api/v1/admin/*` 一律 403 `ADMIN_REQUIRED`，
  * ADMIN 调 `/api/v1/customer/*` 一律 403 `CUSTOMER_REQUIRED`（docs/api.md「客户请求的约定」）。这里只决定画哪一套外壳。
  *
- * ⚠️ 但它也**不默认放行**：`/api/v1/me` 失败、或回来一个两者都不是的角色时，画错误态，不画任何一边的页面。
+ * ⚠️ 但它也**不默认放行**：`/api/v1/me` 失败、或回来一个不认识的角色时，画错误态，不画任何一边的页面。
  * 猜错的代价是把客户放进一整套管理端菜单里看一排 403。
  */
 
@@ -17,7 +18,14 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, Outlet } from "react-router";
 
-import { ME_QUERY_KEY, ROLE_ADMIN, ROLE_CUSTOMER, getMe, type Role } from "../api/auth";
+import {
+  ME_QUERY_KEY,
+  ROLE_ADMIN,
+  ROLE_ADMIN_READONLY,
+  ROLE_CUSTOMER,
+  getMe,
+  type Role,
+} from "../api/auth";
 import { useAuth } from "../auth/AuthProvider";
 import { RequestReference } from "../components/RequestReference";
 import { ROUTES } from "./paths";
@@ -25,14 +33,15 @@ import { ROUTES } from "./paths";
 /** 每个角色自己的首页：走错了外壳就转到这里。 */
 const HOME_OF: Record<Role, string> = {
   [ROLE_ADMIN]: ROUTES.dashboard,
+  [ROLE_ADMIN_READONLY]: ROUTES.dashboard,
   [ROLE_CUSTOMER]: ROUTES.portalHome,
 };
 
 function isRole(value: string): value is Role {
-  return value === ROLE_ADMIN || value === ROLE_CUSTOMER;
+  return Object.hasOwn(HOME_OF, value);
 }
 
-export function RequireRole({ role }: { role: Role }) {
+export function RequireRole({ roles }: { roles: readonly Role[] }) {
   const { t } = useTranslation();
   const { signOut } = useAuth();
   const me = useQuery({
@@ -83,7 +92,7 @@ export function RequireRole({ role }: { role: Role }) {
     return failed(t("requireRole.unknownRole"));
   }
 
-  if (actual !== role) {
+  if (!roles.includes(actual)) {
     // `replace`：浏览器的「后退」不该退回一个刚刚被转走的页面，否则就是一次后退、一次转向的死循环。
     return <Navigate to={HOME_OF[actual]} replace />;
   }

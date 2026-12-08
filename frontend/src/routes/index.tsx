@@ -20,7 +20,7 @@ import { Spin } from "antd";
 import { Suspense, lazy } from "react";
 import { Route, Routes } from "react-router";
 
-import { ROLE_ADMIN, ROLE_CUSTOMER } from "../api/auth";
+import { ROLE_ADMIN, ROLE_ADMIN_READONLY, ROLE_CUSTOMER, type Role } from "../api/auth";
 import { AppLayout } from "../layouts/AppLayout";
 import { PortalLayout } from "../layouts/PortalLayout";
 import { RequireAuth } from "./RequireAuth";
@@ -165,6 +165,11 @@ const NotFoundPage = lazy(() =>
   import("./NotFoundPage").then((m) => ({ default: m.NotFoundPage })),
 );
 
+/** 进得了管理端外壳的角色：ADMIN 与只读管理员（设计 AIH-TASK-274 §2「前端」）。 */
+const ADMIN_SHELL_ROLES: readonly Role[] = [ROLE_ADMIN, ROLE_ADMIN_READONLY];
+/** 进得了门户外壳的角色：只有 CUSTOMER。 */
+const PORTAL_SHELL_ROLES: readonly Role[] = [ROLE_CUSTOMER];
+
 /** 页面分片还在下载时显示的东西。与 `RequireAuth` 的等待态刻意长得一样。 */
 function RouteFallback() {
   return (
@@ -197,8 +202,8 @@ export function AppRoutes() {
           <Route path={ROUTES.resetPassword} element={<ResetPasswordPage />} />
           <Route path={ROUTES.acceptInvitation} element={<AcceptInvitationPage />} />
           <Route element={<RequireAuth />}>
-            {/* 管理端只给 ADMIN；CUSTOMER 走到这里（包括兜底的 `*`）被转到门户首页（AIH-TASK-096）。 */}
-            <Route element={<RequireRole role={ROLE_ADMIN} />}>
+            {/* 管理端只给 ADMIN 与 ADMIN_READONLY；CUSTOMER 走到这里（包括兜底的 `*`）被转到门户首页（AIH-TASK-096）。 */}
+            <Route element={<RequireRole roles={ADMIN_SHELL_ROLES} />}>
               <Route element={<AppLayout />}>
                 <Route path={ROUTES.dashboard} element={<DashboardPage />} />
                 <Route path={ROUTES.customers} element={<CustomerListPage />} />
@@ -230,9 +235,9 @@ export function AppRoutes() {
                 <Route path="*" element={<NotFoundPage />} />
               </Route>
             </Route>
-            {/* 客户门户只给 CUSTOMER；ADMIN 走到这里被转回管理端首页。外壳是自己的 `PortalLayout`，
+            {/* 客户门户只给 CUSTOMER；ADMIN 与 ADMIN_READONLY 走到这里被转回管理端首页。外壳是自己的 `PortalLayout`，
                 不带任何管理端菜单。 */}
-            <Route element={<RequireRole role={ROLE_CUSTOMER} />}>
+            <Route element={<RequireRole roles={PORTAL_SHELL_ROLES} />}>
               <Route element={<PortalLayout />}>
                 <Route path={ROUTES.portalHome} element={<PortalHomePage />} />
                 <Route path={ROUTES.portalWallet} element={<WalletPage />} />

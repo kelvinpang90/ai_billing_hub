@@ -284,7 +284,7 @@
  *                   后端值取页面在点击之后自己发出的、查询串是 page=1 且 action=LOGIN（没有别的筛选条件）的
  *                   GET /api/v1/admin/audit-logs 的响应体（被动观察，不自己发请求、不拦截），响应的 page 为 1。
  *                   其中第一条 actor_email 等于夹具管理员邮箱（去首尾空白、不分大小写）的记录就是本次 login 留下的：
- *                   action 为 LOGIN、actor_role 为 ADMIN、entity_type 为 users，created_at（不带时区的 UTC）与本次
+ *                   action 为 LOGIN、actor_role 为 ADMIN 或 ADMIN_READONLY 之一、entity_type 为 users，created_at（不带时区的 UTC）与本次
  *                   login 步骤完成的时刻相差不超过 120 秒；本次运行没跑过 login 就 assertion_failed。表格的数据行
  *                   与响应的 items 一一对应（「Action」列全是 LOGIN），那条记录所在行的「Action」「Actor」两列文字与
  *                   它的 action / actor_email 一致；报到前把这一行滚动到视口中间
@@ -1291,8 +1291,11 @@ const AUDIT_LOGS_API = /^\/api\/v1\/admin\/audit-logs$/;
 
 /** check_audit_entry 筛的动作：app/models/auth.py 的 AuditAction.LOGIN。 */
 const LOGIN_ACTION = "LOGIN";
-/** 本次登录留下的那条审计应有的其余字段（app/services/auth.py 写登录审计的那一处）。 */
-const LOGIN_ACTOR_ROLE = "ADMIN";
+/**
+ * 本次登录留下的那条审计应有的其余字段（app/services/auth.py 写登录审计的那一处）。
+ * actor_role 是 ADMIN 或只读管理员 ADMIN_READONLY 之一（设计 AIH-TASK-274 §2「验收脚本」），别的值都不算。
+ */
+const LOGIN_ACTOR_ROLES = new Set(["ADMIN", "ADMIN_READONLY"]);
 const LOGIN_ENTITY_TYPE = "users";
 /** 那条审计的 created_at 与本次 login 步骤完成时刻的最大差距。 */
 const LOGIN_AUDIT_MAX_SKEW_MS = 120_000;
@@ -7151,7 +7154,7 @@ async function stepCheckAuditEntry(ctx) {
     if (
       record === null ||
       record.action !== LOGIN_ACTION ||
-      record.actor_role !== LOGIN_ACTOR_ROLE ||
+      !LOGIN_ACTOR_ROLES.has(record.actor_role) ||
       record.entity_type !== LOGIN_ENTITY_TYPE ||
       createdMs === null ||
       Math.abs(createdMs - ctx.loginCompletedAt) > LOGIN_AUDIT_MAX_SKEW_MS
