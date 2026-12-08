@@ -15742,7 +15742,7 @@ tasks:
     title: 只读管理员角色后端：新角色只放行管理端 GET，并新增改角色的运维命令
     purpose: >-
       按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §2「授权判定」「改角色命令」与 §4：UserRole 新增 ADMIN_READONLY 与 ADMIN_ROLES，require_admin 对只读角色只放行 GET / HEAD、其余 403 ADMIN_REQUIRED，2FA 对只读角色同样强制；AuditAction 新增 USER_ROLE_CHANGED（同步前端 AUDIT_ACTIONS）；新增 app/services/admin_roles.py 与 python -m app.cli admin-role；附设计 §7 的后端用例。不加迁移、不改前端外壳与验收脚本（AIH-TASK-275），合并后没有任何账号是新角色，生产行为不变。
-    status: ready
+    status: done
     depends_on: []
     acceptance_criteria:
       - '实现与 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2）逐条一致，以 §2「授权判定」「改角色命令」、§4、§5、§6 与 §7 表里后端层级的各行为准；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
