@@ -105,13 +105,15 @@ export const INVITATION_ENDPOINT_NOT_FOUND = "INVITATION_ENDPOINT_NOT_FOUND";
 const HTTP_NOT_FOUND = 404;
 
 export const ROLE_ADMIN = "ADMIN";
+/** 只读管理员（设计 AIH-TASK-274）：看到与 ADMIN 相同的管理端页面，写接口由后端一律 403 `ADMIN_REQUIRED`。 */
+export const ROLE_ADMIN_READONLY = "ADMIN_READONLY";
 export const ROLE_CUSTOMER = "CUSTOMER";
-export type Role = typeof ROLE_ADMIN | typeof ROLE_CUSTOMER;
+export type Role = typeof ROLE_ADMIN | typeof ROLE_ADMIN_READONLY | typeof ROLE_CUSTOMER;
 
 /**
  * `GET /api/v1/me` 的响应（docs/api.md「客户门户认证」）。
  *
- * `role` 刻意写成 `string`：后端将来多一种角色时，类型上不该假装它只可能是这两个值，
+ * `role` 刻意写成 `string`：后端将来多一种角色时，类型上不该假装它只可能是 `Role` 里那几个值，
  * 调用方必须自己处理「都不是」那一支。
  */
 export interface Me {
