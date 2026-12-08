@@ -2097,7 +2097,8 @@ AIH-TASK-077、080、078、079 都已合并并自动部署到生产之后，**�
 
 1. **审批人是决策人自己的 ADMIN 账号**，状态 `ACTIVE`。账号还没有的话，先用 `create-admin` 建好并完成 2FA 注册。
 2. ⚠️ **不得用生产上的验收专用管理员**（浏览器验收沿用的那个夹具 ADMIN 账号，见 `docs/TODO.md`「已阻塞」第一条）：
-   `approved_by` 会永远留在这条政策上，而那个账号在第一个真实客户进生产之前就要降权或撤销。
+   `approved_by` 会永远留在这条政策上，而那个账号在第一个真实客户进生产之前就要降权或撤销。它平时是只读角色
+   `ADMIN_READONLY`（见「验收管理员（只读角色）」），本来也做不了：命令只认 `ACTIVE` 的 ADMIN，会以退出码 1 拒绝。
 3. **邮箱逐字核对**，对着决策人登录管理端时用的邮箱一个字一个字比。⚠️ **写错不可改**：填成另一个有效的 ADMIN
    时命令照样成功，`approved_by` 就是错的人，已发布的政策永远不能改（INV-6）；只能等以后的管理端路径退役并重发
    （另一个设计闸门）。填成不存在 / 非 ADMIN / 已停用的账号时命令会拒绝、什么都不写，改正后重跑即可。
@@ -2165,7 +2166,8 @@ echo "exit=$?"
 - **不要 `TRUNCATE` 后重跑。**`TRUNCATE` 是 DDL、不经触发器；重跑会让政策换一个 `public_id` 与 `approved_at`，审计里留下
   两次发布、库里只剩一次。迁移降级同理：表里有行时 `downgrade` 会拒绝，**生产只前滚**
 - **不要为「换审批人」重跑。**会被拒绝（退出码 1），本来也不该：已发布的政策不可改
-- **不要用验收专用管理员当审批人**，也不要在不确定邮箱时「先跑了再说」：成功之后没有撤销
+- **不要用验收专用管理员当审批人**，也不要在不确定邮箱时「先跑了再说」：成功之后没有撤销。它平时是只读角色
+  `ADMIN_READONLY`，本来也做不了；也不要为此临时升权
 - **不要把真实邮箱、主机名或部署目录写进工单、PR 或本仓库的文档**；`public_id` 可以
 
 ---
@@ -2394,6 +2396,11 @@ AIH-TASK-256 起确认接口即上线（不加开关，设计 §1「我定的」
 （`GET /api/v1/admin/usage-events?customer_id=<验收租户>&status=PROCESSED`），找 `billing_mode_snapshot` 为 `PREPAID`、
 `billable_cost` 大于 0 的行。
 
+⚠️ 验收管理员平时是只读角色，下面第 2、4、5 步（建规则、发布、停用、确认补退与补扣）都是写入：**开始前按「验收管理员（只读角色）」
+一节的「临时升权做写入核对」升为 ADMIN，第 5 步核对完立刻降回 `ADMIN_READONLY`，再原样重跑降权命令回读**（输出必须是
+`user 2: ADMIN_READONLY (unchanged)`）。`--reason` 写这次核对的名称，例如 `Rebill go-live check on the acceptance fixture`。
+中途停下（例如第 3 步决定不做真实确认）也同样立刻降回并回读。
+
 **有这样的事件**：只选**其中一个**，用显式事件（`{"usage_event_ids": ["<该事件 public_id>"]}`）做一次小额补退、再补扣还原。
 
 1. **记下基线**：该事件的详情（`GET /api/v1/admin/usage-events/{usage_event_id}`）的 `billable_cost`、`effective_charge`、
@@ -2422,6 +2429,7 @@ AIH-TASK-256 起确认接口即上线（不加开关，设计 §1「我定的」
    `previous_pricing_rule`）→「预览」：应为 `REBILL_DEBIT`、`ledger_amount` 是第 4 步金额的相反数、`corrected_charge` 等于原
    `billable_cost`；`ledger_type` 不为 `null` 才确认。确认后核对：余额、用量分析的 `prepaid.billable_cost` 与事件的
    `effective_charge` 都回到第 1 步的基线；流水有两行 `REBILL_*`，相加为 0；审计 `REBILL` 两条；事件 `rebills[]` 两项。
+   核对完立刻把验收管理员降回 `ADMIN_READONLY` 并回读（见本小节开头）。
 6. **副作用**（对测试租户可以接受）：若验收租户正在停机（余额 ≤ 0），补退可能让它复机、补扣又让它停机，各产生一次状态推送；
    两行 `REBILL_*` 进确认那个马来西亚月对账单的 `prior_period.rebill`（同一月里相加为 0，所以不要跨月末做这两步）。
 
@@ -2813,7 +2821,10 @@ token、序号、计数等整数列是数字单元格，可以直接求和。
 
 浏览器验收（AIH-TASK-097 及之后客户侧的任务）要用一个固定的客户账号。本任务部署后由管理员做一次：
 
-1. 用验收专用管理员给生产上的验收夹具租户（`docs/TODO.md`「测试专用验收夹具」）调开通接口。
+1. 用验收专用管理员给生产上的验收夹具租户（`docs/TODO.md`「测试专用验收夹具」）调开通接口。它平时是只读角色，开通与
+   第 2 步可能要的重发都是写入：**开始前按「验收管理员（只读角色）」一节升为 ADMIN（`--reason` 例如
+   `Portal account for the acceptance fixture`），第 3 步确认能登录后立刻降回 `ADMIN_READONLY`，再原样重跑降权命令回读**，
+   输出必须是 `user 2: ADMIN_READONLY (unchanged)`。
 2. 邀请令牌**从 VPS 上该租户的 outbox 行读取，不经邮件**：
    ```bash
    cd <部署目录>
@@ -2845,6 +2856,120 @@ token、序号、计数等整数列是数字单元格，可以直接求和。
   会话失效与审计。改邮箱、停用、重置 2FA 一律走上面的接口
 - **不把邀请令牌、客户密码转发到即时消息或工单里**；邀请只经邮件送达（验收夹具是唯一例外，且只在 VPS 上读）
 - **不给验收夹具客户账号开启 2FA**，也不拿它做任何真实业务操作
+
+---
+
+## 验收管理员（只读角色）
+
+**首次编写：2026-12-08（AIH-TASK-276）。依据：设计闸门 #886 v2
+（[docs/design/AIH-TASK-274-acceptance-admin-readonly.md](design/AIH-TASK-274-acceptance-admin-readonly.md)）§1、§2「改角色命令」
+「上线顺序与生产操作」、§5、§6「残余风险」、§8「回滚」；实现：`app/cli.py` 的 `admin-role`、`app/services/admin_roles.py`
+（AIH-TASK-274），前端与验收脚本接受新角色（AIH-TASK-275）。**
+
+这一节不是故障场景，是日常运维步骤，所以不套五节，写 **这个账号是什么 · 为什么只读 · 降权 · 临时升权做写入核对 ·
+降权后验收 FAIL · 代码回滚之前 · 绝不能做什么**。
+
+⚠️ 下面的 `<部署目录>` 是占位符：真实主机名、目录、邮箱与凭据不进仓库。验收管理员只用「`users` 第 2 行」指代。
+
+### 这个账号是什么
+
+生产上的验收管理员是 `users` 第 2 行（`docs/TODO.md`「测试专用验收夹具」第一项），OpenClaw 部署后浏览器验收用它自动登录
+管理端。为了能自动跑，它的密码、TOTP 密钥与恢复码放在同一个文件里（VPS 上仓库外的 0600 文件，Worker 跑验收时从标准输入
+交给 `scripts/acceptance/admin_customers.mjs`）。
+
+它平时的角色是 **`ADMIN_READONLY`**：调 `/api/v1/admin/*` 下的 GET / HEAD 与 ADMIN 结果相同；调任何别的方法一律 403
+`ADMIN_REQUIRED`，在处理函数做任何读写之前就被拒（包括只计算不写库的三个 POST 预览：定价预览、Rebill 预览、供应商成本对账
+预览）；调 `/api/v1/customer/*` 一律 403 `CUSTOMER_REQUIRED`；与 ADMIN 一样强制 2FA。管理端页面与 ADMIN 看到的相同，点了写按钮
+得到的是已有的 403 提示。
+
+### 为什么只读
+
+- **浏览器验收本身是只读的**：每个步骤只点导航链接与页内的只读入口、不提交表单，后端值取页面自己发出的 GET 响应。它用不到写权限
+- **凭据文件一旦泄露**，以前拿到的是完整的平台管理员会话：能调钱包调整、确认 Rebill、改客户资料、签发集成凭据与 AI 密钥、
+  改支付设置。降为只读之后，泄露 = 能读，不再能动钱、改配置、发凭据
+- ⚠️ **残余风险（设计 §6）**：只读角色**仍能读全部客户的资料**（公司名、联系人、邮箱、电话、钱包、用量、对账单、审计）。凭据
+  文件泄露仍是 PDPA 意义上的数据泄露，按「数据泄露」一节处理。进一步收窄（按租户限定的只读角色、只在验收期间启用账号）不在
+  本设计里，由 Kelvin 定
+
+改角色**只走 CLI**，在业务主机上、api 容器里跑；HTTP 上没有任何改角色的入口。
+
+### 降权
+
+```bash
+cd <部署目录>
+docker compose exec -T api python -m app.cli admin-role --user-id 2 --role ADMIN_READONLY --reason 'Acceptance admin read-only before first real customer'
+echo "exit=$?"
+```
+
+- 命令**从不提示输入**，也不读标准输入，所以 `-T` 能跑；不吊销会话：`require_admin` 每次读库，下一次请求就按新角色判
+- `--reason` 必填，去首尾空白后 1–255 个字符（超长拒绝、不截断），永久写进审计。⚠️ **不写个人数据**（邮箱、姓名、电话）
+- stdout 只有一行，**不含邮箱**；说明与错误都在 stderr
+- 首次降权（设计 §2「上线顺序与生产操作」第 3 步）已在 AIH-TASK-276 合并前做过；以后这条命令原样重跑就是**回读**
+
+| 退出码与输出 | 含义 | 下一步 |
+| --- | --- | --- |
+| **0**，stdout `user 2: ADMIN -> ADMIN_READONLY` | 降权成功，同一事务写了一条 `USER_ROLE_CHANGED` 审计 | 做下面的「核对」 |
+| **0**，stdout `user 2: ADMIN_READONLY (unchanged)` | 已经是只读，什么都没写，也不写审计 | 这就是回读的期望结果 |
+| **1**，stderr `Refused: this would leave the platform without an active ADMIN.` | 除它以外没有 `ACTIVE` 的 ADMIN，什么都没写 | 先建或升一个 ADMIN（`create-admin`），再降 |
+| **1**，stderr `Database error (<异常类名>); the role may be unchanged. Run the same command again to find out.` | 回滚、角色不变；提交确认丢失时可能已改 | **原样重跑**：已改则输出 `unchanged`、退出 0 |
+| **2**，stderr `No user with id 2.`、`User 2 is not an administrator account.`、`--role must be one of ADMIN, ADMIN_READONLY.`、`--reason must not be blank.`、`--reason must be at most 255 characters.`，或 argparse 用法 | 参数或目标不合法，什么都没写 | 改参数重跑；`users` 第 2 行不是管理员账号时停下人工排查 |
+
+**核对**：管理端审计日志 `GET /api/v1/admin/audit-logs?action=USER_ROLE_CHANGED&entity_type=users&entity_id=2` 多一条：
+`before_state` 恰好 `{"role": "ADMIN"}`、`after_state` 恰好 `{"role": "ADMIN_READONLY"}`，`reason` 为传入值，没有操作者、
+`user_agent` 是 `cli`。之后一次部署后的浏览器验收照常 PASS。
+
+### 临时升权做写入核对
+
+本文件里需要用验收管理员**写入**的步骤（「Rebill」一节「上线后第一次使用前」、「客户门户账号」一节「验收夹具客户门户账号」）
+都按下面四步做，**不能跳过任何一步**：
+
+1. **升为 ADMIN**：
+   ```bash
+   cd <部署目录>
+   docker compose exec -T api python -m app.cli admin-role --user-id 2 --role ADMIN --reason '<这次核对的名称>'
+   ```
+   期望 stdout `user 2: ADMIN_READONLY -> ADMIN`、退出 0
+2. **做核对**：照对应那一节的步骤
+3. **降回 `ADMIN_READONLY`**：
+   ```bash
+   docker compose exec -T api python -m app.cli admin-role --user-id 2 --role ADMIN_READONLY --reason '<这次核对的名称>'
+   ```
+   期望 stdout `user 2: ADMIN -> ADMIN_READONLY`、退出 0
+4. **回读**：原样重跑「降权」一节的降权命令，**输出必须是 `user 2: ADMIN_READONLY (unchanged)`**、退出 0。不是这一行就回到
+   第 3 步，直到是为止
+
+- `--reason` 写**核对的名称**（例如 `Rebill go-live check on the acceptance fixture`），⚠️ 不写个人数据。升、降两次各留一条
+  `USER_ROLE_CHANGED` 审计；回读不写审计
+- ⚠️ **时限**：升权只为**一次具体的核对**，核对做完**立刻降回**，升权、核对、降回、回读在**同一次操作内**完成。**不跨日**，
+  **不为下一次核对预先升权**；核对中途放弃或失败也立刻降回并回读
+- 为什么一定要回读：验收脚本同时接受 ADMIN 与 `ADMIN_READONLY`，**忘了降回不会被浏览器验收发现**，回读这一步就是为它设的
+- 升权期间凭据文件泄露 = 完整的管理员会话；这正是要把窗口压到一次操作之内的原因
+
+### 降权后验收 FAIL
+
+部署后浏览器验收报 FAIL（Telegram 通知），而原因是只读角色（例如漏改了某处只认 ADMIN 的前端判断、或某个验收步骤实际发了写请求，
+页面上是 403 `ADMIN_REQUIRED` 或「未知角色」错误态）时：
+
+1. 按「临时升权做写入核对」第 1 步升回 ADMIN，`--reason` 写明，例如 `Acceptance FAIL under read-only role; restore until fixed`
+2. 重跑验收确认 PASS
+3. 开缺陷任务修好、部署之后，再按「降权」一节降回，原样重跑回读，再跑一次验收确认 PASS
+
+这是应急恢复（设计 §5），不是写入核对；升回期间账号是完整的 ADMIN，要尽快修，并在缺陷任务里写明它现在是 ADMIN。
+升回期间**不要顺带做任何写入核对**。
+
+### 代码回滚之前
+
+要把应用回滚到 AIH-TASK-274 之前的版本时，**先把所有 `ADMIN_READONLY` 账号升回 ADMIN**（对 `users` 第 2 行就是上面第 1 步的
+命令），再回滚。不升回的话，旧代码读到 `ADMIN_READONLY` 会抛 `LookupError`，这个账号的每个请求都是 500、也不能登录，验收 FAIL
+（不越权）；补救同样是升回 ADMIN。回滚之后再前滚到包含 AIH-TASK-274、275 的版本，再按「降权」一节降回并回读。
+
+### 绝不能做什么
+
+- **不要用 SQL 直接 `UPDATE users.role`**：绕过了「不让 ACTIVE ADMIN 清零」的加锁判定与 `USER_ROLE_CHANGED` 审计
+- **不要升权后不降回、不回读**，也不要为了「省得下次再升」让它保持 ADMIN
+- **不要把它升为 ADMIN 去做真实业务操作**（发布税务政策、对真实客户确认 Rebill、调账）：它只为夹具上的核对临时升权
+- **不要把 `admin-role` 用在门户账号上**（会以退出码 2 拒绝；门户账号与管理员不互转），也不要为改角色加 HTTP 接口
+- **不要把邮箱、凭据、主机名或部署目录写进 `--reason`、工单、PR 或本仓库**
 
 ---
 
