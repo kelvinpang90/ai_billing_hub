@@ -15804,7 +15804,7 @@ tasks:
     title: 只读管理员角色前端：管理端外壳放行新角色，验收脚本接受新角色的登录审计
     purpose: >-
       按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §2「前端」「验收脚本」：frontend/src/api/auth.ts 的 Role 加 ADMIN_READONLY，RequireRole 让管理端外壳对 ADMIN 与 ADMIN_READONLY 都放行、只读角色走到门户转回管理端首页；scripts/acceptance/admin_customers.mjs 的 check_audit_entry 接受 LOGIN 记录的 actor_role 为 ADMIN 或 ADMIN_READONLY。不在前端按角色隐藏写按钮。合并部署后验收账号仍是 ADMIN，验收照常 PASS。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-274
     acceptance_criteria:
