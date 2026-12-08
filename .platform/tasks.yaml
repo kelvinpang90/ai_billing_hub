@@ -15583,7 +15583,7 @@ tasks:
     title: 数据库运行账号建号命令：用 root 幂等建出只有 DML 的运行账号并核对授权与口令
     purpose: >-
       按 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3） §2「新命令」：新增 app/services/db_runtime_account.py 与 python -m app.cli db-runtime-account，用 root 在运行账号连接串指向的 MySQL 上幂等建出运行账号、只授 SELECT / INSERT / UPDATE / DELETE，核对 SHOW GRANTS 恰好等于期望并用运行账号登录一次；附 CI MySQL 上证明运行账号做不了 DDL、应用路径照常工作的测试。本任务不接线：compose、deploy.sh、.env.example 都不改，合并后生产没有任何变化。
-    status: ready
+    status: done
     depends_on: []
     acceptance_criteria:
       - '实现与 docs/design/AIH-TASK-271-db-account-split.md（设计闸门 #881 已批准 v3）逐条一致，以 §2「新命令」、§4、§6「日志」与 §7 表的前 12 行（到「日志不泄密」为止）为准；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
