@@ -58,6 +58,13 @@
 - 浏览器不会跨站自动附带这个头，所以这些接口不另加 CSRF 令牌（spec §96）。
 - 管理端接口（`/api/v1/admin/*`）只有 ADMIN 能调。**角色以数据库为准**：令牌里的 `role`
   不被信任，把账号降成 CUSTOMER 或停用都立即生效，不等令牌过期。
+- 只读管理员 `ADMIN_READONLY`（设计闸门 #886 v2 §2「授权判定」）只能调管理端的 GET（与 HEAD），结果与 ADMIN
+  相同；调管理端的任何 POST / PUT / PATCH / DELETE 一律 403 `ADMIN_REQUIRED`（错误码与文案不变），
+  在处理函数读写任何数据之前被拒。判定只看 HTTP 方法、不看路径、没有例外清单，只计算不写库的 POST 预览
+  （定价试算、Rebill 预览、供应商成本对账预览）同样 403。它与 ADMIN 一样**强制 2FA**（未注册时登录停在
+  `stage=ENROL_2FA`），调 `/api/v1/customer/*` 一律 403 `CUSTOMER_REQUIRED`。角色只能用运维命令
+  `python -m app.cli admin-role` 在 ADMIN 与 ADMIN_READONLY 之间切换，HTTP 上没有改角色的接口；
+  切换在下一次请求生效，不吊销会话。
 
 ### 改密码使之前的全部会话失效
 
@@ -98,7 +105,7 @@
 | HTTP | `error.code` | 什么时候 |
 | --- | --- | --- |
 | 401 | `TOKEN_INVALID` | 没有令牌、令牌格式不对、签名或有效期不对、拿 2FA 的 pending 令牌来调、账号不存在或已停用、令牌签发于最近一次改密码之前 |
-| 403 | `ADMIN_REQUIRED` | 令牌有效，但调用者在数据库里不是 ADMIN |
+| 403 | `ADMIN_REQUIRED` | 令牌有效，但调用者在数据库里不是 ADMIN；或调用者是 `ADMIN_READONLY`、方法不是 GET / HEAD |
 | 422 | `VALIDATION_ERROR` | 请求体、查询参数不合法，或请求体里有未声明的字段。`message` 只列字段名，不回显值 |
 | 503 | `DATABASE_NOT_CONFIGURED` | 服务没有配置数据库 |
 | 500 | `INTERNAL_ERROR` | 意外错误。固定文案，细节只进服务端日志（日志里没有 SQL 参数） |
@@ -171,8 +178,9 @@
 - **客户请求不接受任何租户标识**（spec §90）。客户是谁、属于哪个客户，只取自访问令牌对应的、库里的 user 行；
   `/api/v1/customer/*` 的路径、查询串、请求体里都没有租户参数，带了也不读。带别的客户的 `customer_id` 来调，
   返回的仍是自己的。
-- 每个 `/api/v1/customer/*` 处理函数的第一条语句是 `require_customer` 或 `require_customer_writable`。ADMIN 调
-  `/api/v1/customer/*` 一律 403 `CUSTOMER_REQUIRED`；CUSTOMER 调 `/api/v1/admin/*` 一律 403 `ADMIN_REQUIRED`。
+- 每个 `/api/v1/customer/*` 处理函数的第一条语句是 `require_customer` 或 `require_customer_writable`。ADMIN 与
+  `ADMIN_READONLY` 调 `/api/v1/customer/*` 一律 403 `CUSTOMER_REQUIRED`；CUSTOMER 调 `/api/v1/admin/*` 一律 403
+  `ADMIN_REQUIRED`；`ADMIN_READONLY` 只能调管理端的 GET，写接口 403 `ADMIN_REQUIRED`（见[鉴权](#鉴权)）。
 - 客户的四种 `account_status` 都能登录、都能读。`DISABLED` / `CLOSED` 时 `read_only` 为 `true`，客户写接口返回
   403 `ACCOUNT_READ_ONLY`；`PENDING_ACTIVATION` 与 `ENABLED` 一样可以完整使用。开启 2FA 在只读状态下仍然允许。
 - ⚠️ **客户写操作必须在自己的写事务里、写入之前先调用 `lock_tenant_for_customer_write`**

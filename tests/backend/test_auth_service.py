@@ -174,6 +174,20 @@ def test_an_admin_without_2fa_is_sent_to_enrol(session_factory, settings: Settin
     assert audit_actions(session_factory) == [], "还没登进来，不该有 LOGIN 审计"
 
 
+def test_a_readonly_admin_without_2fa_is_sent_to_enrol(session_factory, settings: Settings) -> None:
+    """设计闸门 #886 v2 §2：只读管理员与 ADMIN 一样强制 2FA，与客户侧的配置无关。"""
+    assert settings.customer_2fa_required is False
+    make_user(session_factory, role=UserRole.ADMIN_READONLY)
+    outcome = authenticate(
+        session_factory, settings, email="admin@example.com", password=PASSWORD, context=CONTEXT
+    )
+    assert outcome.stage == STAGE_ENROL_2FA
+    assert outcome.issued is None
+    assert outcome.pending_token is not None
+    assert decode_token(settings, outcome.pending_token, expected_type=TOKEN_TYPE_PENDING_2FA)
+    assert audit_actions(session_factory) == []
+
+
 def test_each_login_path_gets_its_own_pending_token_lifetime(
     session_factory, settings: Settings
 ) -> None:

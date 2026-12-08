@@ -57,10 +57,20 @@ class UserRole(enum.StrEnum):
     CUSTOMER 是客户门户账号，挂在某个租户上（`User.tenant_id`），唯一的创建入口是
     管理员开通门户账号：见设计闸门 #368 v10（docs/design/AIH-TASK-089-customer-portal-auth.md）。
     ADMIN 不属于任何租户，由 `ck_users_admin_no_tenant` 强制。
+
+    ADMIN_READONLY 是只读管理员（设计闸门 #886 v2 §2）：管理端只放行 GET / HEAD，与 ADMIN
+    一样强制 2FA、不属于任何租户。只能由 `python -m app.cli admin-role` 在 ADMIN 与它之间切换。
+    列是写死宽度的 VARCHAR、没有 CHECK，加值不需要迁移。
     """
 
     ADMIN = "ADMIN"
+    ADMIN_READONLY = "ADMIN_READONLY"
     CUSTOMER = "CUSTOMER"
+
+
+# 管理员角色（设计闸门 #886 v2 §2）：强制 2FA 的判断用它。⚠️ 能否写由 `require_admin` 按方法判定，
+# 不要拿它当「能进管理端写接口」的条件。
+ADMIN_ROLES = frozenset({UserRole.ADMIN, UserRole.ADMIN_READONLY})
 
 
 class UserStatus(enum.StrEnum):
@@ -355,6 +365,10 @@ class AuditAction(enum.StrEnum):
     # `{item, cutoff, batch, deleted}`，不含行内容。不在 spec §66 的清单里，按 `PROJECT_CREATE`
     # 的先例补上，记在 PR 描述里。
     DATA_RETENTION_PURGE = "DATA_RETENTION_PURGE"
+    # AIH-TASK-274（设计闸门 #886 v2 §2「改角色命令」）：写入方是 app/services/admin_roles.py，
+    # 与 `users.role` 的修改同一事务；操作者为空（CLI）；`entity_type = users`。`before` / `after`
+    # 恰好一个键 `role`，不含邮箱。不在 spec §66 的清单里，按 `PROJECT_CREATE` 的先例补上。
+    USER_ROLE_CHANGED = "USER_ROLE_CHANGED"
 
 
 class AuditLog(Base):

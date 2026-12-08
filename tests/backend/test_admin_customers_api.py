@@ -1012,24 +1012,19 @@ def test_blank_optional_fields_are_stored_as_null(client, admin) -> None:
 # --- 鉴权 -----------------------------------------------------------------------
 
 
-def test_the_admin_routes_are_exactly_the_expected_ones() -> None:
-    """既防枚举落空（下面的参数化用例一条都不跑也是绿的），也逼新增接口补进来。"""
-    assert set(ADMIN_ROUTES) == EXPECTED_ADMIN_ROUTES
+def probe_route(
+    client: TestClient, application: FastAPI, headers: dict[str, str], path: str
+) -> tuple[str, str, str]:
+    """Seed a customer, project, credentials and catalog; return their ids and the filled URL.
 
-
-@pytest.mark.parametrize("caller", ["anonymous", "customer"])
-@pytest.mark.parametrize(("method", "path"), ADMIN_ROUTES, ids=ROUTE_IDS)
-def test_every_admin_route_refuses_non_admins(
-    client, app, admin, method: str, path: str, caller: str
-) -> None:
-    """INV-8：匿名 401、CUSTOMER 403，且不写库 —— 漏调 `require_admin` 的接口在这里红。"""
-    # 路径参数填真实的客户、项目与凭据：漏了鉴权的处理函数会真的成功，而不是碰巧 404。
-    customer_id = new_customer(client, admin)["id"]
-    project_id = new_project(client, admin, customer_id)["id"]
-    probe_credential(app, project_id)
-    probe_webhook_secret(app, project_id)
-    probe_ai_client_key(app, project_id)
-    probe_catalog(app)
+    路径参数填真实的客户、项目与凭据：漏了鉴权的处理函数会真的成功，而不是碰巧 404。
+    """
+    customer_id = new_customer(client, headers)["id"]
+    project_id = new_project(client, headers, customer_id)["id"]
+    probe_credential(application, project_id)
+    probe_webhook_secret(application, project_id)
+    probe_ai_client_key(application, project_id)
+    probe_catalog(application)
     url = (
         path.replace("{customer_id}", customer_id)
         .replace("{project_id}", project_id)
@@ -1058,6 +1053,39 @@ def test_every_admin_route_refuses_non_admins(
         )
     if path == PROVIDER_COST_MONTHS_ROUTE:
         url += "?provider_code=probe"
+    return customer_id, project_id, url
+
+
+def all_table_counts(application: FastAPI) -> dict[str, int]:
+    """Row counts of every table the models define, not just `COUNTED_MODELS` (design #886 §7)."""
+    with application.state.session_factory() as session:
+        return {
+            table.name: session.execute(select(func.count()).select_from(table)).scalar_one()
+            for table in Base.metadata.sorted_tables
+        }
+
+
+def readonly_headers(application: FastAPI) -> dict[str, str]:
+    user_id = make_user(application, role=UserRole.ADMIN_READONLY)
+    return token_for(application, user_id, "ADMIN_READONLY")
+
+
+WRITE_ROUTES = [(method, path) for method, path in ADMIN_ROUTES if method != "GET"]
+READ_ROUTES = [(method, path) for method, path in ADMIN_ROUTES if method == "GET"]
+
+
+def test_the_admin_routes_are_exactly_the_expected_ones() -> None:
+    """既防枚举落空（下面的参数化用例一条都不跑也是绿的），也逼新增接口补进来。"""
+    assert set(ADMIN_ROUTES) == EXPECTED_ADMIN_ROUTES
+
+
+@pytest.mark.parametrize("caller", ["anonymous", "customer"])
+@pytest.mark.parametrize(("method", "path"), ADMIN_ROUTES, ids=ROUTE_IDS)
+def test_every_admin_route_refuses_non_admins(
+    client, app, admin, method: str, path: str, caller: str
+) -> None:
+    """INV-8：匿名 401、CUSTOMER 403，且不写库 —— 漏调 `require_admin` 的接口在这里红。"""
+    customer_id, project_id, url = probe_route(client, app, admin, path)
     headers = {} if caller == "anonymous" else customer_headers(app)
     before, stored = row_counts(app), stored_tenant(app, customer_id)
     project = stored_project(app, project_id)
@@ -1083,6 +1111,75 @@ def test_every_admin_route_refuses_non_admins(
     # AI 目录同理：PATCH 改状态与名字，撤销改段的终点（AIH-TASK-025）；价格草稿的改、发布、
     # 丢弃改版本行（AIH-TASK-026）。
     assert stored_catalog(app) == catalog
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), WRITE_ROUTES, ids=[f"{m} {p}" for m, p in WRITE_ROUTES]
+)
+def test_every_admin_write_route_refuses_the_readonly_role(
+    client, app, admin, method: str, path: str
+) -> None:
+    """Design #886 §7: ADMIN_READONLY gets 403 `ADMIN_REQUIRED` on every non-GET admin route.
+
+    带合法请求体，保证 422 不会先于 403 出现；所有表的行数与已有行的内容都不变。
+    """
+    assert WRITE_ROUTES
+    customer_id, project_id, url = probe_route(client, app, admin, path)
+    headers = readonly_headers(app)
+    before, stored = all_table_counts(app), stored_tenant(app, customer_id)
+    project = stored_project(app, project_id)
+    credentials = stored_credentials(app)
+    webhook_secrets = stored_webhook_secrets(app)
+    ai_client_keys = stored_ai_client_keys(app)
+    catalog = stored_catalog(app)
+
+    response = client.request(method, url, json=VALID_BODIES.get((method, path)), headers=headers)
+
+    assert (response.status_code, error_code(response)) == (403, "ADMIN_REQUIRED")
+    assert all_table_counts(app) == before
+    assert stored_tenant(app, customer_id) == stored
+    assert stored_project(app, project_id) == project
+    assert stored_credentials(app) == credentials
+    assert stored_webhook_secrets(app) == webhook_secrets
+    assert stored_ai_client_keys(app) == ai_client_keys
+    assert stored_catalog(app) == catalog
+
+
+@pytest.mark.parametrize(("method", "path"), READ_ROUTES, ids=[f"{m} {p}" for m, p in READ_ROUTES])
+def test_every_admin_read_route_admits_the_readonly_role_and_writes_no_business_data(
+    app, admin, method: str, path: str
+) -> None:
+    """Design #886 §7 and §10 assumption 1: no GET is 403 `ADMIN_REQUIRED` for ADMIN_READONLY,
+    and no GET changes any table but `audit_logs` (who looked at what is allowed).
+
+    只断言「不是 `ADMIN_REQUIRED`」：占位 id 让多数接口回 404 或 422，那是处理函数自己的结果，
+    说明已经过了鉴权。服务端异常不抛进用例，由行数断言兜底。
+    """
+    assert READ_ROUTES
+    client = TestClient(app, raise_server_exceptions=False)
+    _, _, url = probe_route(client, app, admin, path)
+    headers = readonly_headers(app)
+    before = all_table_counts(app)
+
+    response = client.request(method, url, headers=headers)
+
+    if response.status_code == 403:
+        assert error_code(response) != "ADMIN_REQUIRED", response.text
+    after = all_table_counts(app)
+    before.pop("audit_logs")
+    after.pop("audit_logs")
+    assert after == before
+
+
+def test_the_readonly_role_reads_the_same_as_an_admin(client, app, admin) -> None:
+    """Design #886 §1 completion 1: a GET returns what ADMIN gets."""
+    new_customer(client, admin)
+
+    as_admin = client.get(CUSTOMERS, headers=admin)
+    as_readonly = client.get(CUSTOMERS, headers=readonly_headers(app))
+
+    assert (as_admin.status_code, as_readonly.status_code) == (200, 200)
+    assert as_readonly.json()["data"] == as_admin.json()["data"]
 
 
 @pytest.mark.parametrize(

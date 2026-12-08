@@ -374,6 +374,12 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
 | `activated_at` | 不用，NULL | 第一次接受邀请时写入；重新启用时为空回到 `INVITED`，否则回到 `ACTIVE` |
 | 创建入口 | `create-admin` CLI | 管理员开通门户账号（AIH-TASK-091 / 094） |
 
+`role` 的取值（`UserRole`，VARCHAR(64)，非原生 enum，**没有 CHECK 约束**）：`ADMIN`、`ADMIN_READONLY`、`CUSTOMER`。
+`ADMIN_READONLY` 是只读管理员（AIH-TASK-274，设计闸门 #886 v2 §2）：在上表里与 ADMIN 同一列 —— `tenant_id` 一定为
+NULL（`ck_users_admin_no_tenant` 对它自然成立）、状态只有 `ACTIVE` / `DISABLED`；管理端只放行 GET / HEAD，强制 2FA。
+没有创建入口：只能由 `python -m app.cli admin-role` 把已有的 ADMIN 改过来（也能改回），每次改动一条
+`USER_ROLE_CHANGED` 审计；CUSTOMER 与两种管理员角色之间不互转。加这个取值不需要迁移。
+
 状态取值：
 
 - `ACTIVE`：可以登录。

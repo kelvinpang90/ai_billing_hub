@@ -34,7 +34,7 @@ from app.core.tokens import (
     issue_access_token,
     issue_pending_2fa_token,
 )
-from app.models.auth import AuditAction, AuditLog, RefreshToken, User, UserRole, UserStatus
+from app.models.auth import ADMIN_ROLES, AuditAction, AuditLog, RefreshToken, User, UserStatus
 
 logger = logging.getLogger(__name__)
 
@@ -393,9 +393,9 @@ def authenticate(
                 ),
             )
 
-        if user.role is UserRole.ADMIN or settings.customer_2fa_required:
-            # spec §54：ADMIN 的 2FA 是**强制**的。没注册过就先去注册，
-            # 不发访问令牌 —— 否则「强制」只是一句话。CUSTOMER 是否强制由
+        if user.role in ADMIN_ROLES or settings.customer_2fa_required:
+            # spec §54：ADMIN（与只读管理员，设计闸门 #886 v2 §2）的 2FA 是**强制**的。
+            # 没注册过就先去注册，不发访问令牌 —— 否则「强制」只是一句话。CUSTOMER 是否强制由
             # `customer_2fa_required` 决定（设计闸门 #368 v10 §2），走同一条注册路径。
             session.commit()
             return LoginOutcome(

@@ -334,6 +334,10 @@ class AdminRequired(AppError):
         )
 
 
+# 只读管理员能用的 HTTP 方法（设计闸门 #886 v2 §2）。
+_READONLY_METHODS = frozenset({"GET", "HEAD"})
+
+
 def require_admin(request: Request) -> User:
     """Resolve the caller and require the ADMIN role (design gate #96 v3 §2).
 
@@ -346,11 +350,17 @@ def require_admin(request: Request) -> User:
     ⚠️ 每个 `/api/v1/admin` 处理函数都要**显式**调用它（设计 §9：与
     `require_current_user` 的用法一致，不挂路由器依赖）。漏调由
     `tests/backend/test_admin_customers_api.py` 的路由枚举用例兜底。
+
+    ADMIN_READONLY（设计闸门 #886 v2 §2「授权判定」）只在 GET / HEAD 时放行，其余方法 403
+    `ADMIN_REQUIRED`。⚠️ **只看方法、不看路径、没有例外清单**：新加的写接口不用记得任何事就
+    对只读角色关闭；只计算不写库的 POST 预览同样拒绝，是有意的。
     """
     user = require_current_user(request)
-    if user.role is not UserRole.ADMIN:
-        raise AdminRequired
-    return user
+    if user.role is UserRole.ADMIN:
+        return user
+    if user.role is UserRole.ADMIN_READONLY and request.method in _READONLY_METHODS:
+        return user
+    raise AdminRequired
 
 
 class CustomerRequired(AppError):
