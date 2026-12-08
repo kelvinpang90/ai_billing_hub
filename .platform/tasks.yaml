@@ -15867,7 +15867,7 @@ tasks:
     title: 只读管理员角色文档：运维手册写降权与临时升权，写入型夹具核对改为升权后降回
     purpose: >-
       按 docs/design/AIH-TASK-274-acceptance-admin-readonly.md（设计闸门 #886 已批准 v2） §1 完成标准 6 与 §11 第 3 行：docs/runbook.md 新增「验收管理员（只读角色）」一节，写 admin-role 的降权、临时升权、降回与回读；现有用验收专用管理员做写入核对的步骤改为升权 → 核对 → 降回 → 回读；docs/TODO.md 勾掉「测试专用验收夹具」里第一个真实客户之前处置账号那一项。只改文档。合并前生产降权已由管理员完成（本条目上方注释）。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-275
     acceptance_criteria:
