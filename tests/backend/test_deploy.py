@@ -973,14 +973,114 @@ def test_the_monitor_confirms_a_problem_before_it_wakes_anyone() -> None:
     recheck = re.search(r"BILLING_MONITOR_RECHECK_SECONDS:-(\d+)", monitor)
     assert recheck is not None and int(recheck.group(1)) >= 30
     assert 'sleep "$RECHECK_SECONDS"' in monitor
-    # 复核必须把三个检查**原样再跑一遍**，不能只重试失败的那一个：
-    # 第一轮红、第二轮绿的服务如果不重跑，就会带着过期的结论去 ping。
+    # 第一眼红的维度必须把同一个检查**原样再跑一遍**，不能带着过期的结论去 ping。
+    # 第一眼绿的不重跑，理由见 test_a_problem_first_seen_by_the_recheck_is_not_reported。
     after = monitor.split('sleep "$RECHECK_SECONDS"', 1)[1]
     for check in ("check_services", "check_readyz", "check_disk", "check_alerts"):
         assert f"$({check} || true)" in after
     # 告警维度不是 OK 时同样触发复核（设计闸门 #183 v3：复核一并覆盖）。
     before = monitor.split('sleep "$RECHECK_SECONDS"', 1)[0]
     assert '$(alerts_problems "$ALERTS_OUT")' in before
+
+
+# 把「巡检一轮」到发布之前那一段原样抠出来，配上按轮次给结果的假检查真跑一遍。
+# 第几轮用文件计数：检查都跑在命令替换的子 shell 里，变量带不出来。
+FAKE_MONITOR_CHECKS = """#!/usr/bin/env bash
+set -euo pipefail
+RECHECK_SECONDS=45
+log() { :; }
+sleep() { echo slept >> slept; }
+look() {
+    echo x >> "$1.count"
+    cat "$1.$(wc -l < "$1.count" | tr -d ' ')" 2>/dev/null || true
+}
+check_services() { look services; }
+check_readyz() { look readyz; }
+check_disk() { look disk; }
+check_alerts() { look alerts; }
+"""
+
+
+def run_monitor_round(tmp_path, **looks: tuple[str, str]) -> tuple[dict[str, str], bool]:
+    """每个维度给（第一眼、第二眼）的输出，返回（拿去发布的结论，是否等过复核）。"""
+    bash = shutil.which("bash")
+    assert bash is not None, "需要 bash（CI 是 ubuntu-latest，本地用 git-bash）"
+    round_body = re.search(
+        r'^SERVICES_OUT="\$\(check_services.*?(?=^FAILED=0$)', uncommented(MONITOR), re.M | re.S
+    )
+    assert round_body is not None
+    work = tmp_path / "round"
+    work.mkdir()
+    names = ("services", "readyz", "disk", "alerts")
+    for name in names:
+        for number, text in enumerate(looks.get(name, ("", "")), start=1):
+            (work / f"{name}.{number}").write_text(text, encoding="utf-8", newline="\n")
+    script = [FAKE_MONITOR_CHECKS, monitor_function("alerts_problems")]
+    script += [monitor_function("merge_alerts"), round_body.group(0)]
+    script += [f"printf '%s' \"${name.upper()}_OUT\" > {name}.final" for name in names]
+    (work / "run.sh").write_text("\n".join(script) + "\n", encoding="utf-8", newline="\n")
+    done = subprocess.run([bash, "run.sh"], cwd=work, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    final = {name: (work / f"{name}.final").read_text(encoding="utf-8") for name in names}
+    return final, (work / "slept").exists()
+
+
+FX_STALE = "fx_stale P2 USD quoted 2026-11-20"
+
+
+def test_a_problem_first_seen_by_the_recheck_is_not_reported(tmp_path) -> None:
+    """⚠️ 2026-12-18 22:15 的误报：fx_stale 一直红着，所以每一轮都会走到复核；
+    那一次复核落在部署换容器的几秒里，services 与 readyz 第一眼是绿的、第二眼才红，
+    只看过一眼就发了 DOWN。第一眼绿的维度这一轮就是绿的，真坏了下一轮会看到两眼。
+    """
+    final, waited = run_monitor_round(
+        tmp_path,
+        services=("", "P1 api is not running"),
+        readyz=("", "P1 readyz is not answering 2xx"),
+        disk=("", "P2 disk / at 81%"),
+        # 部署中接口也不通：第二眼什么都没读到。
+        alerts=(f"{FX_STALE}\nusage_failed OK no failed events\n", ""),
+    )
+    assert waited
+    assert final["services"] == final["readyz"] == final["disk"] == ""
+    # 第一眼绿的告警维度照推；fx_stale 没能复核，这一轮不推（宽限期容得下一次错过）。
+    assert final["alerts"] == "usage_failed OK no failed events"
+
+
+def test_a_problem_seen_twice_is_still_reported(tmp_path) -> None:
+    """两眼都红的照报，正文用第二眼的；第一眼红、复核已恢复的算绿。"""
+    final, _ = run_monitor_round(
+        tmp_path,
+        services=("P1 api is not running", "P1 api health=unhealthy"),
+        readyz=("P1 readyz is not answering 2xx", ""),
+        alerts=(
+            f"{FX_STALE}\noutbox_backlog P2 1 pending\nusage_failed OK none\n",
+            f"{FX_STALE}\noutbox_backlog OK none\nusage_failed P2 1 failed\n",
+        ),
+    )
+    assert final["services"] == "P1 api health=unhealthy"
+    assert final["readyz"] == ""
+    assert sorted(final["alerts"].splitlines()) == [
+        FX_STALE,
+        "outbox_backlog OK none",
+        # 第一眼 OK、第二眼才红：同一条规则，留给下一轮。
+        "usage_failed OK none",
+    ]
+
+
+def test_alert_dimensions_unread_at_first_are_taken_from_the_recheck(tmp_path) -> None:
+    """第一眼接口不通（撞上部署）、复核读到了：各维度照第二眼推，不白白错过一轮。"""
+    lines = f"{FX_STALE}\nusage_failed OK none"
+    final, _ = run_monitor_round(
+        tmp_path, readyz=("P1 readyz is not answering 2xx", ""), alerts=("", lines)
+    )
+    assert final["alerts"] == lines
+
+
+def test_an_all_green_round_does_not_wait(tmp_path) -> None:
+    final, waited = run_monitor_round(tmp_path, alerts=("usage_failed OK none", ""))
+    assert not waited
+    assert final["alerts"] == "usage_failed OK none"
 
 
 def test_the_monitor_never_sources_the_env_file() -> None:
