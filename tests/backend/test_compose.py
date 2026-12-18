@@ -594,17 +594,19 @@ def test_ci_mysql_matches_production_for_triggers() -> None:
     assert setter < names.index("Backend tests")
 
 
-def test_ci_backend_check_fails_when_any_backend_job_fails() -> None:
-    """分支保护只认名为 `backend` 的检查，而它只是汇总 `backend-*` 各 job 的结果。
+@pytest.mark.parametrize("side", ["backend", "frontend"])
+def test_ci_gate_fails_when_any_of_its_jobs_fails(side: str) -> None:
+    """分支保护只认名为 `backend` / `frontend` 的检查，而它们只是汇总 `<名字>-*` 各 job 的结果。
 
     ⚠️ 汇总 job 少了 `if: always()`，上游一失败它就被标成 skipped，而分支保护把 skipped 的
     必需检查当成通过 —— 测试红着也能合并，而且没有任何东西变红。
     """
     jobs = _ci_jobs()
-    gate = jobs["backend"]
-    upstream = {name for name in jobs if name.startswith("backend-")} | {"changes"}
+    gate = jobs[side]
+    upstream = {name for name in jobs if name.startswith(f"{side}-")} | {"changes"}
 
-    assert gate["name"] == "backend"
+    assert upstream == {"changes", f"{side}-tests", f"{side}-build"}
+    assert gate["name"] == side
     assert set(gate["needs"]) == upstream
     assert "always()" in gate["if"]
     env = gate["steps"][0]["env"]
@@ -621,16 +623,26 @@ def _ci_jobs() -> dict:
 def test_ci_code_checks_skip_only_on_an_explicit_docs_only_verdict() -> None:
     """文档 PR 跳过代码检查：只有 `changes` 明确输出 `code=false` 才跳过，输出缺失也照跑。
 
-    必需检查里除了汇总的 `backend`，其余都不许带条件 —— 它们被跳过时分支保护会当成通过。
+    必需检查里除了两个汇总 job，其余都不许带条件 —— 它们被跳过时分支保护会当成通过。
     """
     jobs = _ci_jobs()
 
     assert jobs["changes"]["outputs"]["code"] == "${{ steps.scope.outputs.code }}"
-    for name in ("backend-tests", "backend-build", "frontend"):
+    for name in ("backend-tests", "backend-build", "frontend-tests", "frontend-build"):
         assert jobs[name]["needs"] == "changes", name
         assert jobs[name]["if"] == "needs.changes.outputs.code != 'false'", name
     for name in ("docs", "scripts", "policy", "secret-scan", "changes"):
         assert "if" not in jobs[name], name
+
+
+def test_ci_frontend_shards_cover_every_test_file() -> None:
+    """vitest 的 `--shard=i/n` 只跑第 i 份：分片号不连续就有文件没人跑，而 CI 照样绿。"""
+    job = _ci_jobs()["frontend-tests"]
+    shards = job["strategy"]["matrix"]["shard"]
+    run = next(step["run"] for step in job["steps"] if step.get("name") == "Tests")
+
+    assert shards == list(range(1, len(shards) + 1))
+    assert run == "npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}"
 
 
 @pytest.mark.parametrize(
@@ -699,7 +711,7 @@ def test_ci_changes_counts_both_sides_of_a_rename(
     assert output.read_text(encoding="utf-8") == "code=true\n"
 
 
-# (changes 的结果, 它输出的 code, backend-tests 的结果, backend-build 的结果, 汇总是否通过)
+# (changes 的结果, 它输出的 code, *-tests 的结果, *-build 的结果, 汇总是否通过)
 GATE_CASES = [
     ("success", "true", "success", "success", True),
     ("success", "false", "skipped", "skipped", True),
@@ -721,12 +733,13 @@ GATE_CASES = [
 ]
 
 
+@pytest.mark.parametrize("side", ["backend", "frontend"])
 @pytest.mark.parametrize(("changes", "code", "tests", "build", "passes"), GATE_CASES)
-def test_ci_backend_gate_accepts_a_skip_only_when_changes_asked_for_it(
-    changes: str, code: str, tests: str, build: str, passes: bool
+def test_ci_gate_accepts_a_skip_only_when_changes_asked_for_it(
+    side: str, changes: str, code: str, tests: str, build: str, passes: bool
 ) -> None:
     """真的执行汇总 job 的脚本（与 GitHub 一样用 `bash -e`），而不是只看文本。"""
-    step = _ci_jobs()["backend"]["steps"][0]
+    step = _ci_jobs()[side]["steps"][0]
     bash = shutil.which("bash")
     assert bash, "the CI gate script needs bash"
     env = {

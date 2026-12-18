@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 
 from app.core.passwords import (
@@ -22,6 +24,15 @@ def test_hash_is_argon2id_and_verifies() -> None:
     # 前缀里带着算法与参数 —— 这正是以后能逐个升级开销参数的原因。
     assert encoded.startswith("$argon2id$")
     assert verify_password(encoded, GOOD)
+
+
+def test_the_production_hashing_cost() -> None:
+    """conftest.py 给测试换了低开销参数，所以这里重新加载一份模块，钉住生产真正用的参数。"""
+    spec = importlib.util.find_spec("app.core.passwords")
+    production = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(production)
+
+    assert production.hash_password(GOOD).startswith("$argon2id$v=19$m=65536,t=3,p=4$")
 
 
 def test_wrong_password_returns_false_instead_of_raising() -> None:
