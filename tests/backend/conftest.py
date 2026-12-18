@@ -14,7 +14,7 @@ import pytest
 from ai_mysql_world import mysql_world  # noqa: F401  (registers the shared fixture)
 from alembic.script import ScriptDirectory
 from argon2 import PasswordHasher
-from ci_selection import split_sqlite_twins
+from ci_selection import long_running_first, split_sqlite_twins
 from payment_world import (
     paid_payment_maker,  # noqa: F401  (registers the shared fixture)
     payment_settings_seeder,  # noqa: F401  (registers the shared fixture)
@@ -117,7 +117,8 @@ def pytest_collection_modifyitems(config, items) -> None:
 
     CI 的 `backend-tests` 矩阵从 `strategy.job-index` / `job-total` 传进这两个值，所以各片
     合起来**恰好**是全集，不重不漏。按位置轮流分而不是按文件分：同一个文件里的慢用例与 MySQL
-    用例会摊到各片上。分出去的用例记为 deselected，不是 skipped，CI 的「不许 skip」判定照旧。
+    用例会摊到各片上；标了 `long_running` 的先排到最前。
+    分出去的用例记为 deselected，不是 skipped，CI 的「不许 skip」判定照旧。
     ⚠️ 只设了其中一个，或者值不合法，直接报错 —— 静默跑全集或跑空集都会让人误读结果。
     """
     _drop_sqlite_twins(config, items)
@@ -131,6 +132,7 @@ def pytest_collection_modifyitems(config, items) -> None:
         raise pytest.UsageError(f"Bad shard settings: index={index!r}, total={total!r}") from None
     if not 0 <= index_value < total_value:
         raise pytest.UsageError(f"Bad shard settings: index={index!r}, total={total!r}")
+    items[:] = long_running_first(items)
     kept = [item for position, item in enumerate(items) if position % total_value == index_value]
     dropped = [item for position, item in enumerate(items) if position % total_value != index_value]
     if dropped:

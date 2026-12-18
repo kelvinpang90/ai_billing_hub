@@ -1,4 +1,4 @@
-"""Which collected tests CI does not need to run twice (used by conftest.py).
+"""Which collected tests CI does not need to run twice, and which ones go first (for conftest.py).
 
 不以 `test_` 开头，pytest 不会把它当用例收集；判定逻辑的用例在 test_ci_selection.py。
 """
@@ -47,3 +47,12 @@ def split_sqlite_twins(items: Iterable) -> tuple[list, list]:
     for item in items:
         (twins if _mysql_twin_id(item) in collected else kept).append(item)
     return kept, twins
+
+
+def long_running_first(items: Iterable) -> list:
+    """Move the cases marked `long_running` to the front; everything else keeps its order.
+
+    一片要等自己最慢的那条跑完才结束：长用例排在后面开跑，其他 worker 就空等它。放在分片之前做，
+    按位置轮流分时，排在最前的几条正好各落到不同的片。
+    """
+    return sorted(items, key=lambda item: item.get_closest_marker("long_running") is None)

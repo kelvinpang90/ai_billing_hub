@@ -390,6 +390,7 @@ def test_resolution_takes_share_locks() -> None:
 # --- 时间稳定性（性质用例，设计 §7） ---------------------------------------------------
 
 
+@pytest.mark.long_running
 def test_a_priced_moment_never_changes_its_version(sqlite_factory) -> None:
     """设计 §7「时间稳定性」性质用例。
 

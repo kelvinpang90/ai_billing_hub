@@ -482,6 +482,7 @@ def test_an_event_later_than_the_locked_now_is_not_due() -> None:
     assert not is_due(T0 + SECOND, T0)
 
 
+@pytest.mark.long_running
 def test_a_resolved_time_never_changes_its_model(sqlite_factory) -> None:
     """设计 §7「解析的时间稳定性」性质用例。
 
