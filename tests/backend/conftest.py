@@ -1,6 +1,7 @@
-"""CI-only test plumbing: one MySQL database per pytest-xdist worker, and sharding across jobs.
+"""Test plumbing: one MySQL database per xdist worker, sharding across CI jobs, cheap fixed costs.
 
-两件事都只在对应环境变量存在时生效；本地直接 `python -m pytest` 时什么都不做。
+前两件事只在对应环境变量存在时生效；本地直接 `python -m pytest` 时不做。第三件始终生效：用例有
+一万多条，每条都付一遍的固定开销（密码哈希、加载全部迁移脚本）才是耗时的大头。
 
 另外在这里注册跨文件共用的 fixture（定义在不以 `test_` 开头的辅助模块里），用例模块直接按名字用。
 """
@@ -11,6 +12,8 @@ import os
 
 import pytest
 from ai_mysql_world import mysql_world  # noqa: F401  (registers the shared fixture)
+from alembic.script import ScriptDirectory
+from argon2 import PasswordHasher
 from payment_world import (
     paid_payment_maker,  # noqa: F401  (registers the shared fixture)
     payment_settings_seeder,  # noqa: F401  (registers the shared fixture)
@@ -29,15 +32,47 @@ from rebill_world import (
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
+from app.core import passwords
+
+
+def _use_cheap_password_hashing() -> None:
+    """Hash test passwords with the smallest Argon2id parameters.
+
+    算法、编码格式与代码路径都不变，只降开销参数。生产参数由 test_passwords.py 的
+    `test_the_production_hashing_cost` 重新加载一份模块来钉住，不受这里影响。
+    """
+    passwords._hasher = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
+    passwords._DUMMY_HASH = passwords._hasher.hash("dummy-password-for-constant-time-login")
+
+
+def _load_migration_scripts_once() -> None:
+    """Reuse one `ScriptDirectory` per process instead of importing every migration on each call.
+
+    每条 MySQL 用例都先 `upgrade head`；库已经在 head 时，时间几乎全花在重新加载全部迁移脚本上。
+    这里只缓存脚本目录（只读）：库当前在哪个版本仍然每次现查，该跑的迁移照跑，env.py 也照样执行。
+    """
+    original = ScriptDirectory.from_config
+    loaded: dict[str, ScriptDirectory] = {}
+
+    def from_config(config) -> ScriptDirectory:
+        location = os.path.abspath(config.get_main_option("script_location"))
+        if location not in loaded:
+            loaded[location] = original(config)
+        return loaded[location]
+
+    ScriptDirectory.from_config = staticmethod(from_config)
+
 
 def pytest_configure(config) -> None:
-    """Give every xdist worker its own MySQL database.
+    """Cut the fixed per-test costs, then give every xdist worker its own MySQL database.
 
     MySQL 用例都在同一个库上「升到 head → 清表 → 断言」，迁移用例还会 downgrade 到 base。
     多个 worker 共用一个库会互相踩，所以并行时每个 worker 改用 `<库名>_<worker id>`。
     用例模块在导入时读 `BILLING_TEST_DATABASE_URL`，而 `pytest_configure` 先于收集执行，
     所以只改这一个环境变量就够了；不并行（没有 worker id）时什么都不做。
     """
+    _use_cheap_password_hashing()
+    _load_migration_scripts_once()
     worker = os.environ.get("PYTEST_XDIST_WORKER")
     url = os.environ.get("BILLING_TEST_DATABASE_URL")
     if not worker or not url:

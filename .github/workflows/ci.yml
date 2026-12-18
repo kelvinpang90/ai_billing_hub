@@ -52,7 +52,8 @@ jobs:
       - name: Policy and verified-write regression tests
         run: python -m unittest discover -s tests -v
 
-  # 只改登记 / 收尾类文档的 PR 跳过代码检查（backend-tests、backend-build、frontend）。
+  # 只改登记 / 收尾类文档的 PR 跳过代码检查（backend-tests、backend-build、frontend-tests、
+  # frontend-build）。
   # 判定与可跳过的文件清单在 scripts/ci_scope.py；推到 main 一律跑全量。
   changes:
     name: changes
@@ -99,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         # 改片数只改这一处：分片号与总片数取自 strategy.job-index / job-total（见下方 env）
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       # 迁移必须对着真 MySQL 跑。SQLite 的 DDL 与 MySQL 差得远，在 SQLite 上
       # 跑通证明不了生产上跑得通 —— 而迁移跑不通是部署时才发现的那种故障。
@@ -232,8 +233,36 @@ jobs:
           test "$TESTS_RESULT" = "$expected"
           test "$BUILD_RESULT" = "$expected"
 
-  frontend:
-    name: frontend
+  # 前端检查与后端同一套拆法：frontend-tests（分片 × N）跑 vitest，frontend-build 跑 lint、
+  # 类型检查与构建，再由名为 `frontend` 的汇总 job 给出一个结论（分支保护按这个名字找它）。
+  frontend-tests:
+    name: frontend-tests (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 改片数只改这一处，必须从 1 连续编号：vitest 的 --shard 从 1 数起，总片数取自 job-total
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # 与下面 frontend-build 的版本保持一致
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Tests
+        run: npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+
+  frontend-build:
+    name: frontend-build
     needs: changes
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
@@ -259,10 +288,28 @@ jobs:
         run: npm run lint
       - name: Typecheck
         run: npm run typecheck
-      - name: Tests
-        run: npm test
       - name: Build
         run: npm run build
+
+  frontend:
+    name: frontend
+    needs: [changes, frontend-tests, frontend-build]
+    # ⚠️ 必须 always()，理由与判定规则同上面的 `backend`
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every frontend job succeeded, or was skipped for a docs-only PR
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          TESTS_RESULT: ${{ needs.frontend-tests.result }}
+          BUILD_RESULT: ${{ needs.frontend-build.result }}
+        run: |
+          echo "changes: $CHANGES_RESULT (code=$CODE_CHANGED), frontend-tests: $TESTS_RESULT, frontend-build: $BUILD_RESULT"
+          test "$CHANGES_RESULT" = success
+          if [ "$CODE_CHANGED" = false ]; then expected=skipped; else expected=success; fi
+          test "$TESTS_RESULT" = "$expected"
+          test "$BUILD_RESULT" = "$expected"
 
   secret-scan:
     name: secret-scan

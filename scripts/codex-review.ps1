@@ -262,9 +262,9 @@ function Test-PrAdmission {
         }
     }
     # 只改登记 / 收尾类文档的 PR 会跳过代码检查（判定见 scripts/ci_scope.py）。跳过的只能是这几个
-    # job，而且后端两类跳得对不对由必需检查 `backend` 把关；其余检查仍必须通过。
+    # job，而且跳得对不对由必需检查 `backend` 与 `frontend` 把关；其余检查仍必须通过。
     # 被跳过的矩阵 job 在 GitHub 上可能显示为未展开的 `backend-tests (${{ matrix.shard }})`，所以按前缀认。
-    $skippable = '^(backend-tests \(.*\)|backend-build|frontend)$'
+    $skippable = '^(backend-tests \(.*\)|backend-build|frontend-tests \(.*\)|frontend-build)$'
     $unpassed = @($checks | Where-Object {
             $_.bucket -cne 'pass' -and -not ($_.bucket -ceq 'skipping' -and $_.name -cmatch $skippable)
         })
