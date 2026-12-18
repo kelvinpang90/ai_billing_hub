@@ -264,7 +264,7 @@ docker run -d --name ai-billing-hub-test-redis -p 16379:6379 redis:7-alpine
 BILLING_TEST_REDIS_URL="redis://127.0.0.1:16379/0" python -m pytest
 ```
 
-⚠️ **不要把 skipped 读成 passed。**SQLite 的 DDL 与 MySQL 差得远，在 SQLite 上跑通的迁移证明不了生产上跑得通。CI 的 `backend-tests` 各分片 job 都起了 MySQL service，并且**显式把「有任何 skipped」判成失败** —— 少了那一步，MySQL 起不来时 pytest 照样绿。必需检查 `backend` 是汇总 job，`backend-tests` 各片与 `backend-build`（lint、打包冒烟、compose 构建）全部成功它才通过。必需检查 `frontend` 同理，汇总 `frontend-tests` 各片与 `frontend-build`（lint、类型检查、构建）。
+⚠️ **不要把 skipped 读成 passed。**SQLite 的 DDL 与 MySQL 差得远，在 SQLite 上跑通的迁移证明不了生产上跑得通。CI 的 `backend-tests` 各分片 job 都起了 MySQL service，并且**显式把「有任何 skipped」判成失败** —— 少了那一步，MySQL 起不来时 pytest 照样绿。CI 里由夹具同时跑 SQLite 与 MySQL 的用例只跑 MySQL 那一半（`BILLING_TEST_DROP_SQLITE_TWINS`，判定在 `tests/backend/ci_selection.py`，2026-12-18 起）；本地不设这个变量，两半都跑。必需检查 `backend` 是汇总 job，`backend-tests` 各片与 `backend-build`（lint、打包冒烟、compose 构建）全部成功它才通过。必需检查 `frontend` 同理，汇总 `frontend-tests` 各片与 `frontend-build`（lint、类型检查、构建）。
 
 **只改登记 / 收尾类文档的 PR 跳过代码检查。**PR 改动的文件全部落在 `.platform/`、`docs/TODO.md`、`docs/design/`、`docs/adr/README.md`（ruff 会检查的 `.py` / `.pyi` / `.ipynb` / `pyproject.toml` 除外）时，`changes` job 输出 `code=false`，`backend-tests`、`backend-build`、`frontend-tests`、`frontend-build` 都不跑。这时 `backend` 与 `frontend` 要求各自汇总的两类 job 都是 skipped，否则仍要求 success；`changes` 自己没成功，这两个汇总也不过。清单在 `scripts/ci_scope.py`，有测试开始读清单里的文件时要把它拿掉。推到 `main` 一律跑全量。
 

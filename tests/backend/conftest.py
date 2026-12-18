@@ -14,6 +14,7 @@ import pytest
 from ai_mysql_world import mysql_world  # noqa: F401  (registers the shared fixture)
 from alembic.script import ScriptDirectory
 from argon2 import PasswordHasher
+from ci_selection import split_sqlite_twins
 from payment_world import (
     paid_payment_maker,  # noqa: F401  (registers the shared fixture)
     payment_settings_seeder,  # noqa: F401  (registers the shared fixture)
@@ -90,14 +91,31 @@ def pytest_configure(config) -> None:
     )
 
 
+def _drop_sqlite_twins(config, items) -> None:
+    """Leave out the SQLite half of cases that also run on MySQL (CI only).
+
+    生产只有 MySQL，同一条用例在 CI 里不必再跑一遍 SQLite。本地不设这个变量，两半照旧。
+    ⚠️ 没有 MySQL 时 MySQL 那一半会 skip，再去掉 SQLite 就是两半都没跑，所以直接报错。
+    """
+    if os.environ.get("BILLING_TEST_DROP_SQLITE_TWINS") != "1":
+        return
+    if not os.environ.get("BILLING_TEST_DATABASE_URL"):
+        raise pytest.UsageError("BILLING_TEST_DROP_SQLITE_TWINS needs BILLING_TEST_DATABASE_URL")
+    kept, twins = split_sqlite_twins(items)
+    if twins:
+        config.hook.pytest_deselected(items=twins)
+    items[:] = kept
+
+
 def pytest_collection_modifyitems(config, items) -> None:
-    """Keep only this CI shard's tests: position in the collection % total == index.
+    """Drop the SQLite twins, then keep only this shard's tests: position % total == index.
 
     CI 的 `backend-tests` 矩阵从 `strategy.job-index` / `job-total` 传进这两个值，所以各片
     合起来**恰好**是全集，不重不漏。按位置轮流分而不是按文件分：同一个文件里的慢用例与 MySQL
     用例会摊到各片上。分出去的用例记为 deselected，不是 skipped，CI 的「不许 skip」判定照旧。
     ⚠️ 只设了其中一个，或者值不合法，直接报错 —— 静默跑全集或跑空集都会让人误读结果。
     """
+    _drop_sqlite_twins(config, items)
     index = os.environ.get("BILLING_TEST_SHARD_INDEX")
     total = os.environ.get("BILLING_TEST_SHARD_TOTAL")
     if index is None and total is None:
