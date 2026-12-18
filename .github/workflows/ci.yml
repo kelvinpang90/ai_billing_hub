@@ -137,6 +137,8 @@ jobs:
       # tests/backend/conftest.py 按这两个值只留下本片的用例（位置 % 总片数 == 本片号）
       BILLING_TEST_SHARD_INDEX: ${{ strategy.job-index }}
       BILLING_TEST_SHARD_TOTAL: ${{ strategy.job-total }}
+      # 同一条用例有 MySQL 版本时不再跑它的 SQLite 版本（生产只有 MySQL）；去掉的记为 deselected
+      BILLING_TEST_DROP_SQLITE_TWINS: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
