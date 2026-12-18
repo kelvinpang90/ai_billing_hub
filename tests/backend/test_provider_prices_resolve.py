@@ -391,19 +391,23 @@ def test_resolution_takes_share_locks() -> None:
 
 
 @pytest.mark.long_running
-def test_a_priced_moment_never_changes_its_version(sqlite_factory) -> None:
+@pytest.mark.parametrize("part", range(2))
+def test_a_priced_moment_never_changes_its_version(sqlite_factory, part: int) -> None:
     """设计 §7「时间稳定性」性质用例。
 
     随机的「发布 / 预约 / 退役 / 撤销预约」序列（时钟随机前进，包括不动与不足一秒）；每一步
     之后，对不晚于此刻的一组固定历史时刻逐个取价 —— 计费只处理这样的时刻。一个时刻一旦取到
     某个版本，之后每一步都必须仍取到它（原本无价的时刻可以变成有价：第一个版本）。
+
+    每个时刻的核对互不影响，所以按时刻分成两份让 CI 分到不同的片上：每份都走完同样的步骤，
+    只核对自己那一份时刻，两份合起来就是全部。
     """
     rng = random.Random(20260929)
     clock = Clock(T0 - 3 * SECOND)
     prices = Prices(sqlite_factory, clock)
     provider_id, model_id = prices.ids()
     # 半秒一格：整秒的格子恰好落在边界 `t` 上，半秒的落在区间内。
-    probes = [T0 + dt.timedelta(milliseconds=500 * k) for k in range(-6, 400)]
+    probes = [T0 + dt.timedelta(milliseconds=500 * k) for k in range(-6, 400)][part::2]
     steps = [0, 1, 250_000, 999_999, 1_000_000, 1_500_000, 7_000_000]
     published: list[str] = []
     seen: dict[dt.datetime, str] = {}
@@ -442,7 +446,7 @@ def test_a_priced_moment_never_changes_its_version(sqlite_factory) -> None:
 
     # 序列里确实发生了足够多的变化，也确实取到了价 —— 否则上面的断言在空转。
     assert changes >= 40
-    assert len(seen) >= 40
+    assert len(seen) >= 40 // 2
     assert len(set(seen.values())) >= 5
 
 

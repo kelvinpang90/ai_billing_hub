@@ -797,16 +797,20 @@ def test_the_shared_lock_reads_the_one_lock_row(sqlite_factory) -> None:
 
 
 @pytest.mark.long_running
-def test_a_resolved_moment_never_changes_its_rule(sqlite_factory) -> None:
+@pytest.mark.parametrize("part", range(4))
+def test_a_resolved_moment_never_changes_its_rule(sqlite_factory, part: int) -> None:
     """§7 "time stability": random publish / reserve / retire / withdraw steps over all five
     levels (the clock moves by random amounts, including not at all and less than a second).
     After each step every fixed moment not later than now is resolved; once a moment resolved to
-    rule R it must resolve to R at every later step (a moment without a rule may gain one)."""
+    rule R it must resolve to R at every later step (a moment without a rule may gain one).
+
+    每个时刻的核对互不影响，所以按时刻分成四份让 CI 分到不同的片上：每份都走完同样的步骤，
+    只核对自己那一份时刻，四份合起来就是全部。"""
     rng = random.Random(20260929)
     clock = Clock(T0 - 3 * SECOND)
     rules = Rules(sqlite_factory, clock)
     tenant_id, provider_id, model_id = rules.ids()
-    probes = [T0 + dt.timedelta(milliseconds=500 * k) for k in range(-6, 240)]
+    probes = [T0 + dt.timedelta(milliseconds=500 * k) for k in range(-6, 240)][part::4]
     steps = [0, 1, 250_000, 999_999, 1_000_000, 1_500_000, 7_000_000]
     published: dict[PricingScope, list[str]] = {level: [] for level in BUILDABLE_LEVELS}
     seen: dict[dt.datetime, str] = {}
@@ -845,7 +849,7 @@ def test_a_resolved_moment_never_changes_its_rule(sqlite_factory) -> None:
 
     # Enough really happened, and moments really resolved — otherwise the asserts idled.
     assert changes >= 60
-    assert len(seen) >= 60
+    assert len(seen) >= 60 // 4
     assert len(set(seen.values())) >= 5
     levels = {PricingScope(rule.priority_scope) for rule in _rules(sqlite_factory, seen.values())}
     assert len(levels) >= 3
