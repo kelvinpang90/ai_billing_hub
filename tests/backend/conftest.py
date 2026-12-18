@@ -64,6 +64,10 @@ def _load_migration_scripts_once() -> None:
     ScriptDirectory.from_config = staticmethod(from_config)
 
 
+def _dropping_sqlite_twins() -> bool:
+    return os.environ.get("BILLING_TEST_DROP_SQLITE_TWINS") == "1"
+
+
 def pytest_configure(config) -> None:
     """Cut the fixed per-test costs, then give every xdist worker its own MySQL database.
 
@@ -72,6 +76,10 @@ def pytest_configure(config) -> None:
     用例模块在导入时读 `BILLING_TEST_DATABASE_URL`，而 `pytest_configure` 先于收集执行，
     所以只改这一个环境变量就够了；不并行（没有 worker id）时什么都不做。
     """
+    # ⚠️ 没有 MySQL 时 MySQL 那一半会 skip，再去掉 SQLite 就是两半都没跑。在这里报错而不是收集时：
+    # 收集时抛出来，xdist 只显示一个看不出原因的内部错误。
+    if _dropping_sqlite_twins() and not os.environ.get("BILLING_TEST_DATABASE_URL"):
+        raise pytest.UsageError("BILLING_TEST_DROP_SQLITE_TWINS needs BILLING_TEST_DATABASE_URL")
     _use_cheap_password_hashing()
     _load_migration_scripts_once()
     worker = os.environ.get("PYTEST_XDIST_WORKER")
@@ -95,12 +103,9 @@ def _drop_sqlite_twins(config, items) -> None:
     """Leave out the SQLite half of cases that also run on MySQL (CI only).
 
     生产只有 MySQL，同一条用例在 CI 里不必再跑一遍 SQLite。本地不设这个变量，两半照旧。
-    ⚠️ 没有 MySQL 时 MySQL 那一半会 skip，再去掉 SQLite 就是两半都没跑，所以直接报错。
     """
-    if os.environ.get("BILLING_TEST_DROP_SQLITE_TWINS") != "1":
+    if not _dropping_sqlite_twins():
         return
-    if not os.environ.get("BILLING_TEST_DATABASE_URL"):
-        raise pytest.UsageError("BILLING_TEST_DROP_SQLITE_TWINS needs BILLING_TEST_DATABASE_URL")
     kept, twins = split_sqlite_twins(items)
     if twins:
         config.hook.pytest_deselected(items=twins)
