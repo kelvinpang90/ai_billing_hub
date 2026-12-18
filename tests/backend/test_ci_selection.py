@@ -1,11 +1,11 @@
-"""The CI-only selection that leaves out SQLite cases already covered on MySQL."""
+"""The CI-only selection: no SQLite case already covered on MySQL, long cases first."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 import pytest
-from ci_selection import split_sqlite_twins
+from ci_selection import long_running_first, split_sqlite_twins
 from sqlalchemy import column
 
 
@@ -57,3 +57,11 @@ def test_a_directly_parametrized_dialect_stays(argnames: object) -> None:
 
 def test_parameters_that_are_sql_expressions_are_not_compared() -> None:
     assert _dropped(_item("t.py::a[x]", {"clause": column("x")})) == []
+
+
+def test_long_cases_go_first_and_nothing_is_lost() -> None:
+    def case(name: str, long: bool) -> SimpleNamespace:
+        return SimpleNamespace(name=name, get_closest_marker=lambda _: object() if long else None)
+
+    items = [case("a", False), case("b", True), case("c", False), case("d", True)]
+    assert [item.name for item in long_running_first(items)] == ["b", "d", "a", "c"]

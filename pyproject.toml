@@ -92,3 +92,6 @@ select = ["E", "F", "W", "I", "B", "UP"]
 # 在 CI 里跑（同样不许 skipped）；pythonpath 加 integration-client 让它不经安装即可导入（设计闸门 #571 §2）。
 testpaths = ["tests/backend", "integration-client/tests"]
 pythonpath = [".", "integration-client"]
+markers = [
+    "long_running: takes over 15 s in CI; sharded runs start these first, on different shards",
+]

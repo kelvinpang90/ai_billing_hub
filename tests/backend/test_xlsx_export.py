@@ -465,6 +465,7 @@ def longest_usage_xlsx() -> bytes:
     )
 
 
+@pytest.mark.long_running
 def test_the_peak_memory_of_one_xlsx_export_is_bounded() -> None:
     tracemalloc.start()
     try:

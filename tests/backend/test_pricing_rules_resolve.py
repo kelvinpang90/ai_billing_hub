@@ -796,6 +796,7 @@ def test_the_shared_lock_reads_the_one_lock_row(sqlite_factory) -> None:
 # --- time stability (property test, design §7) -------------------------------------------
 
 
+@pytest.mark.long_running
 def test_a_resolved_moment_never_changes_its_rule(sqlite_factory) -> None:
     """§7 "time stability": random publish / reserve / retire / withdraw steps over all five
     levels (the clock moves by random amounts, including not at all and less than a second).
