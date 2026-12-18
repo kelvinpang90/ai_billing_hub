@@ -580,18 +580,17 @@ def test_mysql_lets_the_app_account_create_triggers(compose: dict) -> None:
 
 
 def test_ci_mysql_matches_production_for_triggers() -> None:
-    """CI 的 MySQL service 也必须打开同一个开关，而且要在跑后端测试之前。
+    """CI 的 MySQL 也必须打开同一个开关，而且测试要等它就绪才开始。
 
-    service 容器传不进 mysqld 参数，所以 CI 用一个步骤设全局变量。少了它，迁移 0006
-    的预检（开关关着就拒绝建表）会把 CI 上所有迁移用例拦下（Claude Code 审查 #91 发现）。
+    少了开关，迁移 0006 的预检（开关关着就拒绝建表）会把 CI 上所有迁移用例拦下（Claude Code
+    审查 #91 发现）。容器在后台启动，所以「等就绪」这一步不能漏，也不能排到测试后面。
     """
     ci = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
     steps = yaml.safe_load(ci.read_text(encoding="utf-8"))["jobs"]["backend-tests"]["steps"]
     names = [step.get("name", "") for step in steps]
-    runs = [str(step.get("run", "")) for step in steps]
-    wanted = "SET GLOBAL log_bin_trust_function_creators = ON"
-    setter = next(i for i, run in enumerate(runs) if wanted in run)
-    assert setter < names.index("Backend tests")
+    start = names.index("Start MySQL and Redis in the background")
+    assert "mysql:8.4 --log-bin-trust-function-creators=ON" in steps[start]["run"]
+    assert start < names.index("Wait for MySQL and Redis") < names.index("Backend tests")
 
 
 @pytest.mark.parametrize("side", ["backend", "frontend"])

@@ -101,36 +101,6 @@ jobs:
       matrix:
         # 改片数只改这一处：分片号与总片数取自 strategy.job-index / job-total（见下方 env）
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    services:
-      # 迁移必须对着真 MySQL 跑。SQLite 的 DDL 与 MySQL 差得远，在 SQLite 上
-      # 跑通证明不了生产上跑得通 —— 而迁移跑不通是部署时才发现的那种故障。
-      # 这个口令只存在于 CI runner 的生命周期内，不是任何真实环境的凭据。
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: ci-throwaway
-          MYSQL_DATABASE: billing_test
-        ports:
-          - 3306:3306
-        # 数据目录放内存（--tmpfs）：迁移用例每条都 DDL 升降，时间几乎全花在 fsync 上。
-        # 只去掉落盘持久性，不改 SQL 语义 —— binlog 照开，触发器的建法仍与生产一致。
-        options: >-
-          --tmpfs /var/lib/mysql
-          --health-cmd="mysqladmin ping -h 127.0.0.1"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
-      # broker 的配线错了（序列化器不匹配、队列名不对）**不会在启动时报错**，
-      # 只会在第一个真任务被丢进队列后安静地不执行。要对着真 Redis 验入队。
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd="redis-cli ping"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
     env:
       BILLING_TEST_DATABASE_URL: mysql+pymysql://root:ci-throwaway@127.0.0.1:3306/billing_test?charset=utf8mb4
       BILLING_TEST_REDIS_URL: redis://127.0.0.1:6379/0
@@ -140,6 +110,27 @@ jobs:
       # 同一条用例有 MySQL 版本时不再跑它的 SQLite 版本（生产只有 MySQL）；去掉的记为 deselected
       BILLING_TEST_DROP_SQLITE_TWINS: "1"
     steps:
+      # 准备工作重叠着做：两个容器在后台拉镜像、初始化，同时装依赖、编译测试文件。
+      # 不用 `services:`：它要等容器全部就绪才开始第一个步骤，而且按 2、4、8 秒的间隔查就绪，白等。
+      - name: Start MySQL and Redis in the background
+        # MySQL：迁移必须对着真 MySQL 跑。SQLite 的 DDL 与 MySQL 差得远，在 SQLite 上
+        # 跑通证明不了生产上跑得通 —— 而迁移跑不通是部署时才发现的那种故障。
+        # 口令只存在于 CI runner 的生命周期内，不是任何真实环境的凭据。
+        # 数据目录放内存（--tmpfs）：迁移用例每条都 DDL 升降，时间几乎全花在 fsync 上。
+        # 只去掉落盘持久性，不改 SQL 语义 —— binlog 照开，触发器的建法仍与生产一致。
+        # --log-bin-trust-function-creators 与生产 compose 相同（#90）：少了它，迁移 0006 的预检
+        # 会把 CI 上所有迁移用例拦下。
+        #
+        # Redis：broker 的配线错了（序列化器不匹配、队列名不对）**不会在启动时报错**，
+        # 只会在第一个真任务被丢进队列后安静地不执行。要对着真 Redis 验入队。
+        #
+        # 输出写进文件：后台进程占着步骤的输出时，步骤不会结束。启动失败由下面的等待步骤报出来。
+        run: |
+          docker run -d --name ci-mysql -p 3306:3306 --tmpfs /var/lib/mysql \
+            -e MYSQL_ROOT_PASSWORD=ci-throwaway -e MYSQL_DATABASE=billing_test \
+            mysql:8.4 --log-bin-trust-function-creators=ON > "$RUNNER_TEMP/ci-mysql.txt" 2>&1 &
+          docker run -d --name ci-redis -p 6379:6379 \
+            redis:7-alpine > "$RUNNER_TEMP/ci-redis.txt" 2>&1 &
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -147,19 +138,40 @@ jobs:
           # 最低版本，跑最新版会让下界形同虚设
           python-version: "3.12"
       - name: Install backend and dev tooling
-        run: python -m pip install --disable-pip-version-check -e ".[dev]"
-      - name: Match production MySQL (app-account triggers under binlog)
-        # 生产 compose 打开了 log_bin_trust_function_creators（#90）：钱包账本的触发器由应用账号
-        # 在迁移里建，迁移 0006 的预检在开关关着时会拒绝执行（设计闸门 #88 §8）。service 容器
-        # 传不进 mysqld 参数，只能在这里用 root 设全局变量；不设的话 CI 的迁移用例全被预检拦下。
-        run: >-
-          python -c "import pymysql;
-          c = pymysql.connect(host='127.0.0.1', port=3306, user='root', password='ci-throwaway');
-          c.cursor().execute('SET GLOBAL log_bin_trust_function_creators = ON');
-          c.close()"
+        # uv 解析出的版本与 pip 相同，只是快；pip 这条安装路径由 backend-build 照样验。
+        run: |
+          python -m pip install --disable-pip-version-check uv
+          python -m uv pip install --system --compile-bytecode -e ".[dev]"
+      - name: Compile the test modules once
+        # 不做这一步，每个 xdist worker 都会各自把全部测试文件编译一遍（pytest 要改写断言）。
+        # 这里分成几份、每个文件只编译一次，正好用掉等 MySQL 的时间。只为预热缓存：收集出错
+        # 不在这里报，下面的正式运行会报。
+        run: |
+          git ls-files 'tests/backend/test_*.py' 'integration-client/tests/test_*.py' > "$RUNNER_TEMP/test-files.txt"
+          split -n "r/$(nproc)" "$RUNNER_TEMP/test-files.txt" "$RUNNER_TEMP/test-files-part-"
+          for part in "$RUNNER_TEMP"/test-files-part-*; do
+            xargs python -m pytest --collect-only -q -p no:cacheprovider < "$part" > /dev/null 2>&1 &
+          done
+          wait
+      - name: Wait for MySQL and Redis
+        # 必须走 TCP（-h 127.0.0.1）：镜像初始化时的临时实例只听 socket，走 socket 会过早判成就绪。
+        run: |
+          for attempt in $(seq 120); do
+            if docker exec ci-mysql mysqladmin ping -h 127.0.0.1 --silent > /dev/null 2>&1 \
+              && docker exec ci-redis redis-cli ping > /dev/null 2>&1; then
+              echo "Ready after $attempt attempt(s)."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::MySQL or Redis did not become ready."
+          cat "$RUNNER_TEMP/ci-mysql.txt" "$RUNNER_TEMP/ci-redis.txt"
+          docker logs ci-mysql
+          docker logs ci-redis
+          exit 1
       - name: Backend tests
         # **CI 里一条都不许 skip。**迁移用例靠 BILLING_TEST_DATABASE_URL 决定
-        # 跑不跑：MySQL service 起不来时它们会安静地 skip，而 pytest 仍然绿 ——
+        # 跑不跑：没设这个变量时它们会安静地 skip，而 pytest 仍然绿 ——
         # 没人会注意到「迁移这轮没验」。所以这里显式把 skip 判成失败。
         #
         # `-n auto` 按 runner 的核数并行；每个 worker 用自己的 MySQL 库（tests/backend/conftest.py），
