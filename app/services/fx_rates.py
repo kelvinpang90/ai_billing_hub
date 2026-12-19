@@ -1,4 +1,4 @@
-"""FX rate versions: manual drafts, publishing and retiring (design gate #183 v3, AIH-TASK-039).
+"""FX rate versions: drafts, publishing (by hand or by rule) and retiring (gates #183 v3, #908 v1).
 
 spec §17.1、§74.2；ADR-0005。`rate` 是 1 单位 `base_currency` 等于多少 MYR。本任务只有规则层：
 管理端接口（HTTP 状态码的映射、请求格式）归 AIH-TASK-041，BNM 拉取归 AIH-TASK-040；本任务
@@ -21,6 +21,10 @@ WHERE id = 1 FOR UPDATE`，之后的读全是加锁读（版本行 `FOR UPDATE`�
 不在时间线上。每次发布、退役写完后，在同一事务里加锁重读该币种对的全部已发布 / 已退役版本
 复查区间，不满足就抛错、整体回滚。
 
+⚠️ **自动发布**（`auto_publish_quote`，#908 v1）只接在一个正在生效、未截断的版本后面，
+报价日更新、变动不超过 `AUTO_PUBLISH_MAX_CHANGE_PERCENT` 才发布，其余一律留草稿给管理员。
+它与 `publish` 共用锁、区间、写入顺序与复查，没有发布人（`approved_by` 为空）。
+
 ⚠️ 审计的前后状态里，版本用 `public_id`，人用登录邮箱，时刻是 ISO 8601 UTC，`rate` 是字符串；
 不用内部 id（设计 §2「审计内容」）。
 """
@@ -28,6 +32,7 @@ WHERE id = 1 FOR UPDATE`，之后的读全是加锁读（版本行 `FOR UPDATE`�
 from __future__ import annotations
 
 import datetime as dt
+import enum
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -39,6 +44,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import session_scope
 from app.core.errors import AppError
+from app.core.fx_source import kuala_lumpur_date
 from app.models.auth import AuditAction, User
 from app.models.fx_rates import (
     QUOTE_CURRENCY,
@@ -51,11 +57,20 @@ from app.models.fx_rates import (
     FxRateVersion,
 )
 from app.repositories import fx_rates as rates
+from app.repositories.wallet import SYSTEM_ACTOR_ROLE
 from app.services.ai_catalog import boundary_after
 from app.services.auth import RequestContext, record_audit, utc_now
 
 # 审计的 entity_type；entity_id 是版本的 public_id。
 ENTITY_FX_RATE_VERSION: Final = "fx_rate_version"
+
+# 自动发布允许的最大变动（相对正在生效的汇率，%），恰好等于也允许。依据：2005-07-21 以来
+# 5262 个相邻报价的变动最大 2.90%。⚠️ 故意是常量、不是配置：改它要走代码审查（#908 §9）。
+AUTO_PUBLISH_MAX_CHANGE_PERCENT: Final = 3
+# 自动发布那条审计的 `reason`；它没有操作者。
+AUTO_PUBLISH_REASON: Final = (
+    f"automatic publication: within {AUTO_PUBLISH_MAX_CHANGE_PERCENT}% of the rate in effect"
+)
 
 # 取当前时间（不带时区的 UTC）。可注入，测试据此冻结时钟。
 type Clock = Callable[[], dt.datetime]
@@ -333,6 +348,13 @@ def _require_version(
     return row
 
 
+def quote_date_of(version: FxRateVersion) -> dt.date:
+    """BNM: the quote date; manual entry: the Kuala Lumpur date of `observed_at`."""
+    if version.source_quote_date is not None:
+        return version.source_quote_date
+    return kuala_lumpur_date(version.observed_at)
+
+
 def _require_draft(row: FxRateVersion) -> None:
     status = _status(row)
     if status in _FINAL_STATUSES:
@@ -491,6 +513,60 @@ def discard_draft(
 # --- 发布与退役 ---------------------------------------------------------------------
 
 
+def _write_publication(
+    session: Session,
+    row: FxRateVersion,
+    *,
+    tail: FxRateVersion | None,
+    start: dt.datetime | None,
+    cut: bool,
+    actor: User | None,
+    context: RequestContext,
+    stamp: dt.datetime,
+    details: dict[str, object] | None = None,
+    reason: str | None = None,
+) -> None:
+    """Truncate the tail, publish the draft, recheck and audit. The caller holds the FX lock.
+
+    `actor` 为空 = 系统自动发布：没有发布人，`details` 与 `reason` 写明依据。
+    """
+    before: dict[str, object] = {"status": FxRateStatus.DRAFT.value}
+    after: dict[str, object] = {
+        "status": FxRateStatus.PUBLISHED.value,
+        "effective_from": _text(start),
+        "effective_to": None,
+        "approved_by_email": actor.email if actor is not None else None,
+        "approved_at": _text(stamp),
+        **(details or {}),
+    }
+    # ⚠️ 写入顺序（设计 §2）：先截断前一个，再把本行从草稿改为已发布。
+    if cut and tail is not None and start is not None:
+        rates.truncate(session, tail, at=start, now=stamp)
+        before["truncated_version"] = {"id": tail.public_id, "effective_to": None}
+        after["truncated_version"] = {"id": tail.public_id, "effective_to": _text(start)}
+    rates.mark_published(
+        session,
+        row,
+        effective_from=start,
+        approved_by=actor.id if actor is not None else None,
+        now=stamp,
+    )
+    _recheck(session, row.base_currency)
+    record_audit(
+        session,
+        action=AuditAction.FX_RATE_PUBLISH,
+        context=context,
+        now=stamp,
+        actor=actor,
+        actor_role=SYSTEM_ACTOR_ROLE if actor is None else None,
+        entity_type=ENTITY_FX_RATE_VERSION,
+        entity_id=row.public_id,
+        before_state=before,
+        after_state=after,
+        reason=reason,
+    )
+
+
 def publish(
     session_factory: sessionmaker[Session],
     *,
@@ -528,35 +604,104 @@ def publish(
         timeline = _timeline(rates.period_versions(session, row.base_currency))
         tail = timeline[-1] if timeline else None
         start, cut = _placement(tail, requested=effective_from, t=t)
-        stamp = _seconds(now)
-        before: dict[str, object] = {"status": FxRateStatus.DRAFT.value}
-        after: dict[str, object] = {
-            "status": FxRateStatus.PUBLISHED.value,
-            "effective_from": _text(start),
-            "effective_to": None,
-            "approved_by_email": actor.email,
-            "approved_at": _text(stamp),
-        }
-        # ⚠️ 写入顺序（设计 §2）：先截断前一个，再把本行从草稿改为已发布。
-        if cut and tail is not None and start is not None:
-            rates.truncate(session, tail, at=start, now=stamp)
-            before["truncated_version"] = {"id": tail.public_id, "effective_to": None}
-            after["truncated_version"] = {"id": tail.public_id, "effective_to": _text(start)}
-        rates.mark_published(session, row, effective_from=start, approved_by=actor.id, now=stamp)
-        _recheck(session, row.base_currency)
-        record_audit(
+        _write_publication(
             session,
-            action=AuditAction.FX_RATE_PUBLISH,
-            context=context,
-            now=stamp,
+            row,
+            tail=tail,
+            start=start,
+            cut=cut,
             actor=actor,
-            entity_type=ENTITY_FX_RATE_VERSION,
-            entity_id=row.public_id,
-            before_state=before,
-            after_state=after,
+            context=context,
+            stamp=_seconds(now),
         )
         view = _view(session, row, lock=True)
     return view
+
+
+class AutoPublishOutcome(enum.StrEnum):
+    """What `auto_publish_quote` did. Everything but `PUBLISHED` wrote nothing."""
+
+    PUBLISHED = "PUBLISHED"
+    # 这个报价日没有版本，或它已经发布、退役、丢弃（重复运行的正常结果）。
+    NOT_DRAFT = "NOT_DRAFT"
+    # 从没发布过，或末尾版本已有尽头（退役后没有接上）：由管理员决定。
+    NO_OPEN_BASELINE = "NO_OPEN_BASELINE"
+    # 末尾版本还没开始：预约，或同一秒里刚发布的。
+    BASELINE_NOT_STARTED = "BASELINE_NOT_STARTED"
+    # 报价日不晚于末尾版本的报价日。
+    NOT_NEWER = "NOT_NEWER"
+    # 来源改过同一报价日的价：草稿里的与这次拉到的不同。
+    QUOTE_CHANGED = "QUOTE_CHANGED"
+    CHANGE_TOO_LARGE = "CHANGE_TOO_LARGE"
+
+
+def _auto_publish_refusal(
+    row: FxRateVersion | None,
+    tail: FxRateVersion | None,
+    *,
+    quote_date: dt.date,
+    rate: Decimal,
+    t: dt.datetime,
+) -> AutoPublishOutcome | None:
+    """The first rule of #908 §2 that keeps the draft for an administrator, or `None`."""
+    if row is None or _status(row) is not FxRateStatus.DRAFT:
+        return AutoPublishOutcome.NOT_DRAFT
+    if tail is None or tail.effective_to is not None:
+        return AutoPublishOutcome.NO_OPEN_BASELINE
+    if tail.effective_from is not None and tail.effective_from >= t:
+        return AutoPublishOutcome.BASELINE_NOT_STARTED
+    if quote_date <= quote_date_of(tail):
+        return AutoPublishOutcome.NOT_NEWER
+    if row.rate != rate:
+        return AutoPublishOutcome.QUOTE_CHANGED
+    # 只做乘法：不除、不舍入（INV-10）。恰好等于上限允许发布。
+    if abs(rate - tail.rate) * 100 > tail.rate * AUTO_PUBLISH_MAX_CHANGE_PERCENT:
+        return AutoPublishOutcome.CHANGE_TOO_LARGE
+    return None
+
+
+def auto_publish_quote(
+    session_factory: sessionmaker[Session],
+    *,
+    base_currency: str,
+    quote_date: dt.date,
+    rate: Decimal,
+    clock: Clock = utc_now,
+) -> AutoPublishOutcome:
+    """Publish the BNM draft of `quote_date` from now on, if the rules of #908 §2 allow it.
+
+    `rate` 是这次从来源拉到的值。没有操作者，也不接受生效时刻：永远从 `t` 起（P2）。
+    任何一条规则不满足都什么也不写，草稿留给管理员。
+    """
+    with session_scope(session_factory) as session:
+        # ⚠️ 锁在前、锁后取时间、之后全是加锁读：同 `publish`。
+        rates.lock_fx_rates(session)
+        now = clock()
+        row = rates.existing_bnm_version(session, base_currency, quote_date, for_update=True)
+        t = boundary_after(now)
+        timeline = _timeline(rates.period_versions(session, base_currency))
+        tail = timeline[-1] if timeline else None
+        refusal = _auto_publish_refusal(row, tail, quote_date=quote_date, rate=rate, t=t)
+        if refusal is not None:
+            return refusal
+        assert row is not None and tail is not None  # 上面的前两条规则
+        _write_publication(
+            session,
+            row,
+            tail=tail,
+            start=t,
+            cut=True,
+            actor=None,
+            context=RequestContext(ip_address=None, user_agent=None),
+            stamp=_seconds(now),
+            details={
+                "automatic": True,
+                "baseline_rate": rate_text(tail.rate),
+                "rate": rate_text(row.rate),
+            },
+            reason=AUTO_PUBLISH_REASON,
+        )
+    return AutoPublishOutcome.PUBLISHED
 
 
 def retire(

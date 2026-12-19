@@ -3686,8 +3686,12 @@ def test_0015_checks_and_open_slot_are_the_ones_the_models_declare() -> None:
         name: (table, _normalised(condition))
         for name, (table, condition) in migration._CHECKS.items()
     }
+    # 0043 (design gate #908 v1) replaces one of them: a BNM version may have no approver.
+    declared = _fx_checks()
+    assert declared.pop("ck_fx_rate_versions_approved")[0] == "fx_rate_versions"
 
-    assert from_migration == _fx_checks()
+    assert declared == {name: row for name, row in from_migration.items() if name in declared}
+    assert set(from_migration) - set(declared) == {"ck_fx_rate_versions_approved"}
     # Versions 10 (currencies two, rate, source, status, then design §2 CHECK 1–5), attempts 3.
     assert len(from_migration) == 13
     computed = FxRateVersion.__table__.c.open_slot.computed
@@ -6975,7 +6979,7 @@ def test_0025_downgrade_refuses_with_a_customer_or_an_invitation(
 # 0040_reset_request_index（AIH-TASK-231，设计闸门 #751 v3）
 #
 # The first cases need no database: the revision chain (after 0039, the ID fits VARCHAR(32); 0041
-# of AIH-TASK-242 follows it, and 0042 of AIH-TASK-253 follows 0041 and is the head); the index in
+# of AIH-TASK-242 follows it, and 0042 of AIH-TASK-253 follows 0041); the index in
 # the migration equals the model's and design §2's (name, column order, not unique) and 0004's
 # index and the `token_hash` unique key are untouched; upgrade creates only it and downgrade drops
 # only it; `create_all` on SQLite (what the unit tests run) builds it. On a real MySQL: it exists
@@ -6988,7 +6992,7 @@ _REVISION_0040 = "0040_reset_request_index"
 # AIH-TASK-242（设计闸门 #755 v1）的迁移，接在 0040 之后。
 _REVISION_0041 = "0041_provider_cost_recon"
 _MIGRATION_0041 = pathlib.Path("alembic/versions/20261117_0041_provider_cost_reconciliations.py")
-# AIH-TASK-253（设计闸门 #830 v12）的迁移，接在 0041 之后，现在是 head。
+# AIH-TASK-253（设计闸门 #830 v12）的迁移，接在 0041 之后。
 _REVISION_0042 = "0042_usage_rebills"
 _MIGRATION_0042 = pathlib.Path("alembic/versions/20261124_0042_usage_rebills.py")
 _MIGRATION_0040 = pathlib.Path("alembic/versions/20261116_0040_reset_request_index.py")
@@ -7011,7 +7015,7 @@ def _reflected_token_indexes(engine: Engine) -> dict[str, tuple[list[str], bool]
     return {str(i["name"]): (list(i["column_names"]), bool(i["unique"])) for i in indexes}
 
 
-def test_0040_follows_0039_and_0042_follows_0041_as_the_head() -> None:
+def test_0040_follows_0039_and_0042_follows_0041() -> None:
     migration = _load_0040()
     spec = importlib.util.spec_from_file_location("migration_0041", _MIGRATION_0041)
     assert spec is not None and spec.loader is not None
@@ -7029,7 +7033,6 @@ def test_0040_follows_0039_and_0042_follows_0041_as_the_head() -> None:
     assert following.down_revision == _REVISION_0040
     assert latest.revision == _REVISION_0042
     assert latest.down_revision == _REVISION_0041
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == _REVISION_0042
 
 
 def test_0040_index_is_the_one_the_model_declares() -> None:
@@ -7091,8 +7094,7 @@ def test_0040_index_exists_at_head_in_order_and_not_unique(alembic_config: Confi
     finally:
         engine.dispose()
 
-    # Head is 0042 (AIH-TASK-253), which follows 0041 (AIH-TASK-242), which follows 0040.
-    assert version == _REVISION_0042
+    assert version == ScriptDirectory.from_config(alembic_config).get_current_head()
     assert indexes[_INDEX_0040] == (_COLUMNS_0040, False)
     assert indexes[_TOKENS_INDEX_0025] == (_COLUMNS_BEFORE_0040, False)
 

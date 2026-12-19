@@ -116,6 +116,9 @@ x-backend: &backend
     BILLING_RETENTION_NOTIFICATIONS_MODE: ${BILLING_RETENTION_NOTIFICATIONS_MODE:-off}
     BILLING_RETENTION_WALLET_RECONCILIATION_FINDINGS_MODE: ${BILLING_RETENTION_WALLET_RECONCILIATION_FINDINGS_MODE:-off}
     BILLING_RETENTION_WALLET_RECONCILIATION_RUNS_MODE: ${BILLING_RETENTION_WALLET_RECONCILIATION_RUNS_MODE:-off}
+    # 汇率自动发布的停用开关（设计闸门 #908 v1 §2）。来源给出错误报价时改成 false、重建 worker，
+    # 之后每天只写草稿（见 docs/runbook.md）。
+    BILLING_FX_AUTO_PUBLISH: ${BILLING_FX_AUTO_PUBLISH:-true}
     # `GET /internal/alerts` 的监控令牌（设计闸门 #183 v3 §2「内部告警接口」）。同样只给路径，
     # 而且**直接写容器内路径、不经 .env**：`.env` 里只有给宿主机 monitor.sh 用的
     # `BILLING_MONITOR_TOKEN_HOST_FILE`。文件缺失或不可用时接口 404，见下面 secrets 的注释。

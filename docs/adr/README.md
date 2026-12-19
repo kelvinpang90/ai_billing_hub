@@ -2,7 +2,7 @@
 
 > spec §136 要求：中心摄取语义、财务期间与 cut-off、凭据加密、生产数据库隔离、外部供应商选型
 > 这几类决策**必须在对应实现阶段之前**落成 ADR。
-> 最后更新：2026-11-30
+> 最后更新：2026-12-19
 
 ---
 
@@ -55,7 +55,7 @@
 | [0002](ADR-0002-production-datastore-isolation.md) | 生产数据存储隔离：专用实例而非共享基建 | 已接受 | 2026-09-10 |
 | [0003](ADR-0003-financial-period-and-cutoff.md) | 财务期间与 cut-off：T+1 宽限 + 上期调整 | 已接受 | 2026-09-10 |
 | [0004](ADR-0004-credential-encryption.md) | 凭据加密与密钥管理（2026-11-30 拆出 0019–0021） | 已接受 | 2026-09-10 |
-| [0005](ADR-0005-fx-rate-source.md) | 汇率来源与版本化：BNM openAPI + 显式发布 | 已接受 | 2026-09-10 |
+| [0005](ADR-0005-fx-rate-source.md) | 汇率来源与版本化：BNM openAPI + 显式发布 | 已接受，第 1–3 节被 ADR-0022 取代 | 2026-09-10 |
 | [0006](ADR-0006-payment-gateway-contract.md) | 支付网关：先定准入契约，供应商延到 Phase 4 前 | 已接受 | 2026-09-10 |
 | [0007](ADR-0007-concurrent-pending-payments.md) | 并发 PENDING 支付：允许并存，都付都入账 | 已接受 | 2026-09-10 |
 | [0008](ADR-0008-sst-tax-treatment.md) | SST 税务口径：对客户展示的金额一律含税 | 已接受（§45.1 六项 2026-10-17 补完：未注册、不收税） | 2026-09-11 |
@@ -72,6 +72,7 @@
 | [0019](ADR-0019-signing-key-rotation.md) | 签名密钥轮换：入站由平台承担重叠期，出站由应用后端承担；出站密钥另建表（自 ADR-0004 拆出） | 已接受 | 2026-09-10 |
 | [0020](ADR-0020-replay-protection-store.md) | 重放保护存储：过期时刻 = 请求 timestamp + 5 分钟；支付 Webhook 落库，其余走 Redis（自 ADR-0004 拆出） | 已接受 | 2026-09-10 |
 | [0021](ADR-0021-master-key-backup-and-runbook-boundary.md) | 主密钥备份与恢复：与数据库备份分开、两套访问控制；runbook 公私边界（自 ADR-0004 拆出） | 已接受 | 2026-09-10 |
+| [0022](ADR-0022-fx-auto-publish.md) | 汇率：改从政府开放数据平台拉取，变动 3% 以内由系统自动发布 | 已接受 | 2026-12-19 |
 
 ## 待写（spec §136 要求）
 
@@ -79,7 +80,7 @@
 - [x] 财务期间与 cut-off 规则 → [ADR-0003](ADR-0003-financial-period-and-cutoff.md)
 - [x] 凭据加密方案（密钥管理、轮换、恢复）→ [ADR-0004](ADR-0004-credential-encryption.md)
 - [x] 生产数据库隔离 → [ADR-0002](ADR-0002-production-datastore-isolation.md)
-- [x] FX 数据源 → [ADR-0005](ADR-0005-fx-rate-source.md)
+- [x] FX 数据源 → [ADR-0005](ADR-0005-fx-rate-source.md)；来源渠道与自动发布见 [ADR-0022](ADR-0022-fx-auto-publish.md)
 - [x] 支付网关选型 → [ADR-0006](ADR-0006-payment-gateway-contract.md) 定了准入契约与适配器边界；供应商 2026-10-15 选 Stripe，H1–H4 与 FPX 的沙箱实测与选型见 [ADR-0015](ADR-0015-stripe-payment-gateway.md)（2026-11-06）
 - [x] SST 税务口径 → [ADR-0008](ADR-0008-sst-tax-treatment.md) 定了「对客户展示的金额一律含税」与税额反算规则；spec §45.1 其余五项 2026-10-17 由决策人补完：Acuven 未注册、不需要注册 SST，充值属服务预付，价格是最终价，收据不出现税额栏
 - [x] 通知通道 → [ADR-0009](ADR-0009-notification-channels.md) 定了 Adapter 抽象与 Outbox 投递模型，WhatsApp 由计费平台独立 Meta App 直连（2026-10-15）；Email 现阶段继续走 SMTP，出现送达问题再评估 API 服务，见 [ADR-0014](ADR-0014-email-smtp-for-now.md)

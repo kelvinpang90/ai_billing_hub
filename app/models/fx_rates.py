@@ -121,10 +121,11 @@ UNPUBLISHED_CHECK: Final = (
     "status NOT IN ('DRAFT', 'DISCARDED') OR (effective_from IS NULL AND effective_to IS NULL"
     " AND approved_by IS NULL AND approved_at IS NULL)"
 )
-# CHECK 2：发布过的一定有发布人与发布时刻。
+# CHECK 2：发布过的一定有发布时刻；没有发布人的是系统自动发布的，只能是 BNM 的报价
+# （迁移 0043，设计闸门 #908 v1 §2「数据库」）。
 APPROVED_CHECK: Final = (
     "status NOT IN ('PUBLISHED', 'RETIRED')"
-    " OR (approved_by IS NOT NULL AND approved_at IS NOT NULL)"
+    " OR (approved_at IS NOT NULL AND (approved_by IS NOT NULL OR source = 'BNM'))"
 )
 # CHECK 3：区间不能倒置；空区间只能出现在 RETIRED 行上（撤销预约、同一秒里发布又退役）。
 PERIOD_CHECK: Final = (

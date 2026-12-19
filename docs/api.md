@@ -3190,9 +3190,10 @@ AIH-TASK-039，接口层是 AIH-TASK-041（本节）。规则全文（时间线�
 [currency-and-fx.md](currency-and-fx.md)。
 
 一个**汇率版本**是某个外币（`base_currency`）对 MYR 的一版汇率：`rate` = **1 单位 `base_currency` 等于多少 MYR**。
-来源是 BNM 中间价的自动拉取（每天一次，只写草稿）或管理员手工录入。状态 `DRAFT → PUBLISHED → RETIRED`，草稿也可以
+来源是 BNM 中间价的自动拉取（每天一次，先写草稿）或管理员手工录入。状态 `DRAFT → PUBLISHED → RETIRED`，草稿也可以
 `DISCARDED`。已发布的版本在 `[effective_from, effective_to)` 内生效，同一币种的区间互不重叠、只在末尾追加；
-**汇率从发布时刻起生效，不从报价日起算**。自动拉取绝不发布：发布只经这里，由管理员手工做。**不含**用汇率算钱、
+**汇率从发布时刻起生效，不从报价日起算**。自动拉取的报价与现行汇率相差不超过 3% 时由系统
+发布（规则见 currency-and-fx.md 第 9 节，没有 HTTP 入口），其余由管理员在这里发布。**不含**用汇率算钱、
 内部告警接口与前端。
 
 | 方法与路径 | 请求体 | 成功 | 错误 |
@@ -3273,7 +3274,7 @@ AIH-TASK-039，接口层是 AIH-TASK-041（本节）。规则全文（时间线�
 | `effective_from` | 草稿为 `null`；已发布时 `null` 只有一种含义：发布时该币种没有区间非空的已发布版本、且未指定生效时刻 =「一直以来」 |
 | `effective_to` | `null` = 仍生效（或尚未发布）。`effective_from == effective_to` 是空区间（被撤销的预约，或同一秒里发布又退役），永不生效，只出现在 `RETIRED` 上 |
 | `created_by_email` | 手工草稿的录入人；BNM 草稿为 `null`（系统写入） |
-| `approved_by_email` / `approved_at` | 发布人与发布时刻；未发布时为 `null` |
+| `approved_by_email` / `approved_at` | 发布人与发布时刻；未发布时为 `null`。系统自动发布的版本有发布时刻、没有发布人 |
 
 时间都是不带时区的 UTC，精确到秒。
 
@@ -3378,7 +3379,7 @@ reprocess，不在这里。
 | `FX_RATE_CREATE` | — | `base_currency`、`rate`、`observed_at`、`source_reference`、`status` |
 | `FX_RATE_UPDATE` | 变化的字段的旧值 | 同一组字段的新值 |
 | `FX_RATE_DISCARD` | `status`（`DRAFT`） | `status`（`DISCARDED`） |
-| `FX_RATE_PUBLISH` | `status`（`DRAFT`）；截断了前一个版本时 `truncated_version`：它的 `id` 与原 `effective_to`（`null`） | `status`、`effective_from`、`effective_to`、`approved_by_email`、`approved_at`；截断了前一个版本时 `truncated_version`：它的 `id` 与新的 `effective_to` |
+| `FX_RATE_PUBLISH` | `status`（`DRAFT`）；截断了前一个版本时 `truncated_version`：它的 `id` 与原 `effective_to`（`null`） | `status`、`effective_from`、`effective_to`、`approved_by_email`、`approved_at`；截断了前一个版本时 `truncated_version`：它的 `id` 与新的 `effective_to`。系统自动发布：`actor_role = SYSTEM`、没有操作者，`approved_by_email` 为 `null`，另有 `automatic`、`baseline_rate`、`rate`，`reason` 写明规则 |
 | `FX_RATE_RETIRE` | `status`、`effective_from`、`effective_to` | `status`、`effective_from`、`effective_to`、`reason`；恢复了前一个版本时 `restored_version`：它的 `id`。`reason` 也记在审计行的 `reason` 上 |
 
 「已发布再发布」与无变化的 PATCH 不写审计。
@@ -5305,7 +5306,7 @@ AI 密钥须等 AIH-TASK-068 合并后才签发，见设计 §8「部署顺序�
 例如：
 
 ```text
-fx_stale P2 fx_fetch OK: USD last success 2026-09-29 | fx_stale P2: USD quoted 2026-09-24 (6 calendar days); EUR no rate in effect
+fx_stale P2 fx_fetch OK: USD last success 2026-09-29 | fx_stale P2: USD quoted 2026-09-24 (6 calendar days); EUR no rate in effect | fx_unpublished P2: USD quote 2026-09-29 not published
 usage_event_conflicts OK no conflicts in 24 hours
 ```
 
@@ -5320,7 +5321,7 @@ usage_event_conflicts OK no conflicts in 24 hours
 - AI 用量 outbox 维度 `ai_usage_outbox`（AIH-TASK-066，设计闸门 #281 v23 §2「告警维度」）接在其后；摘要只有计数与秒数，
   不含租户、项目或事件 id。
 - **合并维度**（2026-11-21，Kelvin 定：Healthchecks 免费档 20 个检查已满，给别的项目腾 3 个位置）：五个维度并成两行，
-  `fx_stale` 一行的成员是 `fx_fetch`、`fx_stale`，`usage_pricing_error` 一行的成员是 `usage_pricing_error`、
+  `fx_stale` 一行的成员是 `fx_fetch`、`fx_stale`（2026-12-19 起加 `fx_unpublished`），`usage_pricing_error` 一行的成员是 `usage_pricing_error`、
   `usage_fx_rate_error`、`usage_model_unknown`。合并维度沿用一个成员的名字，于是沿用它的 Healthchecks 检查与
   `.env` 键名。下表按**成员**逐个写判定与摘要，成员的判定、阈值与摘要都没变；被并入的三个成员不再有自己的一行。
   合并行的级别取成员里最严重的，摘要按成员顺序列出**每一个**成员（OK 的也列），格式
@@ -5332,6 +5333,7 @@ usage_event_conflicts OK no conflicts in 24 hours
 | --- | --- | --- |
 | `fx_fetch`（成员，并入 `fx_stale` 一行） | 某个配置币种在最近 72 小时内**没有任何**成功的拉取记录（`NEW_DRAFT`、`NO_NEW_QUOTE`、`NO_QUOTE_FOR_DATE` 都算成功），且至少有一条 `FAILED` —— 即连续 3 天拉取失败。72 小时内一条记录都没有是 OK（从未运行或 Beat 停了，由 `fx_stale` 报） | `P2`：`USD no successful fetch in 72 hours (3 failed)`；OK：`USD last success <吉隆坡日期>` 或 `USD no fetch in 72 hours` |
 | `fx_stale`（合并行的名字，也是它的成员） | 某个配置币种**此刻生效**的版本（与 `resolve_fx_rate` 同一条件）的报价日距今**超过 5 个日历日**（吉隆坡日期相减；BNM 版本用报价日，手工录入用 `observed_at` 的吉隆坡日期）；或此刻没有生效的版本（包括只有未来的预约） | `P2`：`USD quoted 2026-09-24 (6 calendar days)` 或 `USD no rate in effect`；OK：`USD quoted 2026-09-29 (1 calendar day)` |
+| `fx_unpublished`（成员，并入 `fx_stale` 一行；设计闸门 #908） | 某个配置币种有一条 BNM 草稿，报价日晚于**此刻生效**版本的报价日，写入已满 10 分钟。没有生效的版本时是 OK（由 `fx_stale` 报） | `P2`：`USD quote 2026-09-30 not published`（报价日最新的一条）；OK：`USD none waiting` 或 `USD no rate in effect` |
 | `usage_event_conflicts`（AIH-TASK-029） | 最近 24 小时（含恰好 24 小时前）记下了任何一条用量事件幂等冲突（`usage_event_conflicts` 的行；同一冲突请求重发不加行） | `P2`：`2 conflicts in 24 hours, earliest 2026-09-30T04:30:00Z`（条数与其中最早一条的 UTC 时刻）；OK：`no conflicts in 24 hours` |
 | `usage_pricing_error`（AIH-TASK-032；合并行的名字，也是它的成员） | 存在 `PRICING_ERROR` 的事件：`P2` | `P2`：`3 events PRICING_ERROR, earliest received 2026-10-01T04:00:00Z, codes NO_PRICING_RULE, NO_PROVIDER_PRICE`；OK：`no PRICING_ERROR events` |
 | `usage_fx_rate_error`（AIH-TASK-032；成员，并入 `usage_pricing_error` 一行） | 存在 `FX_RATE_ERROR` 的事件：`P2` | `P2`：`1 event FX_RATE_ERROR, earliest received …`；OK：`no FX_RATE_ERROR events` |

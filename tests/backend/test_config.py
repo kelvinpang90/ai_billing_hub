@@ -503,6 +503,7 @@ def test_the_fx_defaults_fetch_usd_from_the_open_data_platform_over_https() -> N
     assert settings.fx_currencies == "USD"
     assert settings.fx_currency_codes == ("USD",)
     assert settings.fx_fetch_timeout_seconds == 10
+    assert settings.fx_auto_publish is True
 
 
 def test_the_fx_currencies_are_parsed_in_order() -> None:

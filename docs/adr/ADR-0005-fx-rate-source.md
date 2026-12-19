@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| **状态** | 已接受 |
+| **状态** | 已接受，第 1–3 节已被 [ADR-0022](ADR-0022-fx-auto-publish.md) 取代（2026-12-19），其余有效 |
 | **日期** | 2026-09-10 |
 | **来源** | [TODO.md](../TODO.md) 的 D1。spec §74.2 已定义 `fx_rate_versions` 表结构与「只有 PUBLISHED 可用于计算」，但未定数据来源、更新频率与取值口径 |
 | **影响** | `fx_rate_versions`、`provider_price_versions`、Phase 2 计费实现 |

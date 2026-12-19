@@ -49,7 +49,12 @@ from app.repositories import fx_rates as fx_repository
 from app.repositories.fx_rates import resolve_fx_rate
 from app.services import fx_rates
 from app.services.auth import RequestContext
-from app.services.fx_rates import FxPeriodsBroken, FxRateVersionView, verify_periods
+from app.services.fx_rates import (
+    AutoPublishOutcome,
+    FxPeriodsBroken,
+    FxRateVersionView,
+    verify_periods,
+)
 
 TEST_DATABASE_URL = os.environ.get("BILLING_TEST_DATABASE_URL", "")
 TEST_EMAIL_DOMAIN = "@fx-rates-service-test.example.com"
@@ -263,9 +268,14 @@ def refused(code: str, call: Callable[[], object]) -> None:
     assert raised.value.code == code
 
 
-def insert_bnm_draft(factory: sessionmaker[Session], base: str = "USD") -> str:
-    """A draft as the BNM fetch (AIH-TASK-040) will write it: no creator, a quote date."""
-    quote_date = dt.date(2026, 9, 30)
+def insert_bnm_draft(
+    factory: sessionmaker[Session],
+    base: str = "USD",
+    *,
+    rate: str = FICTIONAL_RATE,
+    quote_date: dt.date = dt.date(2026, 9, 30),
+) -> str:
+    """A draft as the fetch (AIH-TASK-040) writes it: no creator, a quote date."""
     public_id = str(uuid.uuid4())
     with factory() as session:
         session.add(
@@ -273,7 +283,7 @@ def insert_bnm_draft(factory: sessionmaker[Session], base: str = "USD") -> str:
                 public_id=public_id,
                 base_currency=base,
                 quote_currency="MYR",
-                rate=Decimal(FICTIONAL_RATE),
+                rate=Decimal(rate),
                 source=FxRateSourceType.BNM,
                 source_reference=(
                     f"bnm:exchange-rate:{base}:{quote_date}:session=1200:middle_rate:unit=1"
@@ -901,6 +911,215 @@ def test_a_publish_time_outside_the_format_is_refused_whatever_the_status(factor
     assert snapshot(factory) == before
 
 
+# --- 自动发布（设计闸门 #908 v1 §2、§7） ----------------------------------------------------
+
+# 基准版本是手工录入的，`observed_at` 的吉隆坡日期是 2026-09-30。
+NEW_QUOTE = dt.date(2026, 10, 1)
+
+
+def auto_publish(
+    fx: Fx, rate: str, quote_date: dt.date = NEW_QUOTE, base: str = "USD"
+) -> AutoPublishOutcome:
+    return fx_rates.auto_publish_quote(
+        fx.factory,
+        base_currency=base,
+        quote_date=quote_date,
+        rate=Decimal(rate),
+        clock=fx.clock,
+    )
+
+
+def baseline(factory: sessionmaker[Session], rate: str = "4.0000") -> tuple[Fx, str]:
+    """A manual version in effect since always, and the clock an hour later."""
+    fx = Fx(factory, Clock(at(9)))
+    current = fx.publish(fx.draft(rate=rate)).id
+    fx.set(at(10, 5, 0, 200_000))
+    return fx, current
+
+
+def test_an_automatic_publication_takes_over_from_t_with_no_approver(factory) -> None:
+    """末尾版本截断在 `t`、新版本从 `t` 起生效，没有发布人；审计的操作者是系统，写明依据。"""
+    fx, current = baseline(factory, "4.1755")
+    draft = insert_bnm_draft(factory, rate="4.1800", quote_date=NEW_QUOTE)
+
+    assert auto_publish(fx, "4.18") is AutoPublishOutcome.PUBLISHED
+
+    t = at(10, 5, 1)
+    assert rows(factory) == {current: (PUBLISHED, None, t), draft: (PUBLISHED, t, None)}
+    assert (fx.resolve(at(10, 5, 0)), fx.resolve(t)) == (current, draft)
+    with factory() as session:
+        row = session.execute(
+            select(FxRateVersion).where(FxRateVersion.public_id == draft)
+        ).scalar_one()
+        assert (row.approved_by, row.approved_at) == (None, at(10, 5, 0))
+        audit = session.execute(select(AuditLog).where(AuditLog.entity_id == draft)).scalar_one()
+        assert audit.action == AuditAction.FX_RATE_PUBLISH
+        assert (audit.actor_user_id, audit.actor_role) == (None, "SYSTEM")
+        assert (audit.ip_address, audit.user_agent) == (None, None)
+    assert audit_states(factory, AuditAction.FX_RATE_PUBLISH)[-1] == (
+        "fx_rate_version",
+        draft,
+        {"status": DRAFT, "truncated_version": {"id": current, "effective_to": None}},
+        {
+            "status": PUBLISHED,
+            "effective_from": t.isoformat(),
+            "effective_to": None,
+            "approved_by_email": None,
+            "approved_at": at(10, 5, 0).isoformat(),
+            "truncated_version": {"id": current, "effective_to": t.isoformat()},
+            "automatic": True,
+            "baseline_rate": "4.1755",
+            "rate": "4.18",
+        },
+        "automatic publication: within 3% of the rate in effect",
+    )
+
+
+@pytest.mark.parametrize(
+    "rate, outcome",
+    [
+        ("4.1200", AutoPublishOutcome.PUBLISHED),
+        ("4.1200000001", AutoPublishOutcome.CHANGE_TOO_LARGE),
+        ("3.8800", AutoPublishOutcome.PUBLISHED),
+        ("3.8799999999", AutoPublishOutcome.CHANGE_TOO_LARGE),
+        ("4.0000", AutoPublishOutcome.PUBLISHED),
+    ],
+)
+def test_a_change_of_exactly_three_percent_is_the_most_that_is_published(
+    factory, rate: str, outcome: AutoPublishOutcome
+) -> None:
+    fx, _ = baseline(factory, "4.0000")
+    insert_bnm_draft(factory, rate=rate, quote_date=NEW_QUOTE)
+    before = snapshot(factory)
+
+    assert auto_publish(fx, rate) is outcome
+    assert (snapshot(factory) == before) is (outcome is not AutoPublishOutcome.PUBLISHED)
+
+
+def _no_version(fx: Fx) -> None:
+    fx.publish(fx.draft(rate="4.0000"))
+
+
+def _discarded(fx: Fx) -> None:
+    fx.publish(fx.draft(rate="4.0000"))
+    fx.discard(insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE))
+
+
+def _already_published(fx: Fx) -> None:
+    fx.publish(insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE))
+
+
+def _never_published(fx: Fx) -> None:
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _retired(fx: Fx) -> None:
+    fx.retire(fx.publish(fx.draft(rate="4.0000")).id)
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _reserved(fx: Fx) -> None:
+    fx.publish(fx.draft(rate="4.0000"))
+    fx.set(at(9, 30))
+    fx.publish(fx.draft(rate="4.0050"), NEXT_0430)
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _published_this_second(fx: Fx) -> None:
+    fx.publish(fx.draft(rate="4.0000"))
+    fx.set(at(10, 5, 0, 100_000))
+    fx.publish(fx.draft(rate="4.0050"))
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _newer_bnm_version(fx: Fx) -> None:
+    newer = NEW_QUOTE + dt.timedelta(days=1)
+    fx.publish(insert_bnm_draft(fx.factory, rate="4.0000", quote_date=newer))
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _manual_of_the_same_date(fx: Fx) -> None:
+    observed = fx.edit(fx.draft(rate="4.0000"), observed_at=dt.datetime(2026, 9, 30, 16, 0, 0))
+    fx.publish(observed.id)
+    insert_bnm_draft(fx.factory, rate="4.0100", quote_date=NEW_QUOTE)
+
+
+def _corrected_by_the_source(fx: Fx) -> None:
+    fx.publish(fx.draft(rate="4.0000"))
+    insert_bnm_draft(fx.factory, rate="4.0200", quote_date=NEW_QUOTE)
+
+
+@pytest.mark.parametrize(
+    "prepare, outcome",
+    [
+        (_no_version, AutoPublishOutcome.NOT_DRAFT),
+        (_discarded, AutoPublishOutcome.NOT_DRAFT),
+        (_already_published, AutoPublishOutcome.NOT_DRAFT),
+        (_never_published, AutoPublishOutcome.NO_OPEN_BASELINE),
+        (_retired, AutoPublishOutcome.NO_OPEN_BASELINE),
+        (_reserved, AutoPublishOutcome.BASELINE_NOT_STARTED),
+        (_published_this_second, AutoPublishOutcome.BASELINE_NOT_STARTED),
+        (_newer_bnm_version, AutoPublishOutcome.NOT_NEWER),
+        (_manual_of_the_same_date, AutoPublishOutcome.NOT_NEWER),
+        (_corrected_by_the_source, AutoPublishOutcome.QUOTE_CHANGED),
+    ],
+)
+def test_a_quote_outside_the_rules_is_left_alone(
+    factory, prepare: Callable[[Fx], None], outcome: AutoPublishOutcome
+) -> None:
+    """每条规则一例：返回对应的结果，版本表与审计都不变（#908 §2 的判定表）。"""
+    fx = Fx(factory, Clock(at(9)))
+    prepare(fx)
+    fx.set(at(10, 5, 0, 200_000))
+    before = snapshot(factory)
+
+    assert auto_publish(fx, "4.0100") is outcome
+    assert snapshot(factory) == before
+
+
+def test_publishing_the_same_quote_again_writes_nothing(factory) -> None:
+    fx, _ = baseline(factory)
+    insert_bnm_draft(factory, rate="4.0100", quote_date=NEW_QUOTE)
+    assert auto_publish(fx, "4.0100") is AutoPublishOutcome.PUBLISHED
+    before = snapshot(factory)
+
+    fx.set(at(11))
+    assert auto_publish(fx, "4.0100") is AutoPublishOutcome.NOT_DRAFT
+    assert snapshot(factory) == before
+
+
+def test_an_administrator_retiring_a_system_version_stops_automatic_publication(factory) -> None:
+    """退役是管理员的决定：之后的报价不自动填上空档，等管理员手工发布。"""
+    fx, _ = baseline(factory)
+    first = insert_bnm_draft(factory, rate="4.0100", quote_date=NEW_QUOTE)
+    auto_publish(fx, "4.0100")
+    fx.set(at(11))
+    fx.retire(first)
+    later = NEW_QUOTE + dt.timedelta(days=1)
+    second = insert_bnm_draft(factory, rate="4.0200", quote_date=later)
+    fx.set(at(12))
+
+    assert auto_publish(fx, "4.0200", later) is AutoPublishOutcome.NO_OPEN_BASELINE
+    assert fx.resolve(at(12)) is None
+
+    fx.publish(second)
+    assert fx.resolve(at(12)) == second
+
+
+def test_a_failed_audit_leaves_the_quote_a_draft(factory, monkeypatch) -> None:
+    """INV-13：截断、发布与审计同一事务，审计写不进去时前一个版本也没有被截断。"""
+    fx, _ = baseline(factory)
+    insert_bnm_draft(factory, rate="4.0100", quote_date=NEW_QUOTE)
+    before = snapshot(factory)
+    with monkeypatch.context() as patched:
+        break_the_audit(patched)
+        with pytest.raises(Exception):  # noqa: B017 - the injected audit raises its own error
+            auto_publish(fx, "4.0100")
+
+    assert snapshot(factory) == before
+    assert auto_publish(fx, "4.0100") is AutoPublishOutcome.PUBLISHED
+
+
 # --- the recheck and the lock (design §2「事务内复查」「锁在前」) -----------------------------
 
 
@@ -1011,7 +1230,12 @@ def test_publish_and_retire_take_the_fx_lock_first_and_read_the_clock_after_it(f
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        for operation in (lambda: fx.publish(draft), lambda: fx.retire(draft)):
+        operations = (
+            lambda: fx.publish(draft),
+            lambda: auto_publish(fx, FICTIONAL_RATE),
+            lambda: fx.retire(draft),
+        )
+        for operation in operations:
             events.clear()
             operation()
             first, second = events[0], events[1]

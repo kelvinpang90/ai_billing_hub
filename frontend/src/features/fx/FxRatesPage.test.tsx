@@ -239,6 +239,32 @@ describe("FxRatesPage tables", SLOW, () => {
     expect(await screen.findByText("12,345,678,901,234.1234567891")).toBeInTheDocument();
   });
 
+  it("names the system as the publisher of an automatically published rate", async () => {
+    api.listFxRates.mockResolvedValue(
+      page([
+        rate({
+          source: "BNM",
+          status: "PUBLISHED",
+          effective_from: "2026-09-29T08:30:01",
+          created_by_email: null,
+          approved_by_email: null,
+          approved_at: AT,
+        }),
+      ]),
+    );
+    renderPage();
+
+    expect(await screen.findByText("System")).toBeInTheDocument();
+  });
+
+  it("names no publisher on a draft", async () => {
+    api.listFxRates.mockResolvedValue(page([BNM_DRAFT]));
+    renderPage();
+
+    expect(await screen.findByText("4.083")).toBeInTheDocument();
+    expect(screen.queryByText("System")).not.toBeInTheDocument();
+  });
+
   it("offers no edit on a BNM draft, but publish and discard", async () => {
     api.listFxRates.mockResolvedValue(page([BNM_DRAFT]));
 

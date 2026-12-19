@@ -382,6 +382,9 @@ class Settings(BaseSettings):
     fx_bnm_base_url: str = "https://api.bnm.gov.my"
     # 每天自动拉取的币种，逗号分隔（V1 只有 USD）。只管自动拉取的范围；手工录入不限于它们。
     fx_currencies: str = "USD"
+    # 自动发布的停用开关（#908 §2）：关掉后每天只写草稿，由管理员发布。规则本身（3% 上限等）
+    # 在 app/services/fx_rates.py，不可配置。
+    fx_auto_publish: bool = True
     # ⚠️ 不能不设：外部接口卡住时 worker 的那个进程会一直占着（同 smtp_timeout_seconds）。
     fx_fetch_timeout_seconds: int = Field(default=10, gt=0)
 

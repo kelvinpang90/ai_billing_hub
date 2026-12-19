@@ -1277,7 +1277,8 @@ app/services/alerts.py（维度注册表）→ GET /internal/alerts（纯文本�
 | 维度 | 何时 P2 | Healthchecks 检查 | `.env` 键 | runbook |
 | --- | --- | --- | --- | --- |
 | `fx_fetch`（2026-11-21 起是 `fx_stale` 一行的成员，没有自己的检查） | 某个配置币种最近 72 小时内**没有任何**成功的拉取记录（`NEW_DRAFT` / `NO_NEW_QUOTE` / `NO_QUOTE_FOR_DATE`），且至少一条 `FAILED`（= 连续 3 天拉取失败）。周末、假期拿到上一个交易日的报价，算成功，不误报 | 随 `ai_billing_hub fx_stale` 推 | — | [FX 拉取失败](runbook.md) |
-| `fx_stale`（合并行，成员 `fx_fetch`、`fx_stale`；级别取两者最严重的） | 某个配置币种**当前生效**的版本，报价日距今超过 **5 个日历日**（吉隆坡日期相减；Kelvin 2026-09-29 定，见 ADR-0005 收口条件）；或根本没有生效的版本 | `ai_billing_hub fx_stale` | `BILLING_HEALTHCHECK_ALERT_FX_STALE_URL` | [FX 汇率过期或没有生效的汇率](runbook.md) |
+| `fx_unpublished`（2026-12-19 起是 `fx_stale` 一行的成员，没有自己的检查） | 某个配置币种有比**当前生效**版本更新的 BNM 草稿，写入满 10 分钟仍没有发布 | 随 `ai_billing_hub fx_stale` 推 | — | [新报价没有自动发布](runbook.md) |
+| `fx_stale`（合并行，成员 `fx_fetch`、`fx_stale`、`fx_unpublished`；级别取其中最严重的） | 某个配置币种**当前生效**的版本，报价日距今超过 **5 个日历日**（吉隆坡日期相减；Kelvin 2026-09-29 定，见 ADR-0005 收口条件）；或根本没有生效的版本 | `ai_billing_hub fx_stale` | `BILLING_HEALTHCHECK_ALERT_FX_STALE_URL` | [FX 汇率过期或没有生效的汇率](runbook.md) |
 
 行格式与接口细节见 [api.md](api.md)「内部告警接口」。地址规则是通用的：维度 `<名字>` 用
 `BILLING_HEALTHCHECK_ALERT_<名字大写>_URL`。以后 T-E、T-H 注册的维度**只在 `.env` 加地址**，`monitor.sh` 与
@@ -1391,7 +1392,7 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
 
 | 合并行（沿用的检查与 `.env` 键） | 成员 | 不再上报、要删的检查 |
 | --- | --- | --- |
-| `fx_stale`（`ai_billing_hub fx_stale`，`BILLING_HEALTHCHECK_ALERT_FX_STALE_URL`） | `fx_fetch`、`fx_stale` | `ai_billing_hub fx_fetch` |
+| `fx_stale`（`ai_billing_hub fx_stale`，`BILLING_HEALTHCHECK_ALERT_FX_STALE_URL`） | `fx_fetch`、`fx_stale`、`fx_unpublished`（2026-12-19 加） | `ai_billing_hub fx_fetch` |
 | `usage_pricing_error`（`ai_billing_hub usage_pricing_error`，`BILLING_HEALTHCHECK_ALERT_USAGE_PRICING_ERROR_URL`） | `usage_pricing_error`、`usage_fx_rate_error`、`usage_model_unknown` | `ai_billing_hub usage_fx_rate_error`、`ai_billing_hub usage_model_unknown` |
 
 - 合并行的级别取成员里最严重的；通知正文按成员顺序列出每个成员的名字、级别与原摘要（`P2 fx_stale: fx_fetch OK: … | fx_stale P2: …`），

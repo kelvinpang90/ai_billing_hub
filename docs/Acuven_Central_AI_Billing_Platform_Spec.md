@@ -1,7 +1,7 @@
 # Acuven Central AI Billing Platform
 ## Product Requirements & Technical Implementation Specification
 
-**Version:** 1.10  
+**Version:** 1.11  
 **Status:** V1 Development Specification — Revised after architecture and financial review  
 **Owner:** Acuven Technology Sdn Bhd  
 **Primary Market:** Malaysia  
@@ -23,6 +23,7 @@
 | 1.8 | 2026-10-12 | Normative. Added **§141 AI Module**: the system-side AI API, formerly the separate `acuven_ai_api` service, runs inside this platform as one process, one deployment and one database, with the AI caller identity unified into the tenant project (product owner decisions of 2026-10-12; rationale and costs in `docs/adr/ADR-0012-ai-module-in-billing-process.md`; implementation design in design gate #281). Amended to match: §2.1 (the AI Module is the one exception to the trust-domain separation), §3.3 and §126 (pilot addenda), §11 and §79 (optional `feature` label on usage events), §121 (two out-of-scope items, the example in the customer-operated-backend item, and the central AI Gateway item now scoped to Integrated Application Backends), §135 (the AI Module is a model-call API for Acuven's own module backends only; its request path follows §141.5), §139.1 (`REQ-AVAIL-001` primary sections), and the scope of `REQ-AVAIL-001` / Invariant 1 for the AI Module in §1, §119 and §133. |
 | 1.9 | 2026-10-17 | Normative, one rule. §45.1 previously required accounting/tax advice before Phase 4. It now also allows the decision maker to approve the tax treatment directly when Acuven has no accounting or tax adviser engaged; the ADR must state that no adviser was consulted, and the treatment must be re-reviewed once an adviser is engaged or when taxable turnover approaches the SST registration threshold. The six questions, the approval requirement, `REQ-TAX-001`, and the ban on inventing a tax rate are unchanged. See ADR-0008 §5. |
 | 1.10 | 2026-10-30 | Normative. Pricing rules can be scoped to one project of a customer (design gate #507 v4, product owner decision of 2026-10-30). **§16** resolution order is now eight levels: three project levels (project + provider + model, project + provider, project default) before the five existing ones; a project-level rule only matches events of its own project, a project without one is resolved from the customer levels exactly as before, and a matched `FIXED_RATE` rule lacking a component does not fall through. **§59** an admin can assign a pricing rule to one project of a customer. **§74.3** `pricing_rules` gains `project_id`. **§141** states the convention "one project corresponds to one module of one product line" (not stored as data) and that pricing per project is done with project-level rules. |
+| 1.11 | 2026-12-19 | Normative, one rule. **§17.1** previously showed every fetched FX rate waiting for an administrator. It now defines the approval workflow for automatic retrieval: a fetched quote newer than the rate in effect and within 3% of it is published by the system with an audit record; anything else stays a draft, raises an alert, and waits for an administrator. Design gate #908 v1, ADR-0022. |
 
 ## Document Navigation
 
@@ -830,12 +831,19 @@ AUTOMATIC FX FETCH
         ↓
 DRAFT FX RATE
         ↓
-ADMIN REVIEW / APPROVE
+WITHIN THE AUTOMATIC PUBLICATION RULE?
+        ├── YES → PUBLISHED BY THE SYSTEM
+        └── NO  → ALERT → ADMIN REVIEW / APPROVE
         ↓
 PUBLISHED FX RATE VERSION
 ```
 
-Manual entry is mandatory when the external API is unavailable or a historical rate is missing. Automatic retrieval must never silently publish a financial rate without the configured approval workflow.
+Manual entry is mandatory when the external API is unavailable or a historical rate is missing. Automatic retrieval must never silently publish a financial rate outside the configured approval workflow, which is:
+
+- The system may publish a fetched quote only when a published rate has already started and has no end, the quote date is later than that rate's, and the quote differs from it by at most 3%.
+- It takes effect from the moment of publication, never retroactively, and writes an audit record with the system as actor, the baseline rate, and the new rate.
+- Every other fetched quote stays `DRAFT` until an administrator publishes or discards it. One newer than the rate in effect raises an alert.
+- An administrator can switch automatic publication off. Manually entered rates are always published by an administrator.
 
 Required FX version data:
 
@@ -849,7 +857,7 @@ observed_at
 effective_from
 effective_to
 status
-approved_by
+approved_by (empty when published by the system)
 approved_at
 ```
 

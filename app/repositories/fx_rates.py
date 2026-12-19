@@ -112,6 +112,21 @@ def get_version(
     return session.execute(statement).scalar_one_or_none()
 
 
+def existing_bnm_version(
+    session: Session, currency: str, quote_date: dt.date, *, for_update: bool = False
+) -> FxRateVersion | None:
+    """The BNM version of this quote date, whatever its status (唯一约束保证至多一条)."""
+    statement = select(FxRateVersion).where(
+        FxRateVersion.base_currency == currency,
+        FxRateVersion.quote_currency == QUOTE_CURRENCY,
+        FxRateVersion.source == FxRateSourceType.BNM,
+        FxRateVersion.source_quote_date == quote_date,
+    )
+    if for_update:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    return session.execute(statement).scalar_one_or_none()
+
+
 def user_emails(
     session: Session, user_ids: Iterable[int | None], *, lock: bool = False
 ) -> dict[int, str]:
@@ -311,10 +326,10 @@ def mark_published(
     row: FxRateVersion,
     *,
     effective_from: dt.datetime | None,
-    approved_by: int,
+    approved_by: int | None,
     now: dt.datetime,
 ) -> None:
-    """DRAFT → PUBLISHED with `[effective_from, NULL)`; the approver is the publisher."""
+    """DRAFT → PUBLISHED with `[effective_from, NULL)`; no approver = published by the system."""
     if row.status is not FxRateStatus.DRAFT:
         raise ValueError("only a draft is published")
     row.status = FxRateStatus.PUBLISHED
