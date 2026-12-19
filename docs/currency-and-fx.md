@@ -2,10 +2,10 @@
 
 > 依据：设计闸门 #183 `APPROVED: design v3`（[design/AIH-TASK-028-fx-rates.md](design/AIH-TASK-028-fx-rates.md)）、
 > [ADR-0005](adr/ADR-0005-fx-rate-source.md)、spec §17.1、§74.2。
-> 第 1–8 节是规则部分（AIH-TASK-039），第 9 节是 BNM 拉取（AIH-TASK-040）；管理端接口见 `docs/api.md`（AIH-TASK-041）。
+> 第 1–8 节是规则部分（AIH-TASK-039），第 9 节是自动拉取（AIH-TASK-040；来源与调度 2026-12-19 起按设计闸门 #908 `APPROVED: design v1`）；管理端接口见 `docs/api.md`（AIH-TASK-041）。
 > 规则与设计文件不一致时，以设计文件为准。
 
-代码：`app/services/fx_rates.py`（草稿、发布、退役）、`app/repositories/fx_rates.py`（`resolve_fx_rate`、锁）、`app/models/fx_rates.py`（表、CHECK；触发器在迁移 0015）、`app/core/fx_source.py`（BNM 适配器）、`app/tasks/fx_fetch.py`（拉取任务）。
+代码：`app/services/fx_rates.py`（草稿、发布、退役）、`app/repositories/fx_rates.py`（`resolve_fx_rate`、锁）、`app/models/fx_rates.py`（表、CHECK；触发器在迁移 0015）、`app/core/fx_source.py`（来源适配器）、`app/tasks/fx_fetch.py`（拉取任务）。
 
 ## 1. `rate` 的含义
 
@@ -108,9 +108,27 @@
 
 自动拉取只产生**草稿**，绝不发布（ADR-0005 §3）；发布永远是管理员的手工操作（第 4 节）。计费热路径绝不调用 BNM：`resolve_fx_rate` 只读库，拉取失败时已发布的版本照旧生效。
 
-### 端点与场次
+### 来源与请求
 
-- 来源是 BNM（马来西亚央行）公开汇率接口，默认根地址 `https://api.bnm.gov.my`（`BILLING_FX_BNM_BASE_URL`；只接受 HTTPS）。
+默认来源是马来西亚**政府开放数据平台**转载的 BNM 吉隆坡中午场中间价（数据集 `exchangerates_daily_1200`，每日更新，许可 CC BY 4.0；设计闸门 #908 v1）。数据的发布者仍是 BNM，所以版本的 `source` 仍是 `BNM`，渠道写在 `source_reference` 里。2026-12-19 与系统里已有的 21 个 BNM 报价日逐日比对，数值全部相等。
+
+```text
+GET {base_url}/data-catalogue/?id=exchangerates_daily_1200&filter=middle@rate_type
+    &date_end={YYYY-MM-DD}@date&include=date,rate_type,{币种小写}&sort=-date&limit=1
+```
+
+- 根地址 `https://api.data.gov.my`（`BILLING_FX_OPEN_DATA_BASE_URL`；只接受 HTTPS）。路径末尾的 `/` 不能省，不带它是 301。限额每分钟 4 次。
+- `{YYYY-MM-DD}` 是**吉隆坡当天**的日期：UTC 时刻加固定 8 小时后取日期（马来西亚无夏令时，不依赖 tzdata）。
+- 答的是**报价日不晚于当天的最新一条**：周末、假期拿到上一个交易日的；哪天没拉到，下一次直接拿到最新的，中间漏掉的不补。
+- 200 的响应体逐项核对，任何一项不符都记 `BAD_PAYLOAD`：恰好一个对象的数组、`rate_type = "middle"`、`date` 是严格的 `YYYY-MM-DD` 且不晚于请求的日期、币种键是 JSON 数字（`null`、字符串、布尔、缺失都不行）。**不存在的币种代码**是 200 但没有那个键，所以也是 `BAD_PAYLOAD`，连续三天会告警。
+- 数值已经按 1 单位外币给出（JPY `0.025911`），`unit` 恒为 1。
+- 不跟随重定向：3xx 记 `HTTP_<status>`（跟随的话可能被带到明文 http）。超时由 `BILLING_FX_FETCH_TIMEOUT_SECONDS` 控制（默认 10 秒）。只用标准库 `urllib`，没有新的运行时依赖。
+
+### 备用来源：直连 BNM
+
+`BILLING_FX_SOURCE=bnm` 时用它。生产服务器访问它是 HTTP 403（对方的防护拦截），所以不是默认；BNM 放行后可以切回。
+
+- 根地址 `https://api.bnm.gov.my`（`BILLING_FX_BNM_BASE_URL`；只接受 HTTPS）。
 - 请求按**日期**取，不用「最新」端点：
 
   ```text
@@ -123,11 +141,10 @@
   - 不带 `Accept` 头，BNM 返回的是 HTML 页面。
   - 「最新」端点在当天中午场公布之前 404、**不回退**到上一交易日，所以不用它。
 - 取的是**中间价** `data.rate.middle_rate`。200 的响应体逐项核对，任何一项不符都记 `BAD_PAYLOAD`：`data.currency_code` 等于所请求的币种、`data.rate.date` 等于所请求的日期、`meta.session = "1200"`、`meta.quote = "rm"`、`data.unit` 是正整数、`middle_rate` 是 JSON 数字（`null`、字符串、缺失都不行）。
-- 不跟随重定向：3xx 记 `HTTP_<status>`（跟随的话可能被带到明文 http）。超时由 `BILLING_FX_FETCH_TIMEOUT_SECONDS` 控制（默认 10 秒）。只用标准库 `urllib`，没有新的运行时依赖。
 
 ### 双精度还原
 
-BNM 把报价当 IEEE 754 双精度数输出，JSON 字面量是 17 位有效数字：公布值 4.0830 输出为 `4.0830000000000002`。按字面精确解析得到 16 位小数，除以 `unit` 必然超精度 —— 每一次拉取都会失败。所以：
+JSON 里的报价按双精度数处理。直连 BNM 的接口还把它输出成 17 位有效数字：公布值 4.0830 输出为 `4.0830000000000002`。按字面精确解析得到 16 位小数，除以 `unit` 必然超精度 —— 每一次拉取都会失败。所以：
 
 1. 先按双精度解析，再取**最短往返十进制表示**（`Decimal(repr(x))`），得到的正是 BNM 公布的那个数（2026-09-29 的 USD、JPY、IDR、SGD、EUR、GBP 六个币种都验证过）；
 2. 还原后必须 > 0、最多 **6** 位小数（BNM 公布 4 位，留 2 位余量），否则 `BAD_PAYLOAD`；
@@ -136,6 +153,8 @@ BNM 把报价当 IEEE 754 双精度数输出，JSON 字面量是 17 位有效数
 这是全系统唯一经过 `float` 的地方（来源本身就是双精度数）；之后的除法、入库、比较全是 `Decimal`。手工录入与管理端接口仍是字符串精确解析。
 
 ### 「无记录」的含义
+
+只有直连 BNM 会答「无记录」；开放数据平台总是答最新一条，查不到就是 `BAD_PAYLOAD`。
 
 404 且响应体按 JSON 解析后是 `{"message":"No records found.","code":404}`：BNM 明确答「该日没有报价」。实测这些情形都是这个响应：
 
@@ -152,32 +171,32 @@ BNM 把报价当 IEEE 754 双精度数输出，JSON 字面量是 17 位有效数
 | `outcome` | 何时 | 草稿 | `error_code` |
 | --- | --- | --- | --- |
 | `NEW_DRAFT` | 取到报价，该报价日还没有 BNM 版本 | 新建一条 `DRAFT` | 空 |
-| `NO_NEW_QUOTE` | 取到报价，但该报价日已有 BNM 版本（同一天后两次拉取，或并发拉取的输家） | 不写 | 空；BNM 更正了同日的价（还原后的 `rate` 数值不同）时为 `QUOTE_CHANGED` |
+| `NO_NEW_QUOTE` | 取到报价，但该报价日已有 BNM 版本（周末、假期拉到上一个交易日的，同一天再拉一次，或并发拉取的输家） | 不写 | 空；BNM 更正了同日的价（还原后的 `rate` 数值不同）时为 `QUOTE_CHANGED` |
 | `NO_QUOTE_FOR_DATE` | BNM 答「无记录」 | 不写 | 空 |
 | `FAILED` | 超时、网络、HTTP 错误、响应格式不对、除以 `unit` 不精确 | 不写 | `TIMEOUT` / `NETWORK` / `HTTP_<status>` / `BAD_PAYLOAD` / `UNIT_NOT_EXACT` |
 
-- BNM 草稿：`source = BNM`，`source_reference = bnm:exchange-rate:<币种>:<报价日>:session=1200:middle_rate:unit=<n>`，`source_quote_date` 是报价日，`observed_at` 是报价日 12:00 吉隆坡（= 04:00 UTC），`created_by` 为空。**不写审计**：拉取记录就是它的来源证明。BNM 草稿不可编辑；价格有误就丢弃它、手工录入。
-- 同一报价日只会有一条 BNM 版本（数据库唯一约束，与状态无关：丢弃过的也算）。`QUOTE_CHANGED` 出现时旧版本保持不变，管理员看到后可丢弃旧草稿、手工录入。
+- BNM 草稿：`source = BNM`，`source_reference = data.gov.my:exchangerates_daily_1200:<币种>:<报价日>:middle`（直连 BNM 时是 `bnm:exchange-rate:<币种>:<报价日>:session=1200:middle_rate:unit=<n>`），`source_quote_date` 是报价日，`observed_at` 是报价日 12:00 吉隆坡（= 04:00 UTC），`created_by` 为空。**不写审计**：拉取记录就是它的来源证明。BNM 草稿不可编辑；价格有误就丢弃它、手工录入。
+- 同一报价日只会有一条 BNM 版本（数据库唯一约束，与状态、渠道都无关：丢弃过的、从另一个渠道取到的也算）。`QUOTE_CHANGED` 出现时旧版本保持不变，管理员看到后可丢弃旧草稿、手工录入。
 - 不存响应体，只存错误码。
 - 某个币种**写库**失败：只记 ERROR 日志、继续其余币种，全部处理完后任务以失败结束；那个币种这一次什么都没留下，下一次调度重新拉取。
 
-### 一天三次
+### 一天一次
 
-Celery Beat 条目 `fx-fetch`：`crontab(minute=30, hour="4,6,9")`（Celery 时区是 UTC），即吉隆坡 **12:30 / 14:30 / 17:30**，每次 `expires` 3600 秒。中午场的公布时刻没有保证；一天只拉一次时，公布晚于 12:30 的那天就拿不到草稿。三次拉取由报价日唯一约束保证至多一条草稿，后两次记 `NO_NEW_QUOTE`。失败不在任务内重试，等下一次调度或手工触发。
+Celery Beat 条目 `fx-fetch`：`crontab(minute=30, hour=9)`（Celery 时区是 UTC），即吉隆坡 **17:30**，`expires` 3600 秒。数据集当天的报价下午才更新（2026-12-18 是 15:40），定得早会拿到前一天的。失败不在任务内重试，等下一次调度或手工触发；下一次拿到的就是最新一条。
 
 ### 在 worker 容器里手工触发
 
-任务幂等（同一报价日至多一条草稿），任何时候都可以再触发；它拉的永远是**吉隆坡当天**。在部署目录下：
+任务幂等（同一报价日至多一条草稿），任何时候都可以再触发；它拉的是**截至吉隆坡当天的最新一条**。在部署目录下：
 
 ```bash
-# 在 worker 容器里直接同步跑一次，打印每个币种的结果，例如 {'USD': 'NO_QUOTE_FOR_DATE'}
+# 在 worker 容器里直接同步跑一次，打印每个币种的结果，例如 {'USD': 'NEW_DRAFT'}
 docker compose exec celery-worker python -c "from app.tasks.fx_fetch import fetch; print(fetch())"
 
 # 或者经队列交给正在运行的 worker（结果看 worker 日志）
 docker compose exec celery-worker celery -A app.worker call app.tasks.fx_fetch.fetch
 ```
 
-- 部署后第一次手工触发用来确认生产 worker 能经 HTTPS 访问 BNM：周末、假期或当天中午场公布之前答「无记录」（`NO_QUOTE_FOR_DATE`）也算可达；`FAILED` + `NETWORK` / `TIMEOUT` 才是不可达。
+- 部署后第一次手工触发用来确认生产 worker 能访问来源：`NEW_DRAFT` / `NO_NEW_QUOTE` 是取到了；`FAILED` 看 `error_code`。
 - 某个币种写库失败时，同步跑的那条命令以异常结束（`FxFetchIncomplete`），其余币种照常写入。
 - 结果都在 `fx_fetch_attempts` 里；拿到 `NEW_DRAFT` 之后，由管理员核对并发布那条草稿。
 
@@ -185,9 +204,10 @@ docker compose exec celery-worker celery -A app.worker call app.tasks.fx_fetch.f
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `BILLING_FX_SOURCE` | `bnm` | 来源实现；V1 只有 `bnm` |
+| `BILLING_FX_SOURCE` | `my_open_data` | 来源实现：`my_open_data`（政府开放数据平台）或 `bnm`（直连 BNM） |
+| `BILLING_FX_OPEN_DATA_BASE_URL` | `https://api.data.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
 | `BILLING_FX_BNM_BASE_URL` | `https://api.bnm.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
 | `BILLING_FX_CURRENCIES` | `USD` | 自动拉取的币种：逗号分隔、大写三字母、不含 `MYR`、不为空、不重复；配错进程起不来。手工录入不限于这些币种 |
 | `BILLING_FX_FETCH_TIMEOUT_SECONDS` | `10` | 一次请求的超时，必须 > 0 |
 
-默认根地址是 ADR-0001 派生要求登记的第二个主机名例外（BNM 公开接口），只限这一个地址。
+两个默认根地址是 ADR-0001 派生要求登记的第二、第三个主机名例外，只限这两个地址。这几项都没有经 `docker-compose.yml` 转发，生产用的是代码里的默认值。

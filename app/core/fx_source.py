@@ -1,12 +1,22 @@
-"""FX quote sources: the BNM exchange-rate adapter (design gate #183 v3, AIH-TASK-040).
+"""FX quote sources: the open-data adapter and the BNM one (design gates #908 v1, #183 v3).
 
 设计 §2「BNM 适配器」；ADR-0005 §1；spec §17.1「pluggable」。
-**这一层只负责「向来源要某一天的报价」**，不碰数据库：写草稿与拉取记录在
+**这一层只负责「向来源要截至某一天的报价」**，不碰数据库：写草稿与拉取记录在
 `app/tasks/fx_fetch.py`。业务代码只依赖 `FxRateSource` 协议，实现由 `build_fx_source`
 一处决定（照 `app/core/mailer.py` 的 `build_transport`）；换来源不影响已发布的版本与
 历史计算。
 
-BNM 实现按 2026-09-30 的实测写（设计 §10）：
+**`MyOpenDataFxSource`（默认，#908 §2 PR A）**：马来西亚政府开放数据平台转载的 BNM 中午场中间价。
+BNM 自己的接口从生产服务器一直是 HTTP 403。按 2026-12-19 的实测写：
+
+- `GET {base_url}/data-catalogue/?id=exchangerates_daily_1200&date_end=<日期>@date`，加上
+  `sort=-date&limit=1`，答**报价日不晚于该日期的最新一条**，所以周末拿到的是周五的，漏拉一天下次也能补到最新。
+  ⚠️ 路径末尾的 `/` 不能省：不带它是 301，而这里不跟随重定向；
+- 200 的响应体是恰好一个对象的数组，逐项核对，任何一项不符就是 `BAD_PAYLOAD`。未知币种
+  也是 200，只是少了那个键；空数组同样不对（2003 年起就有数据）；
+- 报价已经按 1 单位外币给出（JPY 0.025911），`unit` 恒为 1。
+
+**`BnmFxSource`（保留，BNM 放行后可以切回）** 按 2026-09-30 的实测写（#183 §10）：
 
 - **按日期取，不用「最新」端点**：
   `GET {base_url}/public/exchange-rate/{ccy}/date/{YYYY-MM-DD}?session=1200&quote=rm`，
@@ -43,6 +53,7 @@ import json
 import math
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +69,9 @@ NOON_SESSION: Final = "1200"
 NOON_SESSION_UTC: Final = dt.time(4, 0, 0)
 QUOTE_RM: Final = "rm"
 ACCEPT_HEADER: Final = "application/vnd.BNM.API.v1+json"
+# 政府开放数据平台：BNM 中午场汇率的每日数据集，只取中间价。
+OPEN_DATA_DATASET: Final = "exchangerates_daily_1200"
+OPEN_DATA_RATE_TYPE: Final = "middle"
 
 # 错误码（`fx_fetch_attempts.error_code`）。
 TIMEOUT: Final = "TIMEOUT"
@@ -114,9 +128,10 @@ class FxSourceError(Exception):
 class FxRateSource(Protocol):
     """Where FX quotes come from (spec §17.1「pluggable」)."""
 
-    def fetch(self, currency: str, quote_date: dt.date) -> FxQuote | None:
-        """The quote for `quote_date`, or `None` when the source says it has none for that date.
+    def fetch(self, currency: str, on_date: dt.date) -> FxQuote | None:
+        """The latest quote whose quote date is not after `on_date`.
 
+        只能按日回答的来源（BNM）返回 `on_date` 当天那条，当天没有就是 `None`。
         失败抛 `FxSourceError`（带错误码）。
         """
         ...
@@ -151,7 +166,7 @@ def urllib_transport(request: urllib.request.Request, timeout: float) -> _Respon
 
 
 def restore_middle_rate(value: float) -> Decimal:
-    """The decimal BNM published, from the binary64 number it printed (设计 §2).
+    """The decimal that was published, from the binary64 number in the JSON (#183 §2).
 
     最短往返十进制表示：`Decimal(repr(x))`。必须有限、> 0、最多 6 位小数、整数部分不超过
     `rate` 列能放下的 14 位，否则 `BAD_PAYLOAD`。
@@ -190,6 +205,13 @@ def bnm_reference(currency: str, quote_date: dt.date, unit: int) -> str:
     )
 
 
+def open_data_reference(currency: str, quote_date: dt.date) -> str:
+    """`source_reference` of a draft fetched from the open-data platform (#908 §2)."""
+    return (
+        f"data.gov.my:{OPEN_DATA_DATASET}:{currency}:{quote_date.isoformat()}:{OPEN_DATA_RATE_TYPE}"
+    )
+
+
 def _is_int(value: object) -> bool:
     # JSON 的 true / false 解析成 bool，而 bool 是 int 的子类：不算数字。
     return isinstance(value, int) and not isinstance(value, bool)
@@ -206,6 +228,17 @@ def _load_json(body: bytes) -> object:
     except ValueError:
         # JSONDecodeError 与 UnicodeDecodeError 都是 ValueError。
         raise FxSourceError(BAD_PAYLOAD) from None
+
+
+def _middle_rate(literal: object) -> Decimal:
+    """The published decimal of a JSON number; `null`, a string or a boolean is refused."""
+    if not (_is_int(literal) or isinstance(literal, float)):
+        raise FxSourceError(BAD_PAYLOAD)
+    try:
+        number = float(literal)
+    except OverflowError:
+        raise FxSourceError(BAD_PAYLOAD) from None
+    return restore_middle_rate(number)
 
 
 def _is_no_records(body: bytes) -> bool:
@@ -244,15 +277,7 @@ def parse_quote(body: bytes, currency: str, quote_date: dt.date) -> FxQuote:
     unit = data.get("unit")
     if not _is_int(unit) or unit <= 0:
         raise FxSourceError(BAD_PAYLOAD)
-    literal = rate.get("middle_rate")
-    if not (_is_int(literal) or isinstance(literal, float)):
-        # `null`、字符串、缺失都不行。
-        raise FxSourceError(BAD_PAYLOAD)
-    try:
-        number = float(literal)
-    except OverflowError:
-        raise FxSourceError(BAD_PAYLOAD) from None
-    middle_rate = restore_middle_rate(number)
+    middle_rate = _middle_rate(rate.get("middle_rate"))
     return FxQuote(
         quote_date=quote_date,
         middle_rate=middle_rate,
@@ -260,6 +285,95 @@ def parse_quote(body: bytes, currency: str, quote_date: dt.date) -> FxQuote:
         rate=divide_exactly(middle_rate, unit),
         reference=bnm_reference(currency, quote_date, unit),
     )
+
+
+def _iso_date(value: object) -> dt.date:
+    """A strict `YYYY-MM-DD`: `fromisoformat` alone also takes `20261218` and week dates."""
+    if not isinstance(value, str):
+        raise FxSourceError(BAD_PAYLOAD)
+    try:
+        parsed = dt.date.fromisoformat(value)
+    except ValueError:
+        raise FxSourceError(BAD_PAYLOAD) from None
+    if parsed.isoformat() != value:
+        raise FxSourceError(BAD_PAYLOAD)
+    return parsed
+
+
+def parse_open_data_quote(body: bytes, currency: str, on_date: dt.date) -> FxQuote:
+    """Check a 200 body of the open-data platform and turn its one row into a quote (#908 §2)."""
+    payload = _load_json(body)
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        raise FxSourceError(BAD_PAYLOAD)
+    row = payload[0]
+    quote_date = _iso_date(row.get("date"))
+    if row.get("rate_type") != OPEN_DATA_RATE_TYPE or quote_date > on_date:
+        raise FxSourceError(BAD_PAYLOAD)
+    middle_rate = _middle_rate(row.get(currency.lower()))
+    return FxQuote(
+        quote_date=quote_date,
+        middle_rate=middle_rate,
+        unit=1,
+        rate=middle_rate,
+        reference=open_data_reference(currency, quote_date),
+    )
+
+
+def _send(
+    transport: Transport, request: urllib.request.Request, timeout: float
+) -> tuple[int, bytes]:
+    """(status, body). Non-2xx statuses come back as a status, not as an exception."""
+    try:
+        response = transport(request, timeout)
+        try:
+            return response.status, response.read()
+        finally:
+            response.close()
+    except urllib.error.HTTPError as error:
+        return error.code, _error_body(error)
+    except TimeoutError:
+        raise FxSourceError(TIMEOUT) from None
+    except urllib.error.URLError as error:
+        code = TIMEOUT if isinstance(error.reason, TimeoutError) else NETWORK
+        raise FxSourceError(code) from None
+    except (OSError, http.client.HTTPException):
+        raise FxSourceError(NETWORK) from None
+
+
+class MyOpenDataFxSource:
+    """BNM's noon-session middle rate as republished by the government's open-data platform."""
+
+    def __init__(
+        self, base_url: str, timeout_seconds: float, *, transport: Transport = urllib_transport
+    ) -> None:
+        self._base_url = require_https_base_url(base_url)
+        self._timeout = timeout_seconds
+        self._transport = transport
+
+    def request_for(self, currency: str, on_date: dt.date) -> urllib.request.Request:
+        if not _CURRENCY_PATTERN.fullmatch(currency):
+            raise ValueError("currency must be three upper-case letters")
+        query = urllib.parse.urlencode(
+            {
+                "id": OPEN_DATA_DATASET,
+                "filter": f"{OPEN_DATA_RATE_TYPE}@rate_type",
+                "date_end": f"{on_date.isoformat()}@date",
+                "include": f"date,rate_type,{currency.lower()}",
+                "sort": "-date",
+                "limit": "1",
+            },
+            safe="@,",
+        )
+        # ⚠️ 末尾的 `/` 不能省：不带它是 301。
+        url = f"{self._base_url}/data-catalogue/?{query}"
+        return urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+
+    def fetch(self, currency: str, on_date: dt.date) -> FxQuote | None:
+        request = self.request_for(currency, on_date)
+        status, body = _send(self._transport, request, self._timeout)
+        if status != _OK:
+            raise FxSourceError(f"HTTP_{status}")
+        return parse_open_data_quote(body, currency, on_date)
 
 
 class BnmFxSource:
@@ -282,31 +396,14 @@ class BnmFxSource:
         )
         return urllib.request.Request(url, headers={"Accept": ACCEPT_HEADER}, method="GET")
 
-    def fetch(self, currency: str, quote_date: dt.date) -> FxQuote | None:
-        status, body = self._send(self.request_for(currency, quote_date))
+    def fetch(self, currency: str, on_date: dt.date) -> FxQuote | None:
+        request = self.request_for(currency, on_date)
+        status, body = _send(self._transport, request, self._timeout)
         if status == _NOT_FOUND and _is_no_records(body):
             return None
         if status != _OK:
             raise FxSourceError(f"HTTP_{status}")
-        return parse_quote(body, currency, quote_date)
-
-    def _send(self, request: urllib.request.Request) -> tuple[int, bytes]:
-        """(status, body). Non-2xx statuses come back as a status, not as an exception."""
-        try:
-            response = self._transport(request, self._timeout)
-            try:
-                return response.status, response.read()
-            finally:
-                response.close()
-        except urllib.error.HTTPError as error:
-            return error.code, _error_body(error)
-        except TimeoutError:
-            raise FxSourceError(TIMEOUT) from None
-        except urllib.error.URLError as error:
-            code = TIMEOUT if isinstance(error.reason, TimeoutError) else NETWORK
-            raise FxSourceError(code) from None
-        except (OSError, http.client.HTTPException):
-            raise FxSourceError(NETWORK) from None
+        return parse_quote(body, currency, on_date)
 
 
 def _error_body(error: urllib.error.HTTPError) -> bytes:
@@ -321,6 +418,8 @@ def _error_body(error: urllib.error.HTTPError) -> bytes:
 
 def build_fx_source(settings: Settings) -> FxRateSource:
     """The one place that decides which FX source implementation is in use."""
+    if settings.fx_source == "my_open_data":
+        return MyOpenDataFxSource(settings.fx_open_data_base_url, settings.fx_fetch_timeout_seconds)
     if settings.fx_source == "bnm":
         return BnmFxSource(settings.fx_bnm_base_url, settings.fx_fetch_timeout_seconds)
     raise ValueError(f"Unknown FX source: {settings.fx_source}")
@@ -336,12 +435,15 @@ __all__ = [
     "FxQuote",
     "FxRateSource",
     "FxSourceError",
+    "MyOpenDataFxSource",
     "Transport",
     "bnm_reference",
     "build_fx_source",
     "divide_exactly",
     "kuala_lumpur_date",
     "noon_session_observed_at",
+    "open_data_reference",
+    "parse_open_data_quote",
     "parse_quote",
     "restore_middle_rate",
     "urllib_transport",

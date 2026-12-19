@@ -94,7 +94,7 @@ class FxFetchOutcome(enum.StrEnum):
     """一次拉取的结果（设计 §2 `fx_fetch_attempts`）。前三个都是**成功**，不计入失败。
 
     - `NEW_DRAFT`：取到报价，写了新草稿；
-    - `NO_NEW_QUOTE`：取到报价，但该报价日已有 BNM 版本（同一天的第二、三次拉取，或并发
+    - `NO_NEW_QUOTE`：取到报价，但该报价日已有 BNM 版本（周末拿到周五的、同一天再拉一次，或并发
       拉取的输家）；BNM 更正了同日价格时 `error_code` 记 `QUOTE_CHANGED`；
     - `NO_QUOTE_FOR_DATE`：BNM 明确答「该日无记录」（周末、公众假期、中午场尚未公布）；
     - `FAILED`：超时、网络、HTTP 错误、响应不合格式或除以 `unit` 不精确，`error_code` 必填。
@@ -205,7 +205,8 @@ class FxRateVersion(Base):
     source: Mapped[FxRateSourceType] = mapped_column(
         Enum(FxRateSourceType, native_enum=False, length=SOURCE_LENGTH), nullable=False
     )
-    # BNM：`bnm:exchange-rate:<ccy>:<报价日>:session=1200:middle_rate:unit=<n>`；
+    # BNM：`data.gov.my:exchangerates_daily_1200:<ccy>:<报价日>:middle`，直连 BNM 时是
+    # `bnm:exchange-rate:<ccy>:<报价日>:session=1200:middle_rate:unit=<n>`；
     # 手工：必填，录入者写出处。
     source_reference: Mapped[str] = mapped_column(String(SOURCE_REFERENCE_LENGTH), nullable=False)
     # BNM 的报价日（吉隆坡日期）；手工录入可空。

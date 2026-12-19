@@ -894,7 +894,7 @@ DELETE 也会被拒。迁移前已有的审计行不受影响（触发器不读�
 | `quote_currency` | CHAR(3) | 非空，`CHECK = 'MYR'`（§17.1） |
 | `rate` | DECIMAL(24,10) | 非空，`CHECK > 0` |
 | `source` | VARCHAR(16) | 非空，`CHECK IN ('BNM','MANUAL')`（ADR-0005 §1、§2） |
-| `source_reference` | VARCHAR(255) | 非空。BNM：`bnm:exchange-rate:<ccy>:<报价日>:session=1200:middle_rate:unit=<n>`；手工：录入者写出处 |
+| `source_reference` | VARCHAR(255) | 非空。BNM：`data.gov.my:exchangerates_daily_1200:<ccy>:<报价日>:middle`，直连 BNM 时是 `bnm:exchange-rate:<ccy>:<报价日>:session=1200:middle_rate:unit=<n>`；手工：录入者写出处 |
 | `source_quote_date` | DATE | 可空；BNM 的报价日（吉隆坡日期），手工录入可空 |
 | `observed_at` | DATETIME | 非空。BNM：报价日 12:00 吉隆坡 = 当日 04:00 UTC；手工：录入者给出的观测时刻 |
 | `status` | VARCHAR(16) | 非空，`CHECK IN ('DRAFT','PUBLISHED','RETIRED','DISCARDED')`；`DISCARDED` 是 §74.2 之外补的 |

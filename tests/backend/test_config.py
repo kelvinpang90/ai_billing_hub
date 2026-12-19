@@ -483,22 +483,23 @@ def test_the_frontend_base_url_must_be_https_in_production() -> None:
     assert local.frontend_base_url == "http://billing.example.com"
 
 
-# --- FX 拉取（AIH-TASK-040，设计闸门 #183 v3 §2「BNM 适配器」） -----------------------
+# --- FX 拉取（设计闸门 #183 v3 §2「BNM 适配器」、#908 v1 §2 PR A） ---------------------
 
 
-def test_the_fx_defaults_fetch_usd_from_bnm_over_https() -> None:
-    """默认：BNM、只拉 USD、超时 10 秒。
+def test_the_fx_defaults_fetch_usd_from_the_open_data_platform_over_https() -> None:
+    """默认：政府开放数据平台、只拉 USD、超时 10 秒。
 
-    默认地址是 BNM 公开接口的根地址 —— ADR-0001 派生要求登记的第二个主机名例外，只限
-    app/core/config.py 那一项，所以这里不重写主机名，只断言它是一个 HTTPS 根地址。
+    两个默认地址都是 ADR-0001 派生要求登记的主机名例外，只限 app/core/config.py 那两项，
+    所以这里不重写主机名，只断言它们是 HTTPS 根地址。
     """
     settings = Settings()
 
-    assert settings.fx_source == "bnm"
-    default_url = urlsplit(settings.fx_bnm_base_url)
-    assert default_url.scheme == "https"
-    assert default_url.hostname
-    assert (default_url.path, default_url.query, default_url.fragment) == ("", "", "")
+    assert settings.fx_source == "my_open_data"
+    for url in (settings.fx_open_data_base_url, settings.fx_bnm_base_url):
+        default_url = urlsplit(url)
+        assert default_url.scheme == "https"
+        assert default_url.hostname
+        assert (default_url.path, default_url.query, default_url.fragment) == ("", "", "")
     assert settings.fx_currencies == "USD"
     assert settings.fx_currency_codes == ("USD",)
     assert settings.fx_fetch_timeout_seconds == 10
@@ -542,7 +543,8 @@ def test_the_fx_currencies_come_from_the_environment(monkeypatch) -> None:
     assert Settings().fx_currency_codes == ("USD", "EUR")
 
 
-def test_the_bnm_base_url_must_be_https() -> None:
+@pytest.mark.parametrize("setting", ["fx_bnm_base_url", "fx_open_data_base_url"])
+def test_the_fx_base_urls_must_be_https(setting: str) -> None:
     """只接受 HTTPS 的 `base_url`：汇率走明文就能被中间人改成任何数。"""
     for bad in (
         "http://bnm.example.com",
@@ -555,19 +557,23 @@ def test_the_bnm_base_url_must_be_https() -> None:
         "",
     ):
         with pytest.raises(ValidationError):
-            Settings(fx_bnm_base_url=bad)
+            Settings(**{setting: bad})
 
-    settings = Settings(fx_bnm_base_url="https://bnm.example.com/")
-    assert settings.fx_bnm_base_url == "https://bnm.example.com"
+    settings = Settings(**{setting: "https://bnm.example.com/"})
+    assert getattr(settings, setting) == "https://bnm.example.com"
 
 
 def test_the_fx_source_and_timeout_are_checked() -> None:
-    """来源只有 `bnm`；超时 0 或负数等于不设超时，worker 会被一个卡住的连接永久占着。"""
+    """来源只有 `my_open_data` 与 `bnm`。
+
+    超时 0 或负数等于不设超时，worker 会被一个卡住的连接永久占着。
+    """
     for bad in (0, -1):
         with pytest.raises(ValidationError):
             Settings(fx_fetch_timeout_seconds=bad)
     with pytest.raises(ValidationError):
         Settings(fx_source="manual")
+    assert Settings(fx_source="bnm").fx_source == "bnm"
 
     assert Settings(fx_fetch_timeout_seconds=3).fx_fetch_timeout_seconds == 3
 

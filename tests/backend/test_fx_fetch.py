@@ -53,6 +53,7 @@ from app.core.fx_source import (
     BnmFxSource,
     FxQuote,
     FxSourceError,
+    MyOpenDataFxSource,
     bnm_reference,
     divide_exactly,
     kuala_lumpur_date,
@@ -356,7 +357,7 @@ def test_no_records_is_no_quote_for_date_and_no_draft(factory) -> None:
 
 
 def test_three_fetches_of_one_quote_date_make_one_draft(factory) -> None:
-    """Beat runs three times a day; the quote date's unique constraint keeps one draft."""
+    """Manual reruns on the same day; the quote date's unique constraint keeps one draft."""
     source = ScriptedSource({"USD": [fictional_quote(), fictional_quote(), fictional_quote()]})
     clock = Clock()
 
@@ -590,6 +591,55 @@ def test_an_attempt_that_cannot_be_written_rolls_its_draft_back(
     # The next run fetches USD again and writes it.
     monkeypatch.setattr(fx_fetch, "add_attempt", real)
     assert fetch_one(factory, ScriptedSource({"USD": [fictional_quote()]})) == NEW_DRAFT
+
+
+# --- 政府开放数据平台（设计闸门 #908 v1 §7） ---------------------------------------------
+
+SUNDAY = dt.datetime(2026, 10, 4, 9, 30)
+FRIDAY = dt.date(2026, 10, 2)
+
+
+def test_a_weekend_fetch_records_the_friday_quote_it_gets(factory) -> None:
+    """周日拿到周五的报价：没见过就是新草稿，再拉一次是 NO_NEW_QUOTE；请求日与报价日各记各的。"""
+    quote = fictional_quote(quote_date=FRIDAY)
+    source = ScriptedSource({"USD": [quote, quote]})
+    clock = Clock(SUNDAY)
+
+    assert fetch_one(factory, source, clock=clock) == NEW_DRAFT
+    assert fetch_one(factory, source, clock=clock) == NO_NEW_QUOTE
+
+    (draft,) = versions(factory)
+    assert draft.source_quote_date == FRIDAY
+    assert draft.observed_at == dt.datetime(2026, 10, 2, 4, 0, 0)
+    assert [(row.requested_date, row.quote_date) for row in attempts(factory)] == [
+        (SUNDAY.date(), FRIDAY),
+        (SUNDAY.date(), FRIDAY),
+    ]
+
+
+def test_the_same_quote_date_from_the_other_channel_is_no_new_quote(factory) -> None:
+    """直连 BNM 已有这个报价日：换渠道再取到它不产生第二个版本，原来的出处不变。"""
+    fetch_one(factory, ScriptedSource({"USD": [fictional_quote()]}))
+    (draft,) = versions(factory)
+    body = f'[{{"rate_type":"middle","date":"{TODAY.isoformat()}","usd":{FICTIONAL_RATE}}}]'
+
+    class Response:
+        status = 200
+
+        def read(self) -> bytes:
+            return body.encode()
+
+        def close(self) -> None:
+            return None
+
+    source = MyOpenDataFxSource(
+        "https://open-data.example.com", 10, transport=lambda _request, _timeout: Response()
+    )
+    assert fetch_one(factory, source) == NO_NEW_QUOTE
+
+    (kept,) = versions(factory)
+    assert (kept.id, kept.source_reference) == (draft.id, bnm_reference("USD", TODAY, 1))
+    assert attempts(factory)[-1].error_code is None
 
 
 # --- the Celery task ------------------------------------------------------------------

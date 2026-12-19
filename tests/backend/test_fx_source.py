@@ -14,6 +14,9 @@ The recordings below are copied **verbatim** from design §10 (BNM's public API,
 2026-09-30); they are public exchange-rate data. Nothing here touches the network: the
 adapter's transport is a fake, and the redirect case talks to a server on the loopback
 interface. The base URL in these tests is a placeholder.
+
+The open-data platform (design gate #908 v1 §7, 来源三行): the bodies recorded on 2026-12-19,
+every way a 200 body can be wrong, the transport failures, and the request it sends.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from app.core.fx_source import (
     UNIT_NOT_EXACT,
     BnmFxSource,
     FxSourceError,
+    MyOpenDataFxSource,
     build_fx_source,
     divide_exactly,
     kuala_lumpur_date,
@@ -408,7 +412,8 @@ def test_the_request_uses_the_configured_timeout_and_base_url() -> None:
 
 
 def test_the_factory_builds_the_bnm_source_from_settings() -> None:
-    source = build_fx_source(Settings(fx_bnm_base_url=BASE_URL, fx_fetch_timeout_seconds=7))
+    settings = Settings(fx_source="bnm", fx_bnm_base_url=BASE_URL, fx_fetch_timeout_seconds=7)
+    source = build_fx_source(settings)
 
     assert isinstance(source, BnmFxSource)
     url = source.request_for("USD", QUOTE_DATE).full_url
@@ -426,6 +431,148 @@ def test_a_currency_that_is_not_a_code_is_never_put_into_the_path() -> None:
     for bad in ("usd", "US", "USD/../X", ""):
         with pytest.raises(ValueError):
             source.request_for(bad, QUOTE_DATE)
+
+
+# --- 政府开放数据平台（#908 §7） -------------------------------------------------------------
+
+# 2026-12-19 的录制（HTTP 200），逐字。
+OPEN_DATA_USD = '[{"usd": 4.1755, "date": "2026-12-18", "rate_type": "middle"}]'
+# 周日 2026-12-13 为截止日：答的是周五的报价。
+OPEN_DATA_SUNDAY = '[{"usd": 4.1725, "date": "2026-12-11", "rate_type": "middle"}]'
+OPEN_DATA_JPY = '[{"jpy": 0.025911, "date": "2026-12-18", "rate_type": "middle"}]'
+# 不存在的币种：同样是 200，只是没有那个键。
+OPEN_DATA_UNKNOWN = '[{"rate_type": "middle", "date": "2026-12-18"}]'
+OPEN_DATA_DATE = dt.date(2026, 12, 18)
+
+
+def open_data(transport: FakeTransport) -> MyOpenDataFxSource:
+    return MyOpenDataFxSource(BASE_URL, 10, transport=transport)
+
+
+def open_data_failure(transport: FakeTransport) -> str:
+    with pytest.raises(FxSourceError) as raised:
+        open_data(transport).fetch("USD", OPEN_DATA_DATE)
+    return raised.value.code
+
+
+@pytest.mark.parametrize(
+    "body, currency, on_date, quote_date, rate",
+    [
+        (OPEN_DATA_USD, "USD", OPEN_DATA_DATE, OPEN_DATA_DATE, "4.1755"),
+        (OPEN_DATA_SUNDAY, "USD", dt.date(2026, 12, 13), dt.date(2026, 12, 11), "4.1725"),
+        (OPEN_DATA_JPY, "JPY", OPEN_DATA_DATE, OPEN_DATA_DATE, "0.025911"),
+    ],
+    ids=["same-day", "sunday-gets-friday", "jpy-per-one-unit"],
+)
+def test_an_open_data_row_is_the_latest_quote_up_to_the_date(
+    body: str, currency: str, on_date: dt.date, quote_date: dt.date, rate: str
+) -> None:
+    transport = FakeTransport(200, body)
+    quote = open_data(transport).fetch(currency, on_date)
+
+    assert quote is not None
+    assert (quote.quote_date, quote.unit) == (quote_date, 1)
+    assert quote.rate == quote.middle_rate == Decimal(rate)
+    assert quote.reference == (
+        f"data.gov.my:exchangerates_daily_1200:{currency}:{quote_date.isoformat()}:middle"
+    )
+    assert transport.responses[0].closed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[]",
+        OPEN_DATA_UNKNOWN,
+        OPEN_DATA_USD[:-1] + ", " + OPEN_DATA_USD[1:],
+        OPEN_DATA_USD[1:-1],
+        "[4.1755]",
+        "null",
+        "<html></html>",
+        OPEN_DATA_USD.replace("4.1755", "null"),
+        OPEN_DATA_USD.replace("4.1755", '"4.1755"'),
+        OPEN_DATA_USD.replace("4.1755", "true"),
+        OPEN_DATA_USD.replace("4.1755", "NaN"),
+        OPEN_DATA_USD.replace("4.1755", "-4.1755"),
+        OPEN_DATA_USD.replace("4.1755", "0"),
+        OPEN_DATA_USD.replace("4.1755", "4.1755001"),
+        OPEN_DATA_USD.replace("2026-12-18", "2026-12-19"),
+        OPEN_DATA_USD.replace("2026-12-18", "20261218"),
+        OPEN_DATA_USD.replace("2026-12-18", "2026-12-18T00:00:00"),
+        OPEN_DATA_USD.replace("2026-12-18", "2026-13-18"),
+        OPEN_DATA_USD.replace('"2026-12-18"', "null"),
+        OPEN_DATA_USD.replace("middle", "buying"),
+    ],
+    ids=[
+        "empty",
+        "no-currency-key",
+        "two-rows",
+        "not-a-list",
+        "row-not-an-object",
+        "null-body",
+        "not-json",
+        "null-rate",
+        "string-rate",
+        "boolean-rate",
+        "nan",
+        "negative",
+        "zero",
+        "seven-places",
+        "after-the-requested-date",
+        "compact-date",
+        "date-with-time",
+        "impossible-date",
+        "null-date",
+        "other-rate-type",
+    ],
+)
+def test_an_open_data_body_of_another_shape_is_a_bad_payload(body: str) -> None:
+    assert open_data_failure(FakeTransport(200, body)) == BAD_PAYLOAD
+
+
+@pytest.mark.parametrize("status", [204, 301, 403, 404, 429, 500])
+def test_an_open_data_status_other_than_200_is_recorded(status: int) -> None:
+    assert open_data_failure(FakeTransport(status, OPEN_DATA_USD)) == f"HTTP_{status}"
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        (TimeoutError("timed out"), TIMEOUT),
+        (urllib.error.URLError(TimeoutError("timed out")), TIMEOUT),
+        (urllib.error.URLError(ConnectionRefusedError()), NETWORK),
+        (ConnectionResetError(), NETWORK),
+    ],
+)
+def test_open_data_transport_failures_have_their_codes(error: BaseException, code: str) -> None:
+    assert open_data_failure(FakeTransport(error=error)) == code
+
+
+def test_the_open_data_request_asks_for_the_latest_middle_rate_up_to_the_date() -> None:
+    """路径带末尾斜杠（不带是 301，而传输层不跟随）；只带币种与日期，没有别的信息。"""
+    settings = Settings(fx_open_data_base_url=BASE_URL, fx_fetch_timeout_seconds=7)
+    source = build_fx_source(settings)
+
+    assert isinstance(source, MyOpenDataFxSource)
+    request = source.request_for("USD", OPEN_DATA_DATE)
+    assert request.full_url == (
+        f"{BASE_URL}/data-catalogue/?id=exchangerates_daily_1200&filter=middle@rate_type"
+        "&date_end=2026-12-18@date&include=date,rate_type,usd&sort=-date&limit=1"
+    )
+    assert request.get_method() == "GET"
+    assert request.header_items() == [("Accept", "application/json")]
+
+    transport = FakeTransport(200, OPEN_DATA_USD)
+    MyOpenDataFxSource(BASE_URL, 7, transport=transport).fetch("USD", OPEN_DATA_DATE)
+    assert transport.timeouts == [7]
+
+
+def test_the_open_data_source_takes_only_https_and_currency_codes() -> None:
+    with pytest.raises(ValueError):
+        MyOpenDataFxSource("http://open-data.example.com", 10, transport=FakeTransport())
+    for bad in ("usd", "US", "USD&id=other", ""):
+        with pytest.raises(ValueError):
+            open_data(FakeTransport()).request_for(bad, OPEN_DATA_DATE)
 
 
 # --- redirects are not followed (loopback only) ---------------------------------------------
