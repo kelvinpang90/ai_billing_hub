@@ -20,6 +20,8 @@ source of truth」）。下面每一条默认值都是从这句话和 Invariant 
 
 from __future__ import annotations
 
+import logging
+
 from celery import Celery
 from celery.schedules import crontab
 
@@ -117,8 +119,26 @@ RETENTION_PURGE_SCHEDULE = crontab(minute=17, hour=20)
 RETENTION_PURGE_EXPIRES_SECONDS = 3600
 
 
+# Celery 给每个成功的任务打两行 INFO：前者 "Task … received"，后者 "Task … succeeded"。
+TASK_LIFECYCLE_LOGGERS = ("celery.worker.strategy", "celery.app.trace")
+
+
 class RedisNotConfigured(RuntimeError):
     """No broker URL configured; the worker cannot start."""
+
+
+def quiet_task_lifecycle_logs() -> None:
+    """Stop logging every received / succeeded task; failures stay at ERROR.
+
+    周期任务每小时约 1 800 次、绝大多数空转，这两行合计约 1.3 MB/小时（2026-12-18 生产实测），
+    每容器 30 MB 的轮转容量撑不到每天一次的外送：出事前的日志先被它们顶掉。
+    任务做了事由任务自己记；任务在不在跑看 `celery inspect stats` 的 `total`（docs/runbook.md）。
+
+    ⚠️ Celery 自己的重试（`self.retry`）也是 `celery.app.trace` 的 INFO。现在没有任务用它；
+    以后要用，重试原因由任务自己以 WARNING 记。
+    """
+    for name in TASK_LIFECYCLE_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def create_celery_app(settings: Settings) -> Celery:

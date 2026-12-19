@@ -5,7 +5,7 @@
 1. **任务参数只传标识符，不传值。**`event_id` / `tenant_id` / `payment_id`
    可以，密钥、token、AI prompt / response、请求体一律不行 —— 要用就在任务里
    按 id 去库里取。理由是实测的：**Celery 会把任务的 args / kwargs 写进日志**
-   （`celery.worker.strategy` 那条 "Task ... received" 就带着它们）。日志脱敏
+   （任务失败时 `celery.app.trace` 那条 ERROR 就带着它们）。日志脱敏
    按字段名兜底，而 `args` 这个键名不敏感，兜不住里面是什么。
 
 2. **任务必须幂等。**`task_acks_late` + `task_reject_on_worker_lost` 意味着
