@@ -231,7 +231,7 @@ docker compose exec celery-worker celery -A app.worker call app.tasks.fx_fetch.f
 | `BILLING_FX_SOURCE` | `my_open_data` | 来源实现：`my_open_data`（政府开放数据平台）或 `bnm`（直连 BNM） |
 | `BILLING_FX_OPEN_DATA_BASE_URL` | `https://api.data.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
 | `BILLING_FX_BNM_BASE_URL` | `https://api.bnm.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
-| `BILLING_FX_CURRENCIES` | `USD` | 自动拉取的币种：逗号分隔、大写三字母、不含 `MYR`、不为空、不重复；配错进程起不来。手工录入不限于这些币种 |
+| `BILLING_FX_CURRENCIES` | `USD` | 自动拉取的币种：逗号分隔、大写三字母、不含 `MYR`、不为空、不重复；配错进程起不来。手工录入不限于这些币种。开放数据平台限每分钟 4 次请求、拉取之间不等待，所以用 `my_open_data` 时最多配 4 个 |
 | `BILLING_FX_FETCH_TIMEOUT_SECONDS` | `10` | 一次请求的超时，必须 > 0 |
 
 两个默认根地址是 ADR-0001 派生要求登记的第二、第三个主机名例外，只限这两个地址。这几项都没有经 `docker-compose.yml` 转发，生产用的是代码里的默认值。
