@@ -500,6 +500,16 @@ alerts_problems() {
     printf '%s\n' "$1" | awk '$2 != "OK" && NF > 0'
 }
 
+# 告警维度的复核结论：第一眼 OK 的维度保留第一眼，其余的取第二眼（$1 第一眼，$2 第二眼）。
+# 第一眼没读到的维度（接口不通）也取第二眼，不白白错过一轮。
+merge_alerts() {
+    printf '%s\n--\n%s\n' "$1" "$2" | awk '
+        $0 == "--" { second = 1; next }
+        NF == 0 { next }
+        !second { if ($2 == "OK") { ok[$1] = 1; print } next }
+        !($1 in ok)'
+}
+
 # --- 巡检一轮 ----------------------------------------------------------------
 
 SERVICES_OUT="$(check_services || true)"
@@ -507,15 +517,19 @@ READYZ_OUT="$(check_readyz || true)"
 DISK_OUT="$(check_disk || true)"
 ALERTS_OUT="$(check_alerts || true)"
 
-# ⚠️ 复核一并覆盖告警维度：不是 OK 的维度同样先复核再叫人；复核时四个检查全部重跑，
-# 不能让告警维度带着第一轮的结论去 ping。
+# ⚠️ 复核一并覆盖告警维度：不是 OK 的维度同样先复核再叫人，用第二眼的结论去 ping。
+#
+# ⚠️ **只重跑第一眼就红的维度，第一眼绿的保留绿。**四个检查全部重跑、拿第二眼当结论的话，
+# 第二眼才冒出来的问题没有人复核过：2026-12-18 fx_stale 长期红着，每一轮都会走到这里，
+# 那一次第二眼落在部署换容器的几秒里，services 与 readyz 只红了一眼就发了 DOWN。
+# 代价：两眼之间才开始的真故障，晚一轮（5 分钟）才报。
 if [ -n "${SERVICES_OUT}${READYZ_OUT}${DISK_OUT}$(alerts_problems "$ALERTS_OUT")" ] && [ "$RECHECK_SECONDS" -gt 0 ]; then
     log "problems found; re-checking in ${RECHECK_SECONDS}s (a deploy in flight looks exactly like this)"
     sleep "$RECHECK_SECONDS"
-    SERVICES_OUT="$(check_services || true)"
-    READYZ_OUT="$(check_readyz || true)"
-    DISK_OUT="$(check_disk || true)"
-    ALERTS_OUT="$(check_alerts || true)"
+    [ -z "$SERVICES_OUT" ] || SERVICES_OUT="$(check_services || true)"
+    [ -z "$READYZ_OUT" ] || READYZ_OUT="$(check_readyz || true)"
+    [ -z "$DISK_OUT" ] || DISK_OUT="$(check_disk || true)"
+    ALERTS_OUT="$(merge_alerts "$ALERTS_OUT" "$(check_alerts || true)")"
 fi
 
 FAILED=0
