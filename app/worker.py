@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
-from app.core.celery_app import create_celery_app
+from app.core.celery_app import create_celery_app, quiet_task_lifecycle_logs
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
 settings = get_settings()
 # worker 的日志要和 API 同一套格式与脱敏规则，否则集中日志里两半对不上。
 configure_logging(settings.log_level)
+quiet_task_lifecycle_logs()
 
 celery_app = create_celery_app(settings)

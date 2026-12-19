@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
+import sys
+import threading
 
 import pytest
+from celery import Celery
+from celery.contrib.testing.worker import start_worker
 from celery.schedules import crontab
 
 from app.core.celery_app import (
+    TASK_LIFECYCLE_LOGGERS,
     TASK_MODULES,
     USAGE_BILLING_SWEEP_PARALLELISM,
     RedisNotConfigured,
     create_celery_app,
+    quiet_task_lifecycle_logs,
 )
 from app.core.config import Settings
 from app.tasks.ping import ping
@@ -76,6 +84,81 @@ def test_worker_does_not_hijack_our_json_logging(celery_app) -> None:
     """
     assert celery_app.conf.worker_hijack_root_logger is False
     assert celery_app.conf.worker_redirect_stdouts is False
+
+
+@pytest.fixture
+def lifecycle_levels():
+    """这两个 logger 是进程全局的：用完还原，不影响别的用例。"""
+    loggers = [logging.getLogger(name) for name in TASK_LIFECYCLE_LOGGERS]
+    before = [logger.level for logger in loggers]
+    yield
+    for logger, level in zip(loggers, before, strict=True):
+        logger.setLevel(level)
+
+
+def test_the_worker_logs_failures_but_not_every_routine_task(lifecycle_levels, caplog) -> None:
+    """⚠️ 成功的任务逐条写日志时约 1.3 MB/小时，轮转容量撑不到每天一次的外送，
+    出事前的日志先被顶掉（disk 维度因此从 2026-12-11 起几乎每轮都报）。
+
+    起一个真 worker（内存 broker）跑：压掉的只能是例行的两行，失败与任务自己的日志都要在。
+    """
+    app = Celery("lifecycle-logs", broker=MEMORY_BROKER, set_as_current=False)
+    app.conf.update(
+        task_ignore_result=True, worker_hijack_root_logger=False, worker_redirect_stdouts=False
+    )
+    own = logging.getLogger("tests.lifecycle_logs")
+
+    @app.task(name="lifecycle.ok")
+    def ok() -> None:
+        own.info("the task did something")
+
+    @app.task(name="lifecycle.broken")
+    def broken() -> None:
+        raise RuntimeError("boom")
+
+    drained = threading.Event()
+
+    @app.task(name="lifecycle.last")
+    def last() -> None:
+        drained.set()
+
+    def run_both() -> list[logging.LogRecord]:
+        caplog.clear()
+        drained.clear()
+        with start_worker(app, pool="solo", perform_ping_check=False, loglevel="INFO"):
+            ok.delay()
+            broken.delay()
+            # solo 池一个一个跑：轮到最后这个时，前两个连同它们的日志都已经完了。
+            last.delay()
+            assert drained.wait(timeout=30)
+        return [r for r in caplog.records if r.name in (*TASK_LIFECYCLE_LOGGERS, own.name)]
+
+    caplog.set_level(logging.INFO)
+    # 对照：不压时两行都在 —— Celery 换了 logger 名字，这里先红。
+    noisy = {(r.name, r.levelno) for r in run_both()}
+    assert {(name, logging.INFO) for name in TASK_LIFECYCLE_LOGGERS} <= noisy
+
+    quiet_task_lifecycle_logs()
+    records = run_both()
+    assert sorted((r.name, r.levelno) for r in records) == [
+        ("celery.app.trace", logging.ERROR),
+        (own.name, logging.INFO),
+    ]
+    failure = next(r for r in records if r.levelno == logging.ERROR)
+    assert "lifecycle.broken" in failure.getMessage() and "boom" in failure.getMessage()
+
+
+def test_the_worker_entry_point_quiets_the_routine_task_logs() -> None:
+    """上一条用例测的是函数本身；这里确认 `-A app.worker` 真的调用了它。"""
+    code = (
+        "import logging, app.worker\n"
+        "from app.core.celery_app import TASK_LIFECYCLE_LOGGERS as names\n"
+        "print(*(logging.getLogger(n).level for n in names), logging.getLogger().level)"
+    )
+    env = {**os.environ, "BILLING_REDIS_URL": MEMORY_BROKER, "BILLING_LOG_LEVEL": "INFO"}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == [str(logging.WARNING), str(logging.WARNING), str(logging.INFO)]
 
 
 def test_schedule_runs_on_utc(celery_app) -> None:

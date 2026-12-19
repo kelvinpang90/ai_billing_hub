@@ -409,7 +409,12 @@ beat 停多久都不会毁掉已持久化的工作，恢复之后会自然补上
 ### 恢复
 
 1. beat 起来后确认探针转绿（起步宽限 90 秒，要等过一个调度周期）
-2. 确认周期任务恢复：worker 日志里重新出现 `app.tasks.outbox.recover`
+2. 确认周期任务恢复：隔一分钟以上跑两次下面的命令，计数在涨（每 60 秒加 1，worker 重启后从 0 数起）。
+   worker 日志不逐条记成功的任务（见 [deployment.md](deployment.md) §7），在日志里找不到它不说明没恢复
+
+   ```bash
+   docker compose exec celery-worker celery -A app.worker inspect stats | grep outbox.recover
+   ```
 3. 盯 `PENDING` 行数回落。⚠️ 积压不会一口气全放出去：`beat_schedule` 的
    `expires` 比周期略短，攒下的重复触发会被丢弃 —— 这是设计，不是丢任务
 4. 如果积压里有已经进 `FAILED` 的死信，那是**另一件事**，按投递失败单独处理
@@ -471,9 +476,11 @@ API 一切正常 —— 唯一的现象是投递、计费、对账**慢慢滞后
    ```bash
    docker compose logs --since 30m celery-worker | tail -200
    docker compose exec celery-worker celery -A app.worker inspect active
+   docker compose exec celery-worker celery -A app.worker inspect stats | grep -E '"(app|ai_api)\.'
    ```
 
-   同一个任务 id 一直出现在 `active` 里、日志长时间没有新的 `succeeded`，就是卡住了
+   同一个任务 id 一直出现在 `active` 里，隔一分钟再跑一次 `stats`、各任务的累计数都不涨，就是卡住了。
+   ⚠️ worker 日志不逐条记成功的任务（见 [deployment.md](deployment.md) §7），日志安静不等于卡住
 2. 确认 Beat 没有重复调度：`docker compose ps celery-beat` 只有**一个**在跑；日志里同一个周期任务
    每个周期只派发一次。两个 beat 会让同一批周期任务进队列两次（见「celery-beat 停止调度」）
 3. 再读一次长度，看是在涨还是在落：
