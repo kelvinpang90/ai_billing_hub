@@ -285,20 +285,18 @@ def test_the_ai_usage_delivery_task_is_registered_and_expires_before_its_next_sw
     assert "ai_api.deliver_due" in celery_app.tasks
 
 
-def test_the_fx_fetch_runs_three_times_a_kuala_lumpur_afternoon(celery_app) -> None:
-    """设计闸门 #183 v3 §2：`crontab(minute=30, hour="4,6,9")`，expires 3600 秒。
+def test_the_fx_fetch_runs_once_a_day_after_the_dataset_is_updated(celery_app) -> None:
+    """设计闸门 #908 v1 §2「调度」：`crontab(minute=30, hour=9)`，expires 3600 秒。
 
-    Celery 的时区是 UTC，所以是吉隆坡（固定 UTC+8）12:30 / 14:30 / 17:30。中午场的公布时刻
-    没有公开的保证（2026-09-30 实测 12:11），一天只拉一次时，公布晚于 12:30 的那天拿不到草稿，
-    要等五天后 `fx_stale` 才发现。
+    Celery 的时区是 UTC，所以是吉隆坡（固定 UTC+8）17:30。数据集当天的报价下午才更新
+    （2026-12-18 实测 15:40），定得早会拿到前一天的。
     """
     entry = celery_app.conf.beat_schedule["fx-fetch"]
 
     assert entry["task"] == "app.tasks.fx_fetch.fetch"
-    assert entry["schedule"] == crontab(minute=30, hour="4,6,9")
+    assert entry["schedule"] == crontab(minute=30, hour=9)
     assert entry["schedule"].minute == {30}
-    assert entry["schedule"].hour == {4, 6, 9}
-    assert sorted((hour + 8) % 24 for hour in entry["schedule"].hour) == [12, 14, 17]
+    assert entry["schedule"].hour == {9}
     assert entry["options"] == {"expires": 3600}
 
 

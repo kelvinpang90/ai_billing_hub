@@ -1,22 +1,22 @@
-"""Daily BNM fetch: quotes become drafts, every fetch leaves an attempt (AIH-TASK-040).
+"""Daily FX fetch: quotes become drafts, every fetch leaves an attempt (AIH-TASK-040).
 
-设计闸门 #183 v3 §2「BNM 适配器」、`fx_fetch_attempts`、§4；spec §17.1；ADR-0005。
-Beat 每天 UTC 04:30 / 06:30 / 09:30（= 吉隆坡 12:30 / 14:30 / 17:30）跑一次 `fetch`，
+设计闸门 #183 v3 §2「BNM 适配器」、`fx_fetch_attempts`、§4，#908 v1 §2 PR A；spec §17.1；
+ADR-0005。Beat 每天 UTC 09:30（= 吉隆坡 17:30）跑一次 `fetch`，
 也可以手工再触发（参数相同，任务幂等）：
 
     D = 吉隆坡今天的日期（UTC + 8 小时后取日期）
     对每个配置币种：source.fetch(currency, D)        ← 事务外
-      → 有报价：一个事务里 INSERT 草稿 + 拉取记录 NEW_DRAFT；
+      → 有报价（报价日 ≤ D，周末、假日更早）：一个事务里 INSERT 草稿 + 拉取记录 NEW_DRAFT；
                 该报价日已有 BNM 版本 → 只写拉取记录 NO_NEW_QUOTE
                 （报价变了：error_code = QUOTE_CHANGED）
-      → BNM 答「无记录」：拉取记录 NO_QUOTE_FOR_DATE，不写草稿
+      → 来源答「无记录」（只有直连 BNM 会）：拉取记录 NO_QUOTE_FOR_DATE，不写草稿
       → 失败：拉取记录 FAILED + 错误码，不写草稿
 
 ⚠️ **自动拉取绝不发布**（§17.1、ADR-0005 §3）：这里只写 `DRAFT`，发布只有管理员能做
 （app/services/fx_rates.py）。BNM 草稿**不写审计**：拉取记录就是它的来源证明，
 操作者是系统。
 
-⚠️ **出站调用在事务外**：BNM 的往返（最长一个超时）不占数据库连接与锁。
+⚠️ **出站调用在事务外**：来源的往返（最长一个超时）不占数据库连接与锁。
 草稿与拉取记录同一事务（INV-13）：要么都在、要么都不在。
 
 ⚠️ **每个币种各自一次拉取、各自一个事务**：一个币种写库失败只记日志、继续其余币种；
@@ -66,7 +66,7 @@ from app.services.fx_rates import Clock
 
 logger = logging.getLogger(__name__)
 
-# 同一报价日 BNM 返回了不同的价（BNM 更正）：已有版本不变，
+# 同一报价日来源返回了不同的价（更正）：已有版本不变，
 # 拉取记录带上这个错误码（设计 §4「相同 ID、不同载荷」）。
 QUOTE_CHANGED: Final = "QUOTE_CHANGED"
 
@@ -177,7 +177,7 @@ def _no_new_quote(
     )
     if changed:
         logger.warning(
-            "BNM returned a different rate for a quote date that already has a version",
+            "The FX source returned a different rate for a quote date that already has a version",
             extra={"base_currency": currency, "quote_date": quote.quote_date.isoformat()},
         )
     return FxFetchOutcome.NO_NEW_QUOTE
@@ -341,7 +341,7 @@ def fetch_all(
 
 @shared_task(name="app.tasks.fx_fetch.fetch")
 def fetch() -> dict[str, str]:
-    """Beat entry point (three times a day). Safe to run again by hand: it is idempotent."""
+    """Beat entry point (once a day). Safe to run again by hand: it is idempotent."""
     settings = get_settings()
     return fetch_all(_session_factory(), build_fx_source(settings), settings.fx_currency_codes)
 

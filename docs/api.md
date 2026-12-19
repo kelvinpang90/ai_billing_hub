@@ -3190,7 +3190,7 @@ AIH-TASK-039，接口层是 AIH-TASK-041（本节）。规则全文（时间线�
 [currency-and-fx.md](currency-and-fx.md)。
 
 一个**汇率版本**是某个外币（`base_currency`）对 MYR 的一版汇率：`rate` = **1 单位 `base_currency` 等于多少 MYR**。
-来源是 BNM 自动拉取（每天三次，只写草稿）或管理员手工录入。状态 `DRAFT → PUBLISHED → RETIRED`，草稿也可以
+来源是 BNM 中间价的自动拉取（每天一次，只写草稿）或管理员手工录入。状态 `DRAFT → PUBLISHED → RETIRED`，草稿也可以
 `DISCARDED`。已发布的版本在 `[effective_from, effective_to)` 内生效，同一币种的区间互不重叠、只在末尾追加；
 **汇率从发布时刻起生效，不从报价日起算**。自动拉取绝不发布：发布只经这里，由管理员手工做。**不含**用汇率算钱、
 内部告警接口与前端。
@@ -3266,7 +3266,7 @@ AIH-TASK-039，接口层是 AIH-TASK-041（本节）。规则全文（时间线�
 | `rate` | 精确的十进制字符串，去掉末尾的 0（`"4.083"`，不是 `"4.0830000000"`），从不是 JSON 数字 |
 | `quote_currency` | 永远是 `MYR` |
 | `source` | `BNM`（自动拉取）或 `MANUAL`（手工录入） |
-| `source_reference` | BNM：`bnm:exchange-rate:<币种>:<报价日>:session=1200:middle_rate:unit=<n>`；手工：录入者写的出处 |
+| `source_reference` | BNM：`data.gov.my:exchangerates_daily_1200:<币种>:<报价日>:middle`，直连 BNM 时是 `bnm:exchange-rate:<币种>:<报价日>:session=1200:middle_rate:unit=<n>`；手工：录入者写的出处 |
 | `source_quote_date` | BNM 的报价日（吉隆坡日期）；手工录入为 `null` |
 | `observed_at` | BNM：报价日 12:00 吉隆坡（= 04:00 UTC）；手工：录入者给出的时刻 |
 | `status` | `DRAFT` / `PUBLISHED` / `RETIRED` / `DISCARDED` |

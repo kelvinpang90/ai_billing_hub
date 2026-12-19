@@ -1276,7 +1276,7 @@ app/services/alerts.py（维度注册表）→ GET /internal/alerts（纯文本�
 
 | 维度 | 何时 P2 | Healthchecks 检查 | `.env` 键 | runbook |
 | --- | --- | --- | --- | --- |
-| `fx_fetch`（2026-11-21 起是 `fx_stale` 一行的成员，没有自己的检查） | 某个配置币种最近 72 小时内**没有任何**成功的拉取记录（`NEW_DRAFT` / `NO_NEW_QUOTE` / `NO_QUOTE_FOR_DATE`），且至少一条 `FAILED`（= 连续 3 天拉取失败）。周末、假期 BNM 答「无记录」算成功，不误报 | 随 `ai_billing_hub fx_stale` 推 | — | [FX 拉取失败](runbook.md) |
+| `fx_fetch`（2026-11-21 起是 `fx_stale` 一行的成员，没有自己的检查） | 某个配置币种最近 72 小时内**没有任何**成功的拉取记录（`NEW_DRAFT` / `NO_NEW_QUOTE` / `NO_QUOTE_FOR_DATE`），且至少一条 `FAILED`（= 连续 3 天拉取失败）。周末、假期拿到上一个交易日的报价，算成功，不误报 | 随 `ai_billing_hub fx_stale` 推 | — | [FX 拉取失败](runbook.md) |
 | `fx_stale`（合并行，成员 `fx_fetch`、`fx_stale`；级别取两者最严重的） | 某个配置币种**当前生效**的版本，报价日距今超过 **5 个日历日**（吉隆坡日期相减；Kelvin 2026-09-29 定，见 ADR-0005 收口条件）；或根本没有生效的版本 | `ai_billing_hub fx_stale` | `BILLING_HEALTHCHECK_ALERT_FX_STALE_URL` | [FX 汇率过期或没有生效的汇率](runbook.md) |
 
 行格式与接口细节见 [api.md](api.md)「内部告警接口」。地址规则是通用的：维度 `<名字>` 用
@@ -1343,12 +1343,11 @@ app/services/alerts.py（维度注册表）→ GET /internal/alerts（纯文本�
    用量从 8 个变成 10 个（免费档上限 20；T-E +1、T-H 计划 +5 之后是 16 个）。地址同样是凭据，
    `config_snapshot.sh` 按键名模式自查，会自动覆盖这两个新键。
 
-3. **在 worker 容器里手工触发一次拉取**，确认生产 worker 能经 HTTPS 访问 BNM（设计 §10 假设 3）：
+3. **在 worker 容器里手工触发一次拉取**，确认生产 worker 能经 HTTPS 访问汇率来源：
    ```bash
    docker compose exec celery-worker python -c "from app.tasks.fx_fetch import fetch; print(fetch())"
    ```
-   `NEW_DRAFT` / `NO_NEW_QUOTE` 是取到了；周末、公众假期或吉隆坡 12:30 之前答「无记录」（`NO_QUOTE_FOR_DATE`）
-   **也算可达**；`FAILED`（`NETWORK` / `TIMEOUT`）才是不可达 —— 按 runbook「FX 拉取失败」查出站网络。
+   `NEW_DRAFT` / `NO_NEW_QUOTE` 是取到了；`FAILED` 没取到 —— 按 runbook「FX 拉取失败」看错误码。
    细节见 [currency-and-fx.md](currency-and-fx.md)「在 worker 容器里手工触发」。
 
 4. **管理员发布第一个汇率版本**（管理端接口，[api.md](api.md)「管理端汇率」；前端页面归 AIH-TASK-036）：

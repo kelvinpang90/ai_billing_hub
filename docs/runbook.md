@@ -1055,18 +1055,18 @@ TOTP 密文、生成的验证码与验证器 App 一致、错误的密钥被拒�
 
 | 信号 | 说明 |
 | --- | --- |
-| Telegram：`ai_billing_hub fx_stale` 变 DOWN，正文 `P2 fx_stale: fx_fetch P2: USD no successful fetch in 72 hours (<n> failed) \| fx_stale <级别>: …` | **主信号**（2026-11-21 起 `fx_fetch` 与 `fx_stale` 并成一行、共用 `ai_billing_hub fx_stale` 一个检查；正文按成员列出 `fx_fetch <级别>: … \| fx_stale <级别>: …`，看是哪个成员不是 OK，见 [deployment.md](deployment.md) §8.4「2026-11-21 合并维度」）。判据：某个配置币种最近 72 小时没有任何成功的拉取（`NEW_DRAFT` / `NO_NEW_QUOTE` / `NO_QUOTE_FOR_DATE`），且至少一条 `FAILED` —— 即连续 3 天、9 次拉取全部失败 |
+| Telegram：`ai_billing_hub fx_stale` 变 DOWN，正文 `P2 fx_stale: fx_fetch P2: USD no successful fetch in 72 hours (<n> failed) \| fx_stale <级别>: …` | **主信号**（2026-11-21 起 `fx_fetch` 与 `fx_stale` 并成一行、共用 `ai_billing_hub fx_stale` 一个检查；正文按成员列出 `fx_fetch <级别>: … \| fx_stale <级别>: …`，看是哪个成员不是 OK，见 [deployment.md](deployment.md) §8.4「2026-11-21 合并维度」）。判据：某个配置币种最近 72 小时没有任何成功的拉取（`NEW_DRAFT` / `NO_NEW_QUOTE` / `NO_QUOTE_FOR_DATE`），且至少一条 `FAILED` —— 即连续 3 天、每天一次的拉取全部失败 |
 | `GET /api/v1/admin/fx-rates/fetch-attempts?outcome=FAILED` | 每次失败一行，`error_code` 说明原因 |
 | worker 日志 | 某个币种写库失败时的 ERROR（那一次不留拉取记录，任务以失败结束） |
 
-⚠️ **周末、公众假期不会触发它**：BNM 那几天答「无记录」，记为 `NO_QUOTE_FOR_DATE`，算成功。
+⚠️ **周末、公众假期不会触发它**：那几天拿到的是上一个交易日的报价，记为 `NO_NEW_QUOTE`，算成功。
 72 小时里**一条记录都没有**（Beat 停了、worker 没起）也**不是**这条告警 —— 那由 `fx_stale` 与「celery-beat 停止调度」兜住。
 
 ### 影响什么
 
 | 仍然正常 | 受影响 |
 | --- | --- |
-| 计费：已发布的版本照旧生效，`resolve_fx_rate` 只读库、**热路径从不调 BNM**（ADR-0005 第 6 条） | 没有新草稿：管理员没有新的 BNM 价可发布 |
+| 计费：已发布的版本照旧生效，`resolve_fx_rate` 只读库、**热路径从不调 BNM**（ADR-0005 第 6 条） | 没有新草稿：管理员没有新的报价可发布 |
 | 管理员手工录入、发布、退役 | 时间一长，`fx_stale` 会接着响（当前版本报价日超过 5 个日历日） |
 
 **没有数据丢失，也没有计费失败。**拉取失败只影响草稿与告警。
@@ -1077,14 +1077,14 @@ TOTP 密文、生成的验证码与验证器 App 一致、错误的密钥被拒�
 
    | `error_code` | 多半是 |
    | --- | --- |
-   | `NETWORK` / `TIMEOUT` | worker 出不去或 BNM 不可达。在 worker 容器里试一次出站 HTTPS（SMTP 也走出站，可对比） |
-   | `HTTP_5xx` / `HTTP_429` | BNM 自己的问题，等它恢复 |
-   | `HTTP_403` | BNM 前面的防护拒绝了这台服务器的请求（2026-12-18 实测：同一请求从别的网络是 200，从生产主机与容器里都是拦截页）。**不要伪装浏览器标识或走代理去绕**：联系 BNM 放行，恢复之前按第 3 步手工录入 |
-   | `HTTP_404` | 404 但不是「无记录」那个响应体：BNM 改了路径 |
-   | `BAD_PAYLOAD` | BNM 改了响应形状（设计 §10 假设 2）—— 要改适配器，开任务 |
+   | `NETWORK` / `TIMEOUT` | worker 出不去或来源不可达。在 worker 容器里试一次出站 HTTPS（SMTP 也走出站，可对比） |
+   | `HTTP_5xx` / `HTTP_429` | 来源自己的问题，等它恢复（开放数据平台限每分钟 4 次，手工连着触发会 429） |
+   | `HTTP_403` | 来源的防护拒绝了这台服务器的请求（直连 BNM 就是这样：2026-12-18 实测从别的网络是 200，从生产主机与容器里都是拦截页，所以默认来源换成了政府开放数据平台）。**不要伪装浏览器标识或走代理去绕**：联系对方放行，恢复之前按第 3 步手工录入 |
+   | `HTTP_301` / `HTTP_404` | 来源改了路径或数据集名（直连 BNM 时是 404 但不是「无记录」那个响应体） |
+   | `BAD_PAYLOAD` | 来源改了响应形状（要改适配器，开任务），或币种配错：平台对不存在的币种答 200、只是没有那个键 |
    | `UNIT_NOT_EXACT` | `middle_rate / unit` 超过 10 位小数，同上 |
 
-2. 手工触发一次确认现状（幂等，拉的永远是吉隆坡当天）：
+2. 手工触发一次确认现状（幂等，拉的是截至吉隆坡当天的最新一条）：
    ```bash
    docker compose exec celery-worker python -c "from app.tasks.fx_fetch import fetch; print(fetch())"
    ```
@@ -1093,7 +1093,7 @@ TOTP 密文、生成的验证码与验证器 App 一致、错误的密钥被拒�
 
 ### 恢复
 
-1. 下一次 Beat（吉隆坡 12:30 / 14:30 / 17:30）或手工触发出现成功记录，`fx_fetch` 下一轮巡检转绿
+1. 下一次 Beat（吉隆坡 17:30）或手工触发出现成功记录，`fx_fetch` 下一轮巡检转绿
 2. 拿到 `NEW_DRAFT` 后，管理员核对并发布（见下面「过期」一节的发布步骤）
 3. 适配器要改（`BAD_PAYLOAD` / `UNIT_NOT_EXACT`）：开任务改 `app/core/fx_source.py`，不改设计语义；在那之前靠手工录入
 
@@ -1120,9 +1120,8 @@ TOTP 密文、生成的验证码与验证器 App 一致、错误的密钥被拒�
 三种常见原因：
 
 1. **忘了发布** —— 拉取一直成功（`fx_fetch` 是绿的），草稿堆着没人发布。最常见
-2. **BNM 持续「无记录」** —— 拉取记录全是 `NO_QUOTE_FOR_DATE`：长假（周末 + 两三天公众假期在 5 天内，偶尔会超）；
-   或者**币种配错**（BNM 对不存在的币种代码也答「无记录」，所以不会触发 `fx_fetch`）—— 后者的表现是 `no rate in effect`
-   且从来没有过该币种的 BNM 草稿，查 `BILLING_FX_CURRENCIES`
+2. **来源没有更新的报价** —— 拉取记录全是同一个 `quote_date` 的 `NO_NEW_QUOTE`：长假（偶尔会超过 5 天），
+   或者数据集停更了
 3. **拉取一直失败** —— 那 `fx_fetch` 应当先响过，按上一节处理
 
 ### 影响什么
@@ -3800,7 +3799,7 @@ secret 读**同一份**文件（容器内 `/run/secrets/billing_monitor_token`�
    `BILLING_MONITOR_TOKEN_HOST_FILE=<部署目录>/secrets/monitor.token`
 2. Healthchecks 新建 `ai_billing_hub fx_stale` 一个检查（Simple，5 分钟，宽限 15 分钟，Telegram），
    Ping URL 写进 `.env` 的 `BILLING_HEALTHCHECK_ALERT_FX_STALE_URL`（2026-11-21 之前 `fx_fetch` 还有自己的检查）
-3. 在 worker 容器里手工触发一次拉取，确认 BNM 可达（「无记录」也算可达）：
+3. 在 worker 容器里手工触发一次拉取，确认汇率来源可达（`NEW_DRAFT` / `NO_NEW_QUOTE` 是取到了）：
    `docker compose exec celery-worker python -c "from app.tasks.fx_fetch import fetch; print(fetch())"`
 4. 管理员发布第一个汇率版本（见上面「FX 汇率：过期，或没有生效的汇率」的「立刻做什么」）
 

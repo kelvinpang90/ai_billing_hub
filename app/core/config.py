@@ -3,9 +3,9 @@
 所有配置只有这一个入口。仓库是公开的，默认值里**不许**出现任何真实主机名、
 凭据或密钥 —— 需要密钥的配置项在用到它的那个任务里加，并走 Docker secrets
 文件注入（ADR-0004），不走环境变量。
-唯一的例外是 `fx_bnm_base_url` 的默认值：BNM 公开汇率接口的根地址，是 ADR-0001
-派生要求里登记的第二个主机名例外（第三方公开服务，不暴露本系统的部署信息）；
-只限这一项，不因此允许别的默认值写主机名。
+例外只有 `fx_bnm_base_url` 与 `fx_open_data_base_url` 的默认值：两个公开汇率接口的根地址，
+是 ADR-0001 派生要求里登记的第二、第三个主机名例外（第三方公开服务，不暴露本系统的部署
+信息）；只限这两项，不因此允许别的默认值写主机名。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["local", "production"]
-FxSourceName = Literal["bnm"]
+FxSourceName = Literal["my_open_data", "bnm"]
 # 与 app/services/retention_purge.py 的 `Mode` 同一组取值（那里再挡一道认不出的值）。
 RetentionMode = Literal["off", "count", "delete"]
 
@@ -171,8 +171,8 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str = "INFO"
 
-    # 空串 = 未配置。默认值里**不许**出现任何真实主机名或凭据（仓库是公开的；唯一的
-    # 登记例外是下面 `fx_bnm_base_url` 的 BNM 公开地址，见 ADR-0001），
+    # 空串 = 未配置。默认值里**不许**出现任何真实主机名或凭据（仓库是公开的；登记过的
+    # 例外只有下面两个公开汇率接口的地址，见 ADR-0001），
     # 所以这里不能给一个「看起来能用」的默认连接串。未配置时 `/readyz` 会明确
     # 报 DATABASE_NOT_CONFIGURED，而不是拿着假地址去连然后超时。
     database_url: str = ""
@@ -368,10 +368,14 @@ class Settings(BaseSettings):
     # 合法的满长元素都装不下。
     ingest_batch_max_bytes: int = Field(default=1_048_576, ge=16 * 1024)
 
-    # --- FX 汇率：BNM 拉取（AIH-TASK-040，设计闸门 #183 v3 §2「BNM 适配器」） -------------
+    # --- FX 汇率拉取（设计闸门 #908 v1 §2 PR A；#183 v3 §2「BNM 适配器」） -----------------
 
-    # 来源实现由 app/core/fx_source.py 的 `build_fx_source` 按它决定。V1 只有 BNM。
-    fx_source: FxSourceName = "bnm"
+    # 来源实现由 app/core/fx_source.py 的 `build_fx_source` 按它决定。默认走政府开放数据平台
+    # 转载的 BNM 中间价；`bnm` 直连 BNM，生产服务器访问它是 403，等对方放行才用得上。
+    fx_source: FxSourceName = "my_open_data"
+    # 政府开放数据平台接口的根地址，只接受 HTTPS。⚠️ 真实主机名：ADR-0001 派生要求登记的
+    # 第三个例外，只限这一项。
+    fx_open_data_base_url: str = "https://api.data.gov.my"
     # BNM 公开接口的根地址，只接受 HTTPS。⚠️ 默认值里写了真实主机名：这是 ADR-0001 派生要求
     # 登记的第二个例外（BNM 公开汇率接口，ADR-0005 选定的来源），只限这一项；其余默认值仍然
     # **不许**出现任何真实主机名。
@@ -586,7 +590,7 @@ class Settings(BaseSettings):
     def _ai_ingest_base_url_is_http(cls, value: str) -> str:
         return require_http_base_url(value)
 
-    @field_validator("fx_bnm_base_url")
+    @field_validator("fx_bnm_base_url", "fx_open_data_base_url")
     @classmethod
     def _fx_base_url_is_https(cls, value: str) -> str:
         return require_https_base_url(value)
