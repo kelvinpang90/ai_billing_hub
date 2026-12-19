@@ -17,7 +17,8 @@ outbox 积压，设计闸门 #181 v2 §2「告警维度」，AIH-TASK-032）往�
 内，有范围内已处理事件的供应商仍没有当前对账记录 P2；同样不加维度。
 2026-11-21（Kelvin 定，给别的项目腾 3 个 Healthchecks 位置）五个维度并成两行：
 `fx_fetch` 并进 `fx_stale`，`usage_fx_rate_error`、`usage_model_unknown` 并进
-`usage_pricing_error`，见「合并维度」。
+`usage_pricing_error`，见「合并维度」。`fx_unpublished`（设计闸门 #908 v1）同样只是 `fx_stale`
+那一行的成员，不加检查。
 
 ⚠️ **维度查询全是普通读，不拿 `fx_rate_locks`**（设计 v3）：告警只是提示，
 不参与计费，不应让发布等它。整次请求一个只读事务，从不提交。
@@ -54,6 +55,8 @@ from app.models.fx_rates import (
     QUOTE_CURRENCY,
     FxFetchAttempt,
     FxFetchOutcome,
+    FxRateSourceType,
+    FxRateStatus,
     FxRateVersion,
 )
 from app.models.integration import ProjectStatusDelivery, ProjectWebhookSecret, WebhookSecretStatus
@@ -78,6 +81,7 @@ from app.repositories.usage_events import count_conflicts_since
 # 测试 monkeypatch 那个模块上的常量才生效。
 from app.services import provider_cost_reconciliation as provider_costs
 from app.services.auth import utc_now
+from app.services.fx_rates import quote_date_of
 from app.services.statements import (
     StatementPeriod,
     due_periods,
@@ -96,6 +100,9 @@ FX_FETCH_WINDOW: Final = dt.timedelta(hours=72)
 # `fx_stale`：报价日距今（吉隆坡日期相减）**超过** 5 个日历日。
 # Kelvin 2026-09-29 选定（设计 §10 第 2 条）。
 FX_STALE_DAYS: Final = 5
+# `fx_unpublished`：比现行版本新的草稿留了这么久还没发布。盖住写草稿与自动发布两个事务之间的
+# 正常间隔（设计闸门 #908 v1 §2「告警」）。
+FX_UNPUBLISHED_GRACE: Final = dt.timedelta(minutes=10)
 # `usage_event_conflicts`：最近 24 小时里有任何一条幂等冲突即 P2
 # （设计闸门 #176 v8 §2「告警」；spec §23 要求的数据完整性告警）。
 CONFLICT_WINDOW: Final = dt.timedelta(hours=24)
@@ -278,13 +285,6 @@ def _in_effect(session: Session, currency: str, moment: dt.datetime) -> FxRateVe
     return session.execute(statement).scalar_one_or_none()
 
 
-def quote_date_of(version: FxRateVersion) -> dt.date:
-    """BNM: the quote date; manual entry: the Kuala Lumpur date of `observed_at`."""
-    if version.source_quote_date is not None:
-        return version.source_quote_date
-    return kuala_lumpur_date(version.observed_at)
-
-
 def _fx_stale_currency(session: Session, currency: str, now: dt.datetime) -> _CurrencyResult:
     version = _in_effect(session, currency, now)
     if version is None:
@@ -299,6 +299,34 @@ def _fx_stale_currency(session: Session, currency: str, now: dt.datetime) -> _Cu
 def fx_stale(session: Session, context: AlertContext) -> AlertResult:
     """P2 when the rate in effect was quoted over 5 calendar days ago, or there is none."""
     results = [_fx_stale_currency(session, code, context.now) for code in context.currencies]
+    return _combine(results)
+
+
+# --- fx_unpublished（设计闸门 #908 v1 §2「告警」） ------------------------------------------
+
+
+def _fx_unpublished_currency(session: Session, currency: str, now: dt.datetime) -> _CurrencyResult:
+    version = _in_effect(session, currency, now)
+    if version is None:
+        # 没有生效的版本由 `fx_stale` 报。
+        return _CurrencyResult(AlertLevel.OK, f"{currency} no rate in effect")
+    statement = select(func.max(FxRateVersion.source_quote_date)).where(
+        FxRateVersion.base_currency == currency,
+        FxRateVersion.quote_currency == QUOTE_CURRENCY,
+        FxRateVersion.source == FxRateSourceType.BNM,
+        FxRateVersion.status == FxRateStatus.DRAFT,
+        FxRateVersion.source_quote_date > quote_date_of(version),
+        FxRateVersion.created_at <= now - FX_UNPUBLISHED_GRACE,
+    )
+    waiting = session.execute(statement).scalar_one()
+    if waiting is None:
+        return _CurrencyResult(AlertLevel.OK, f"{currency} none waiting")
+    return _CurrencyResult(AlertLevel.P2, f"{currency} quote {waiting.isoformat()} not published")
+
+
+def fx_unpublished(session: Session, context: AlertContext) -> AlertResult:
+    """P2 when a quote newer than the rate in effect is still a draft: it needs a person."""
+    results = [_fx_unpublished_currency(session, code, context.now) for code in context.currencies]
     return _combine(results)
 
 
@@ -1024,6 +1052,7 @@ _MEMBER_SEPARATOR: Final = " | "
 FX_MEMBERS: Final[tuple[Dimension, ...]] = (
     Dimension("fx_fetch", fx_fetch),
     Dimension("fx_stale", fx_stale),
+    Dimension("fx_unpublished", fx_unpublished),
 )
 # AIH-TASK-032（设计闸门 #181 v2 §2「告警维度」）的三个错误状态，按设计表的顺序。
 USAGE_UNPRICED_MEMBERS: Final[tuple[Dimension, ...]] = (
@@ -1042,7 +1071,7 @@ def _merge(session: Session, context: AlertContext, members: Sequence[Dimension]
 
 
 def fx_rates(session: Session, context: AlertContext) -> AlertResult:
-    """`fx_fetch` and `fx_stale` in one line."""
+    """`fx_fetch`, `fx_stale` and `fx_unpublished` in one line."""
     return _merge(session, context, FX_MEMBERS)
 
 

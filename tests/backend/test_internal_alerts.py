@@ -259,7 +259,8 @@ def usage_event_conflicts(factory: sessionmaker[Session], now: dt.datetime = NOW
 
 # The endpoint's body on an empty database at NOW, one line per registered dimension.
 EMPTY_DATABASE_LINES = (
-    "fx_stale P2 fx_fetch OK: USD no fetch in 72 hours | fx_stale P2: USD no rate in effect\n"
+    "fx_stale P2 fx_fetch OK: USD no fetch in 72 hours | fx_stale P2: USD no rate in effect"
+    " | fx_unpublished OK: USD no rate in effect\n"
     "usage_event_conflicts OK no conflicts in 24 hours\n"
     "usage_pricing_error OK usage_pricing_error OK: no PRICING_ERROR events"
     " | usage_fx_rate_error OK: no FX_RATE_ERROR events"
@@ -520,6 +521,7 @@ def test_the_merged_dimensions_keep_a_member_name_and_their_members(
     assert [(m.name, m.check) for m in alerts.FX_MEMBERS] == [
         ("fx_fetch", alerts.fx_fetch),
         ("fx_stale", alerts.fx_stale),
+        ("fx_unpublished", alerts.fx_unpublished),
     ]
     assert [(m.name, m.check) for m in alerts.USAGE_UNPRICED_MEMBERS] == [
         ("usage_pricing_error", alerts.usage_pricing_error),
@@ -541,7 +543,8 @@ def test_fx_rates_is_p2_when_only_the_fetch_fails(factory: sessionmaker[Session]
     assert result == AlertResult(
         P2,
         "fx_fetch P2: USD no successful fetch in 72 hours (3 failed)"
-        " | fx_stale OK: USD quoted 2026-09-30 (1 calendar day)",
+        " | fx_stale OK: USD quoted 2026-09-30 (1 calendar day)"
+        " | fx_unpublished OK: USD none waiting",
     )
 
 
@@ -605,6 +608,87 @@ def test_fx_fetch_summarises_every_currency_in_one_line(
     assert fx_fetch(factory, now=later, currencies=both) == AlertResult(
         P2, "EUR no successful fetch in 72 hours (1 failed)"
     )
+
+
+# --- fx_unpublished（设计闸门 #908 v1 §7） ------------------------------------------------
+
+
+def draft_bnm(
+    factory: sessionmaker[Session],
+    quote_date: dt.date,
+    *,
+    created_at: dt.datetime = NOW - HOUR,
+    currency: str = "USD",
+) -> str:
+    rate = Decimal(FICTIONAL_RATE)
+    reference = bnm_reference(currency, quote_date, 1)
+    quote = FxQuote(quote_date, rate, 1, divide_exactly(rate, 1), reference)
+    with factory() as session:
+        draft = session.get(FxRateVersion, insert_bnm_draft(session, currency, quote, created_at))
+        assert draft is not None
+        public_id = draft.public_id
+        session.commit()
+    return public_id
+
+
+def fx_unpublished(
+    factory: sessionmaker[Session], currencies: tuple[str, ...] = ("USD",)
+) -> AlertResult:
+    with factory() as session:
+        return alerts.fx_unpublished(session, AlertContext(now=NOW, currencies=currencies))
+
+
+@pytest.mark.parametrize(
+    "age, level",
+    [(dt.timedelta(minutes=10) - SECOND, OK), (dt.timedelta(minutes=10), P2)],
+    ids=["9m59s", "10m"],
+)
+def test_fx_unpublished_waits_ten_minutes(
+    factory: sessionmaker[Session], age: dt.timedelta, level: AlertLevel
+) -> None:
+    publish_bnm(factory, dt.date(2026, 9, 29))
+    draft_bnm(factory, dt.date(2026, 9, 30), created_at=NOW - age)
+
+    summary = "USD none waiting" if level is OK else "USD quote 2026-09-30 not published"
+    assert fx_unpublished(factory) == AlertResult(level, summary)
+
+
+def test_fx_unpublished_ignores_older_and_discarded_drafts(
+    factory: sessionmaker[Session],
+) -> None:
+    publish_bnm(factory, dt.date(2026, 9, 29))
+    draft_bnm(factory, dt.date(2026, 9, 28))
+    discarded = draft_bnm(factory, dt.date(2026, 9, 30))
+    fx_rates.discard_draft(
+        factory, actor=make_admin(factory), fx_rate_id=discarded, context=CONTEXT
+    )
+    assert fx_unpublished(factory) == AlertResult(OK, "USD none waiting")
+
+
+def test_fx_unpublished_names_the_latest_quote_of_each_currency(
+    factory: sessionmaker[Session],
+) -> None:
+    publish_bnm(factory, dt.date(2026, 9, 29))
+    draft_bnm(factory, dt.date(2026, 9, 30))
+    draft_bnm(factory, dt.date(2026, 10, 1))
+    # EUR 没有生效的版本：由 `fx_stale` 报，这里不重复。
+    draft_bnm(factory, dt.date(2026, 10, 1), currency="EUR")
+
+    assert fx_unpublished(factory, ("USD", "EUR")) == AlertResult(
+        P2, "USD quote 2026-10-01 not published"
+    )
+    assert fx_unpublished(factory, ("EUR",)) == AlertResult(OK, "EUR no rate in effect")
+
+
+def test_fx_unpublished_compares_a_manual_version_by_its_observed_date(
+    factory: sessionmaker[Session],
+) -> None:
+    """手工版本的报价日是 `observed_at` 的吉隆坡日期，与自动发布用的是同一口径。"""
+    publish_manual(factory, dt.datetime(2026, 9, 29, 16, 0, 0))
+    draft_bnm(factory, dt.date(2026, 9, 30))
+    assert fx_unpublished(factory).level is OK
+    draft_bnm(factory, dt.date(2026, 10, 1))
+    assert fx_unpublished(factory).level is P2
 
 
 # --- fx_stale -----------------------------------------------------------------------

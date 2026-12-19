@@ -902,7 +902,7 @@ DELETE 也会被拒。迁移前已有的审计行不受影响（触发器不读�
 | `effective_to` | DATETIME | 可空；`NULL` = 仍生效（或尚未发布） |
 | `open_slot` | INT，STORED 生成列 | `CASE WHEN status = 'PUBLISHED' AND effective_to IS NULL THEN 1 END`：未截断的已发布版本为 1，**其余一律为 `NULL`**（不是 0，否则第二条非开放行就撞唯一索引）；只读 |
 | `created_by` | BIGINT | 可空（BNM 拉取为空，系统）；外键 → `users(id)` `RESTRICT`（`fk_fx_rate_versions_created_by`） |
-| `approved_by` | BIGINT | 可空；发布人；外键 → `users(id)` `RESTRICT`（`fk_fx_rate_versions_approved_by`） |
+| `approved_by` | BIGINT | 可空；发布人，系统自动发布的为空；外键 → `users(id)` `RESTRICT`（`fk_fx_rate_versions_approved_by`） |
 | `approved_at` | DATETIME | 可空；发布时刻 |
 | `created_at` / `updated_at` | DATETIME | 非空 |
 
@@ -915,7 +915,8 @@ DELETE 也会被拒。迁移前已有的审计行不受影响（触发器不读�
   就是 `NULL`）。
 - 设计 §2 的 CHECK 1–5：
   1. `ck_fx_rate_versions_unpublished`：`DRAFT` / `DISCARDED` 没有区间、没有发布人与发布时刻
-  2. `ck_fx_rate_versions_approved`：`PUBLISHED` / `RETIRED` 必有发布人与发布时刻
+  2. `ck_fx_rate_versions_approved`：`PUBLISHED` / `RETIRED` 必有发布时刻；必有发布人，只有
+     `source = 'BNM'` 的可以没有（系统自动发布，迁移 `0043_fx_auto_publish`）
   3. `ck_fx_rate_versions_period`：区间不倒置；空区间 `[F, F)` 只能出现在 `RETIRED` 行上（撤销的预约、同一秒里发布又退役）
   4. `ck_fx_rate_versions_retired_end`：`status <> 'RETIRED' OR effective_to IS NOT NULL`，停用必有尽头
   5. `ck_fx_rate_versions_bnm_quote_date`：`source <> 'BNM' OR source_quote_date IS NOT NULL`

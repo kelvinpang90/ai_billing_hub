@@ -9,8 +9,11 @@ Rows of design §7 covered here:
   「`fx_fetch` 仍 OK」half of that row belongs to the alerts task, AIH-TASK-042);
 - **BNM 更正同日价格** — a different rate on the same quote date leaves the draft as it was and
   records `QUOTE_CHANGED`; a different literal that restores to the same rate does not;
-- **不自动发布** — a successful fetch only adds a draft: `resolve_fx_rate` still returns the
-  version published before;
+- **不自动发布** — with automatic publication off, a successful fetch only adds a draft:
+  `resolve_fx_rate` still returns the version published before;
+- **自动发布**（#908 v1 §7）— within the rules the quote is published in a second transaction; a
+  draft left between the two is published by the next run; a failed publication ends the task as
+  failed and keeps the draft;
 - **事务中途失败** (the fetch part) — writing the attempt raises after the draft was flushed:
   neither remains, the other currencies are still fetched and written, and the task ends failed.
 
@@ -166,8 +169,12 @@ def http_source(*bodies: tuple[int, str]) -> BnmFxSource:
 def fetch_one(
     factory: sessionmaker[Session], source, currency: str = "USD", clock: Clock | None = None
 ) -> FxFetchOutcome:
+    """One fetch with automatic publication off; what it records does not depend on it."""
     clock = clock or Clock()
-    return fetch_currency(factory, source, currency, kuala_lumpur_date(clock()), clock=clock)
+    today = kuala_lumpur_date(clock())
+    result = fetch_currency(factory, source, currency, today, auto_publish=False, clock=clock)
+    assert result.publication is None
+    return result.outcome
 
 
 def versions(factory: sessionmaker[Session], currency: str = "USD") -> list[FxRateVersion]:
@@ -495,18 +502,18 @@ def test_a_different_literal_that_restores_to_the_same_rate_is_not_quote_changed
     assert [attempt.error_code for attempt in attempts(factory)] == [None, None]
 
 
-# --- 不自动发布 ----------------------------------------------------------------------
+# --- 自动发布开与关 -------------------------------------------------------------------
 
 
-def test_a_fetched_draft_is_never_published(factory) -> None:
-    """§17.1、ADR-0005 §3：拉取成功只有草稿，`resolve_fx_rate` 仍取之前发布的版本。"""
+def publish_manual(factory: sessionmaker[Session], rate: str) -> str:
+    """A manual version in effect since always, observed the day before `TODAY`."""
     admin = make_admin(factory)
     published_at = Clock(dt.datetime(2026, 10, 1, 3, 0, 0))
     manual = fx_rates.create_draft(
         factory,
         actor=admin,
         base_currency="USD",
-        rate=Decimal(OTHER_RATE),
+        rate=Decimal(rate),
         observed_at=dt.datetime(2026, 9, 30, 4, 0, 0),
         source_reference="fictional rate for a fetch test",
         context=CONTEXT,
@@ -520,17 +527,98 @@ def test_a_fetched_draft_is_never_published(factory) -> None:
         context=CONTEXT,
         clock=published_at,
     )
+    return manual.id
+
+
+def run_task(
+    factory: sessionmaker[Session], source, moment: dt.datetime = NOW, *, auto_publish: bool = True
+) -> dict[str, str]:
+    return fetch_all(factory, source, ("USD",), auto_publish=auto_publish, clock=Clock(moment))
+
+
+def test_with_the_switch_off_a_fetched_draft_is_never_published(factory) -> None:
+    """`BILLING_FX_AUTO_PUBLISH=false`：拉取成功只有草稿，仍取之前发布的版本。"""
+    manual = publish_manual(factory, FICTIONAL_RATE)
     audits_before = audit_count(factory)
 
-    assert fetch_one(factory, ScriptedSource({"USD": [fictional_quote()]})) == NEW_DRAFT
+    source = ScriptedSource({"USD": [fictional_quote()]})
+    assert run_task(factory, source, auto_publish=False) == {"USD": "NEW_DRAFT"}
 
     bnm = [version for version in versions(factory) if version.source == FxRateSourceType.BNM]
     (draft,) = bnm
     assert draft.status == FxRateStatus.DRAFT
     assert (draft.effective_from, draft.effective_to, draft.approved_at) == (None, None, None)
     for moment in (NOW, dt.datetime(2026, 10, 2, 12, 0, 0)):
-        assert resolve(factory, moment) == manual.id
+        assert resolve(factory, moment) == manual
     assert audit_count(factory) == audits_before
+
+
+def test_a_quote_within_the_rules_is_in_effect_after_the_run(factory) -> None:
+    """拉到、发布、再拉一次：一条草稿、一次发布、一条审计（幂等）。"""
+    manual = publish_manual(factory, FICTIONAL_RATE)
+    audits_before = audit_count(factory)
+    source = ScriptedSource({"USD": [fictional_quote(), fictional_quote()]})
+
+    assert run_task(factory, source) == {"USD": "NEW_DRAFT/PUBLISHED"}
+    assert run_task(factory, source, NOW + dt.timedelta(minutes=1)) == {
+        "USD": "NO_NEW_QUOTE/NOT_DRAFT"
+    }
+
+    _, published = versions(factory)
+    assert (published.status, published.approved_by) == (FxRateStatus.PUBLISHED, None)
+    assert resolve(factory, NOW) == manual
+    assert resolve(factory, dt.datetime(2026, 10, 1, 4, 30, 1)) == published.public_id
+    assert audit_count(factory) == audits_before + 1
+
+
+def test_a_quote_outside_the_rules_stays_a_draft_and_is_logged(factory, caplog) -> None:
+    publish_manual(factory, OTHER_RATE)
+    with caplog.at_level(logging.INFO, logger=fx_fetch.__name__):
+        outcomes = run_task(factory, ScriptedSource({"USD": [fictional_quote()]}))
+
+    assert outcomes == {"USD": "NEW_DRAFT/CHANGE_TOO_LARGE"}
+    assert versions(factory)[-1].status == FxRateStatus.DRAFT
+    (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning.publication == "CHANGE_TOO_LARGE"
+
+
+def test_the_next_run_publishes_a_draft_left_between_the_two_transactions(factory) -> None:
+    """上一次写完草稿就停了：下一次拉到同一报价日（NO_NEW_QUOTE）时接着发布。"""
+    publish_manual(factory, FICTIONAL_RATE)
+    source = ScriptedSource({"USD": [fictional_quote(), fictional_quote()]})
+    run_task(factory, source, auto_publish=False)
+
+    assert run_task(factory, source) == {"USD": "NO_NEW_QUOTE/PUBLISHED"}
+
+
+def test_a_failed_publication_keeps_the_draft_and_ends_the_task_failed(
+    factory, monkeypatch
+) -> None:
+    manual = publish_manual(factory, FICTIONAL_RATE)
+
+    def broken(*_args: object, **_options: object) -> None:
+        raise RuntimeError("the audit could not be written")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fx_rates, "record_audit", broken)
+        with pytest.raises(FxFetchIncomplete):
+            run_task(factory, ScriptedSource({"USD": [fictional_quote()]}))
+
+    old, draft = versions(factory)
+    assert (old.public_id, old.effective_to, draft.status) == (manual, None, FxRateStatus.DRAFT)
+    assert [row.outcome for row in attempts(factory)] == [NEW_DRAFT]
+
+
+def test_after_missed_days_the_latest_quote_is_published(factory) -> None:
+    """任务丢了几天：下一次直接拿到最新一条并发布，中间的不补。"""
+    publish_manual(factory, FICTIONAL_RATE)
+    later = dt.date(2026, 10, 7)
+    source = ScriptedSource({"USD": [fictional_quote(quote_date=later)]})
+
+    assert run_task(factory, source, dt.datetime(2026, 10, 7, 9, 30)) == {
+        "USD": "NEW_DRAFT/PUBLISHED"
+    }
+    assert [row.source_quote_date for row in versions(factory)] == [None, later]
 
 
 # --- each currency on its own; a write failing half way -------------------------------
@@ -548,7 +636,8 @@ def test_each_currency_is_fetched_and_written_on_its_own(factory) -> None:
     # 16:00 UTC is already the next day in Kuala Lumpur.
     clock = Clock(dt.datetime(2026, 9, 30, 16, 0, 0))
 
-    outcomes = fetch_all(factory, source, ("USD", "EUR", "JPY"), clock=clock)
+    currencies = ("USD", "EUR", "JPY")
+    outcomes = fetch_all(factory, source, currencies, auto_publish=False, clock=clock)
 
     assert outcomes == {"USD": "FAILED", "EUR": "NEW_DRAFT", "JPY": "NO_QUOTE_FOR_DATE"}
     assert source.calls == [("USD", TODAY), ("EUR", TODAY), ("JPY", TODAY)]
@@ -579,7 +668,7 @@ def test_an_attempt_that_cannot_be_written_rolls_its_draft_back(
 
     with caplog.at_level(logging.ERROR, logger=fx_fetch.__name__):
         with pytest.raises(FxFetchIncomplete):
-            fetch_all(factory, source, ("USD", "EUR"), clock=Clock())
+            fetch_all(factory, source, ("USD", "EUR"), auto_publish=False, clock=Clock())
 
     assert versions(factory, "USD") == []
     assert attempts(factory, "USD") == []

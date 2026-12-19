@@ -22,7 +22,8 @@
 | — | BNM 拉取 / 手工录入 | `DRAFT` |
 | `DRAFT` | 编辑 | 手工草稿可改 `rate`、`observed_at`、`source_reference`；BNM 草稿 409 `FX_RATE_NOT_EDITABLE`（丢弃后手工录入） |
 | `DRAFT` | 丢弃 | `DISCARDED`（留痕，不删除） |
-| `DRAFT` | 发布 | `PUBLISHED`，见第 4 节 |
+| `DRAFT` | 管理员发布 | `PUBLISHED`，见第 4 节 |
+| `DRAFT`（BNM） | 系统自动发布 | 满足第 9 节「自动发布」的规则时 `PUBLISHED`，否则不变 |
 | `DRAFT` | 退役 | 409 `FX_RATE_NOT_RETIRABLE`（草稿用丢弃） |
 | `PUBLISHED`（未截断） | 退役 | `RETIRED`，见第 5 节 |
 | `PUBLISHED`（已截断） | 退役 | 409 `FX_RATE_NOT_RETIRABLE` |
@@ -30,7 +31,7 @@
 | `PUBLISHED` | 发布 | 成功、什么都不写，请求里的 `effective_from` 被忽略 |
 | `RETIRED` / `DISCARDED` | 任何写操作 | 409 `FX_RATE_FINAL` |
 
-不存在的版本：404 `FX_RATE_NOT_FOUND`。自动拉取**绝不**发布：只有管理员手工发布（ADR-0005 §3）。
+不存在的版本：404 `FX_RATE_NOT_FOUND`。手工录入的汇率只能由管理员发布；自动拉取的报价满足规则时由系统发布（第 9 节「自动发布」，[ADR-0022](adr/ADR-0022-fx-auto-publish.md)）。
 
 ## 3. 时间线术语
 
@@ -44,6 +45,8 @@
 - **F**：发布请求可带的预约时刻（UTC 整秒）。
 
 ## 4. 发布：P1–P4
+
+下表是管理员发布的规则。系统自动发布只走 P2「未给 F」那一格，与管理员发布共用同一段写入代码。
 
 先判 **F < `t` → 422 `EFFECTIVE_FROM_IN_PAST`**，先于下表任何判断。
 
@@ -78,7 +81,7 @@
 ## 6. 锁与事务
 
 - **锁在前**：发布与退役的主事务**第一条语句**是 `SELECT … FROM fx_rate_locks WHERE id = 1 FOR UPDATE`；拿到锁之后才取 `t`；之后每一次读都是加锁读（版本行 `FOR UPDATE`，同一币种对的 `PUBLISHED` / `RETIRED` 行 `FOR UPDATE`，响应里的用户 `FOR SHARE`）。原因：MySQL REPEATABLE READ 在第一次普通读时建立快照，锁前的普通读会让锁后的普通读看到等锁之前的旧数据。
-- 发布 / 退役的一个事务里依次是：锁 → `t` → 加锁读 → 区间计算 → 写 → **事务内复查** → 审计 → 提交。
+- 发布（含系统自动发布）/ 退役的一个事务里依次是：锁 → `t` → 加锁读 → 区间计算 → 写 → **事务内复查** → 审计 → 提交。
 - **事务内复查**：写完后加锁重读该币种对全部 `PUBLISHED` / `RETIRED` 行，断言 ① 空区间的行都是 `RETIRED`；② 时间线按起点排序后只有第一个起点可为空，尽头为空的必须是最后一个，相邻两个 `前.effective_to ≤ 后.effective_from`；③ 至多一个尽头为空。不满足就整体回滚（实现错误，500）。
 - 建草稿、改草稿、丢弃不拿全局锁（草稿不参与计费），只对版本行 `FOR UPDATE`；与发布对版本行的 `FOR UPDATE` 串行。
 - 版本、被截断或恢复的前一个版本与审计同一事务（INV-13）。数据库触发器另外兜底：只能以草稿插入、草稿不能直接退役、新发布的版本没有尽头、区间不重叠、退役必有尽头、发布后只许截断与退役、退役与丢弃后不可改、版本不删除。
@@ -92,7 +95,7 @@
 | `FX_RATE_CREATE` | — | `base_currency`、`rate`、`observed_at`、`source_reference`、`status` |
 | `FX_RATE_UPDATE` | 变化了的字段的旧值 | 同一组字段的新值（没有实际变化时不写、不记审计） |
 | `FX_RATE_DISCARD` | `status` | `status` |
-| `FX_RATE_PUBLISH` | `status`；`truncated_version`：被截断的前一个版本的 `id` 与原 `effective_to`（没有则省略） | `status`、`effective_from`、`effective_to`、`approved_by_email`、`approved_at`；`truncated_version` 的新 `effective_to` |
+| `FX_RATE_PUBLISH` | `status`；`truncated_version`：被截断的前一个版本的 `id` 与原 `effective_to`（没有则省略） | `status`、`effective_from`、`effective_to`、`approved_by_email`、`approved_at`；`truncated_version` 的新 `effective_to`。系统自动发布时 `approved_by_email` 为 `null`，另有 `automatic: true`、`baseline_rate`（被截断版本的汇率）、`rate`，审计的操作者是 `SYSTEM` |
 | `FX_RATE_RETIRE` | `status`、`effective_from`、`effective_to` | `status`、`effective_from`、`effective_to`、`reason`；`restored_version`：被恢复的前一个版本的 `id`（没有则省略） |
 
 ## 8. 对下游的契约
@@ -106,7 +109,7 @@
 
 ## 9. BNM 拉取
 
-自动拉取只产生**草稿**，绝不发布（ADR-0005 §3）；发布永远是管理员的手工操作（第 4 节）。计费热路径绝不调用 BNM：`resolve_fx_rate` 只读库，拉取失败时已发布的版本照旧生效。
+自动拉取先写**草稿**；满足「自动发布」的规则时，由系统在另一个事务里发布，否则等管理员处理（ADR-0022）。计费热路径绝不调用 BNM：`resolve_fx_rate` 只读库，拉取失败时已发布的版本照旧生效。
 
 ### 来源与请求
 
@@ -180,16 +183,36 @@ JSON 里的报价按双精度数处理。直连 BNM 的接口还把它输出成 
 - 不存响应体，只存错误码。
 - 某个币种**写库**失败：只记 ERROR 日志、继续其余币种，全部处理完后任务以失败结束；那个币种这一次什么都没留下，下一次调度重新拉取。
 
+### 自动发布
+
+每次拉取得到 `NEW_DRAFT` 或 `NO_NEW_QUOTE` 之后，对这个报价日的 BNM 版本判定一次（设计闸门 #908 v1 §2，`auto_publish_quote`）。一个独立的事务：先拿 FX 排他锁、再取 `t`，依次判定，命中一条就什么都不写：
+
+| 顺序 | 条件 | 结果 | 日志 |
+| --- | --- | --- | --- |
+| 1 | 没有这个版本，或它不是草稿 | `NOT_DRAFT` | INFO |
+| 2 | 时间线为空，或末尾版本 L 已有尽头 | `NO_OPEN_BASELINE` | WARNING |
+| 3 | L 的起点 ≥ `t`（预约中，或同一秒刚发布） | `BASELINE_NOT_STARTED` | WARNING |
+| 4 | 报价日不晚于 L 的（手工版本取 `observed_at` 的吉隆坡日期） | `NOT_NEWER` | INFO |
+| 5 | 草稿的汇率 ≠ 这次拉到的汇率 | `QUOTE_CHANGED` | WARNING |
+| 6 | `abs(新 − L.rate) × 100 > L.rate × 3` | `CHANGE_TOO_LARGE` | WARNING |
+| — | 都不命中 | 从 `t` 起发布，L 截断在 `t`，`PUBLISHED` | INFO |
+
+- 恰好 3% 会发布。全程 `Decimal` 乘法，不除、不舍入。基准是**现行版本的汇率**，不是上一条报价：停了几周之后第一条偏差大于 3% 的报价要人看。3% 是代码常量，不是配置。
+- 系统不发布首个版本，不填退役留下的空档，不动预约：这三种由管理员决定。所以**退役之后要手工发布一次**，自动更新才会接着走。
+- 没发布成的草稿，下一次拉到同一报价日时会再判；拉到更新的报价时由更新的那条接替。比现行版本新、写入超过 10 分钟仍是草稿的，由告警成员 `fx_unpublished` 报 P2。
+- **手工发布的汇率会被下一条满足规则的报价取代。**想长期固定手工汇率，见 [runbook](runbook.md)「新报价没有自动发布」。
+- **来源更正已经发布的报价，系统不处理**：已发布的版本不可修改，而那个报价日只能有一个 BNM 版本。只在拉取记录里记 `QUOTE_CHANGED`，不告警；下一个交易日的报价会接替它。差额大到要更正时，按 runbook「发布了错误的汇率」处理。
+
 ### 一天一次
 
 Celery Beat 条目 `fx-fetch`：`crontab(minute=30, hour=9)`（Celery 时区是 UTC），即吉隆坡 **17:30**，`expires` 3600 秒。数据集当天的报价下午才更新（2026-12-18 是 15:40），定得早会拿到前一天的。失败不在任务内重试，等下一次调度或手工触发；下一次拿到的就是最新一条。
 
 ### 在 worker 容器里手工触发
 
-任务幂等（同一报价日至多一条草稿），任何时候都可以再触发；它拉的是**截至吉隆坡当天的最新一条**。在部署目录下：
+任务幂等（同一报价日至多一条草稿、至多发布一次），任何时候都可以再触发；它拉的是**截至吉隆坡当天的最新一条**。在部署目录下：
 
 ```bash
-# 在 worker 容器里直接同步跑一次，打印每个币种的结果，例如 {'USD': 'NEW_DRAFT'}
+# 在 worker 容器里直接同步跑一次，打印每个币种的结果，例如 {'USD': 'NEW_DRAFT/PUBLISHED'}（拉取结果/自动发布结果）
 docker compose exec celery-worker python -c "from app.tasks.fx_fetch import fetch; print(fetch())"
 
 # 或者经队列交给正在运行的 worker（结果看 worker 日志）
@@ -197,17 +220,18 @@ docker compose exec celery-worker celery -A app.worker call app.tasks.fx_fetch.f
 ```
 
 - 部署后第一次手工触发用来确认生产 worker 能访问来源：`NEW_DRAFT` / `NO_NEW_QUOTE` 是取到了；`FAILED` 看 `error_code`。
-- 某个币种写库失败时，同步跑的那条命令以异常结束（`FxFetchIncomplete`），其余币种照常写入。
-- 结果都在 `fx_fetch_attempts` 里；拿到 `NEW_DRAFT` 之后，由管理员核对并发布那条草稿。
+- 某个币种写库或自动发布出错时，同步跑的那条命令以异常结束（`FxFetchIncomplete`），其余币种照常写入；发布出错的草稿仍在，下一次再试。
+- 拉取结果在 `fx_fetch_attempts` 里；自动发布的结果在任务日志与审计里。没有自动发布的草稿由管理员核对后发布或丢弃。
 
 ### 配置
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `BILLING_FX_AUTO_PUBLISH` | `true` | 自动发布的停用开关。`false` 时只写草稿；改完重建 `celery-worker` |
 | `BILLING_FX_SOURCE` | `my_open_data` | 来源实现：`my_open_data`（政府开放数据平台）或 `bnm`（直连 BNM） |
 | `BILLING_FX_OPEN_DATA_BASE_URL` | `https://api.data.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
 | `BILLING_FX_BNM_BASE_URL` | `https://api.bnm.gov.my` | 只接受 HTTPS 根地址（不带查询串、片段、凭据） |
-| `BILLING_FX_CURRENCIES` | `USD` | 自动拉取的币种：逗号分隔、大写三字母、不含 `MYR`、不为空、不重复；配错进程起不来。手工录入不限于这些币种 |
+| `BILLING_FX_CURRENCIES` | `USD` | 自动拉取的币种：逗号分隔、大写三字母、不含 `MYR`、不为空、不重复；配错进程起不来。手工录入不限于这些币种。开放数据平台限每分钟 4 次请求、拉取之间不等待，所以用 `my_open_data` 时最多配 4 个 |
 | `BILLING_FX_FETCH_TIMEOUT_SECONDS` | `10` | 一次请求的超时，必须 > 0 |
 
 两个默认根地址是 ADR-0001 派生要求登记的第二、第三个主机名例外，只限这两个地址。这几项都没有经 `docker-compose.yml` 转发，生产用的是代码里的默认值。

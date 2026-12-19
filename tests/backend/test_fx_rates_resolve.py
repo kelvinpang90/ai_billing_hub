@@ -41,6 +41,7 @@ import os
 import random
 import threading
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -63,7 +64,12 @@ from app.repositories import fx_rates as fx_repository
 from app.repositories.fx_rates import ResolvedFxRate, resolve_fx_rate
 from app.services import fx_rates
 from app.services.auth import RequestContext, utc_now
-from app.services.fx_rates import EffectiveFromConflict, FxRateVersionView, verify_periods
+from app.services.fx_rates import (
+    AutoPublishOutcome,
+    EffectiveFromConflict,
+    FxRateVersionView,
+    verify_periods,
+)
 
 TEST_DATABASE_URL = os.environ.get("BILLING_TEST_DATABASE_URL", "")
 TEST_EMAIL_DOMAIN = "@fx-rates-resolve-test.example.com"
@@ -724,6 +730,124 @@ def test_billing_waits_for_an_uncommitted_publish(mysql_factory, monkeypatch) ->
     assert (run.earlier, run.current) == (a, b)
     assert rows(mysql_factory) == {a: (PUBLISHED, None, t), b: (PUBLISHED, t, None)}
     assert (fx.resolve(earlier), fx.resolve(run.now)) == (a, b)
+
+
+def bnm_draft(factory: sessionmaker[Session]) -> tuple[str, dt.date]:
+    """A fetched draft quoted one day after the manual versions, at the same rate."""
+    quote_date = fx_rates.kuala_lumpur_date(OBSERVED_AT) + dt.timedelta(days=1)
+    public_id = str(uuid.uuid4())
+    with factory() as session:
+        session.add(
+            FxRateVersion(
+                public_id=public_id,
+                base_currency="USD",
+                quote_currency="MYR",
+                rate=Decimal(FICTIONAL_RATE),
+                source="BNM",
+                source_reference=REFERENCE,
+                source_quote_date=quote_date,
+                observed_at=OBSERVED_AT + dt.timedelta(days=1),
+                status=DRAFT,
+                created_at=OBSERVED_AT,
+                updated_at=OBSERVED_AT,
+            )
+        )
+        session.commit()
+    return public_id, quote_date
+
+
+def auto_publish(factory: sessionmaker[Session], quote_date: dt.date) -> AutoPublishOutcome:
+    return fx_rates.auto_publish_quote(
+        factory,
+        base_currency="USD",
+        quote_date=quote_date,
+        rate=Decimal(FICTIONAL_RATE),
+        clock=utc_now,
+    )
+
+
+def test_two_automatic_publications_publish_once(mysql_factory, monkeypatch) -> None:
+    """#908 §7「并发」：后到的等 FX 锁，读到已发布的那一行，什么都不写。"""
+    fx = Fx(mysql_factory, utc_now)
+    a = fx.publish_new()
+    b, quote_date = bnm_draft(mysql_factory)
+    wait_until(utc_now() + dt.timedelta(seconds=1.1))
+    pause = PauseFirstAudit(monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(auto_publish, mysql_factory, quote_date)
+            assert pause.written.wait(timeout=30)
+            second = pool.submit(auto_publish, mysql_factory, quote_date)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=2)
+        finally:
+            pause.release.set()
+        assert first.result(timeout=30) is AutoPublishOutcome.PUBLISHED
+        assert second.result(timeout=30) is AutoPublishOutcome.NOT_DRAFT
+
+    t = rows(mysql_factory)[b][1]
+    assert rows(mysql_factory) == {a: (PUBLISHED, None, t), b: (PUBLISHED, t, None)}
+
+
+def test_an_automatic_publication_after_an_administrators_uses_the_new_tail(
+    mysql_factory, monkeypatch
+) -> None:
+    """#908 §7「并发」：管理员先持锁发布 C；自动发布等它提交，再接在 C 后面，不是接在 A 后面。"""
+    fx = Fx(mysql_factory, utc_now)
+    a = fx.publish_new()
+    b, quote_date = bnm_draft(mysql_factory)
+    c = fx.draft()
+    wait_until(utc_now() + dt.timedelta(seconds=1.1))
+    pause = PauseFirstAudit(monkeypatch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            publishing = pool.submit(fx.publish, c)
+            assert pause.written.wait(timeout=30)
+            automatic = pool.submit(auto_publish, mysql_factory, quote_date)
+            # 等足 2 秒：C 的起点已过，自动发布拿到锁时 C 已开始。
+            with pytest.raises(TimeoutError):
+                automatic.result(timeout=2)
+        finally:
+            pause.release.set()
+        middle = publishing.result(timeout=30).effective_from
+        assert automatic.result(timeout=30) is AutoPublishOutcome.PUBLISHED
+
+    t = rows(mysql_factory)[b][1]
+    assert rows(mysql_factory) == {
+        a: (PUBLISHED, None, middle),
+        c: (PUBLISHED, middle, t),
+        b: (PUBLISHED, t, None),
+    }
+
+
+def test_an_automatic_publication_waits_for_an_uncommitted_billing_run(mysql_factory) -> None:
+    """INV-6：计费持共享锁取到 A；自动发布等它提交，边界晚于提交，已计费的时刻仍取 A。"""
+    fx = Fx(mysql_factory, utc_now)
+    a = fx.publish_new()
+    b, quote_date = bnm_draft(mysql_factory)
+    wait_until(utc_now() + dt.timedelta(seconds=1.1))
+    billing = mysql_factory()
+    try:
+        fx_repository.lock_fx_rates_shared(billing)
+        occurred_at = utc_now()
+        assert public_id_of(resolve_fx_rate(billing, "USD", occurred_at)) == a
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            automatic = pool.submit(auto_publish, mysql_factory, quote_date)
+            with pytest.raises(TimeoutError):
+                automatic.result(timeout=2)
+            assert rows(mysql_factory)[b] == (DRAFT, None, None)
+            before_commit = utc_now()
+            billing.commit()
+            assert automatic.result(timeout=30) is AutoPublishOutcome.PUBLISHED
+    finally:
+        billing.close()
+
+    t = rows(mysql_factory)[b][1]
+    assert t is not None
+    assert before_commit < t
+    assert (fx.resolve(occurred_at), fx.resolve(t)) == (a, b)
 
 
 def test_a_publish_waits_for_an_uncommitted_billing_run(mysql_factory) -> None:

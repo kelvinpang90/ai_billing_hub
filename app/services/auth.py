@@ -135,6 +135,7 @@ def record_audit(
     context: RequestContext,
     now: dt.datetime,
     actor: User | None = None,
+    actor_role: str | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
     before_state: dict[str, object] | None = None,
@@ -147,13 +148,15 @@ def record_audit(
     **绝不要把整个 ORM 对象或请求体 dump 进来** —— `password_hash`、令牌、
     将来的 TOTP 密钥都会顺着进去，而审计表是长期保留的。
 
+    `actor_role` 只给没有操作者的系统写入用（`SYSTEM`）；有 `actor` 时以它的角色为准。
+
     审计时间在这里统一向下截到整秒，与其余写入路径的约定一致：MySQL 的 `DATETIME`
     不存小数秒，不截会被四舍五入（设计闸门 #569 v1）。
     """
     session.add(
         AuditLog(
             actor_user_id=actor.id if actor else None,
-            actor_role=actor.role.value if actor else None,
+            actor_role=actor.role.value if actor else actor_role,
             action=action,
             entity_type=entity_type,
             entity_id=entity_id,

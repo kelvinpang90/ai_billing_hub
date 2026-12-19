@@ -163,7 +163,9 @@ function RatesPanel({ onNotice }: { onNotice: (message: string | null) => void }
     {
       key: "approved_by",
       title: t("pricing.field.approvedBy"),
-      render: (_: unknown, rate) => rate.approved_by_email ?? EMPTY,
+      // 已发布却没有发布人 = 系统自动发布（ADR-0022）。
+      render: (_: unknown, rate) =>
+        rate.approved_by_email ?? (rate.approved_at === null ? EMPTY : t("audit.actor.system")),
     },
     {
       key: "actions",

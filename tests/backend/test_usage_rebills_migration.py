@@ -47,7 +47,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import sqlalchemy
 from alembic.config import Config
-from alembic.script import ScriptDirectory
 from sqlalchemy import (
     CheckConstraint,
     ForeignKeyConstraint,
@@ -619,14 +618,13 @@ def _design_shape(table: str) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
-def test_0042_follows_0041_and_is_the_head() -> None:
+def test_0042_follows_0041() -> None:
     migration = _load()
 
     assert migration.revision == _REVISION
     assert migration.down_revision == _DOWN_REVISION
     # `alembic_version.version_num` is VARCHAR(32).
     assert len(migration.revision) <= 32
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == _REVISION
 
 
 @pytest.mark.parametrize("table", _TABLES)

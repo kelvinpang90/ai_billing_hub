@@ -1,7 +1,7 @@
-"""Daily FX fetch: quotes become drafts, every fetch leaves an attempt (AIH-TASK-040).
+"""Daily FX fetch: a quote becomes a draft and, within the rules, the rate in effect.
 
-设计闸门 #183 v3 §2「BNM 适配器」、`fx_fetch_attempts`、§4，#908 v1 §2 PR A；spec §17.1；
-ADR-0005。Beat 每天 UTC 09:30（= 吉隆坡 17:30）跑一次 `fetch`，
+设计闸门 #183 v3 §2「BNM 适配器」、`fx_fetch_attempts`、§4，#908 v1；spec §17.1；
+ADR-0022。Beat 每天 UTC 09:30（= 吉隆坡 17:30）跑一次 `fetch`，
 也可以手工再触发（参数相同，任务幂等）：
 
     D = 吉隆坡今天的日期（UTC + 8 小时后取日期）
@@ -12,16 +12,18 @@ ADR-0005。Beat 每天 UTC 09:30（= 吉隆坡 17:30）跑一次 `fetch`，
       → 来源答「无记录」（只有直连 BNM 会）：拉取记录 NO_QUOTE_FOR_DATE，不写草稿
       → 失败：拉取记录 FAILED + 错误码，不写草稿
 
-⚠️ **自动拉取绝不发布**（§17.1、ADR-0005 §3）：这里只写 `DRAFT`，发布只有管理员能做
-（app/services/fx_rates.py）。BNM 草稿**不写审计**：拉取记录就是它的来源证明，
+⚠️ **自动发布是第二个事务**（#908 §2 PR B）：取到报价、草稿与拉取记录提交之后，调用一次
+`auto_publish_quote`（app/services/fx_rates.py），由那里的规则决定发布还是留草稿。`NO_NEW_QUOTE`
+也调用：上一次停在两个事务之间的草稿由这一次接着发布。`BILLING_FX_AUTO_PUBLISH=false` 时
+只写草稿。BNM 草稿**不写审计**（发布才写）：拉取记录就是它的来源证明，
 操作者是系统。
 
 ⚠️ **出站调用在事务外**：来源的往返（最长一个超时）不占数据库连接与锁。
 草稿与拉取记录同一事务（INV-13）：要么都在、要么都不在。
 
 ⚠️ **每个币种各自一次拉取、各自一个事务**：一个币种写库失败只记日志、继续其余币种；
-全部处理完后任务以失败结束。写库失败的那个币种这一次什么都没留下，下一次调度重新拉取，
-报价日唯一约束保证不重复。失败不在任务内重试（设计 §4「重试层」）。
+全部处理完后任务以失败结束。第一个事务失败的币种这一次什么都没留下，发布失败的留着草稿；
+下一次调度重新拉取，报价日唯一约束保证不重复。失败不在任务内重试（设计 §4「重试层」）。
 
 **并发拉取**（手工重触发与定时同时跑）：报价日唯一约束 `(base_currency, quote_currency,
 source, source_quote_date)` 决出一条草稿。输家的 INSERT 在 MySQL 上等赢家提交后撞唯一
@@ -35,11 +37,11 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import uuid
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Final
 
 from celery import shared_task
-from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -61,8 +63,9 @@ from app.models.fx_rates import (
     FxRateStatus,
     FxRateVersion,
 )
+from app.repositories.fx_rates import existing_bnm_version
 from app.services.auth import utc_now
-from app.services.fx_rates import Clock
+from app.services.fx_rates import AutoPublishOutcome, Clock, auto_publish_quote
 
 logger = logging.getLogger(__name__)
 
@@ -71,8 +74,25 @@ logger = logging.getLogger(__name__)
 QUOTE_CHANGED: Final = "QUOTE_CHANGED"
 
 
+# 没发布但不需要人看的两种：这个报价日已经处理过，或它不比现行版本新。
+_ROUTINE_REFUSALS: Final = (AutoPublishOutcome.NOT_DRAFT, AutoPublishOutcome.NOT_NEWER)
+
+
 class FxFetchIncomplete(RuntimeError):
     """At least one currency could not be written; the others were. The task ends as failed."""
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """One currency's run: the fetch outcome, and what automatic publication did (if tried)."""
+
+    outcome: FxFetchOutcome
+    publication: AutoPublishOutcome | None = None
+
+    def __str__(self) -> str:
+        if self.publication is None:
+            return self.outcome.value
+        return f"{self.outcome.value}/{self.publication.value}"
 
 
 @lru_cache(maxsize=1)
@@ -87,19 +107,6 @@ def _seconds(moment: dt.datetime) -> dt.datetime:
 
 
 # --- 写库 -------------------------------------------------------------------------
-
-
-def existing_bnm_version(
-    session: Session, currency: str, quote_date: dt.date
-) -> FxRateVersion | None:
-    """The BNM version of this quote date, whatever its status (唯一约束保证至多一条)."""
-    statement = select(FxRateVersion).where(
-        FxRateVersion.base_currency == currency,
-        FxRateVersion.quote_currency == QUOTE_CURRENCY,
-        FxRateVersion.source == FxRateSourceType.BNM,
-        FxRateVersion.source_quote_date == quote_date,
-    )
-    return session.execute(statement).scalar_one_or_none()
 
 
 def insert_bnm_draft(session: Session, currency: str, quote: FxQuote, now: dt.datetime) -> int:
@@ -256,17 +263,42 @@ def _record_without_quote(
 # --- 拉取 -------------------------------------------------------------------------
 
 
+def _auto_publish(
+    factory: sessionmaker[Session], currency: str, quote: FxQuote, clock: Clock
+) -> AutoPublishOutcome:
+    outcome = auto_publish_quote(
+        factory,
+        base_currency=currency,
+        quote_date=quote.quote_date,
+        rate=quote.rate,
+        clock=clock,
+    )
+    extra = {
+        "base_currency": currency,
+        "quote_date": quote.quote_date.isoformat(),
+        "publication": outcome.value,
+    }
+    if outcome is AutoPublishOutcome.PUBLISHED:
+        logger.info("An FX rate was published automatically", extra=extra)
+    elif outcome in _ROUTINE_REFUSALS:
+        logger.info("No FX rate to publish automatically", extra=extra)
+    else:
+        logger.warning("An FX quote was not published automatically", extra=extra)
+    return outcome
+
+
 def fetch_currency(
     factory: sessionmaker[Session],
     source: FxRateSource,
     currency: str,
     requested_date: dt.date,
     *,
+    auto_publish: bool,
     clock: Clock = utc_now,
-) -> FxFetchOutcome:
-    """Fetch one currency for the requested date and record the outcome.
+) -> FetchResult:
+    """Fetch one currency up to the requested date, record it, and publish it if the rules allow.
 
-    返回结果；写库失败时抛出（这一次什么都没留下）。
+    写库失败时抛出：记录失败则这一次什么都没留下，发布失败则草稿与拉取记录已经提交。
     """
     # ⚠️ 出站调用在任何事务之外。
     try:
@@ -276,7 +308,7 @@ def fetch_currency(
             "Fetching an FX rate failed",
             extra={"base_currency": currency, "error_code": error.code},
         )
-        return _record_without_quote(
+        outcome = _record_without_quote(
             factory,
             currency=currency,
             requested_date=requested_date,
@@ -284,21 +316,26 @@ def fetch_currency(
             now=_seconds(clock()),
             error_code=error.code,
         )
+        return FetchResult(outcome)
     if quote is None:
-        return _record_without_quote(
+        outcome = _record_without_quote(
             factory,
             currency=currency,
             requested_date=requested_date,
             outcome=FxFetchOutcome.NO_QUOTE_FOR_DATE,
             now=_seconds(clock()),
         )
-    return _record_quote(
+        return FetchResult(outcome)
+    outcome = _record_quote(
         factory,
         currency=currency,
         requested_date=requested_date,
         quote=quote,
         now=_seconds(clock()),
     )
+    if not auto_publish:
+        return FetchResult(outcome)
+    return FetchResult(outcome, _auto_publish(factory, currency, quote, clock))
 
 
 def fetch_all(
@@ -306,9 +343,12 @@ def fetch_all(
     source: FxRateSource,
     currencies: tuple[str, ...],
     *,
+    auto_publish: bool,
     clock: Clock = utc_now,
 ) -> dict[str, str]:
-    """Fetch every currency for Kuala Lumpur's today. Returns currency → outcome (for the logs).
+    """Fetch every currency for Kuala Lumpur's today. Returns currency → result (for the logs).
+
+    结果是拉取结果，尝试过自动发布时再接上它的结果，例如 `NEW_DRAFT/PUBLISHED`。
 
     任何一个币种写库失败：记日志、继续其余币种，全部处理完后抛 `FxFetchIncomplete`。
     """
@@ -317,16 +357,18 @@ def fetch_all(
     unwritten: list[str] = []
     for currency in currencies:
         try:
-            outcome = fetch_currency(factory, source, currency, requested_date, clock=clock)
+            result = fetch_currency(
+                factory, source, currency, requested_date, auto_publish=auto_publish, clock=clock
+            )
         except Exception:
             # ⚠️ 只记日志、继续其余币种：一个币种的写库失败不该让别的币种也拿不到草稿。
             logger.exception(
-                "Recording an FX fetch failed; the next run fetches again",
+                "Recording or publishing an FX quote failed; the next run tries again",
                 extra={"base_currency": currency},
             )
             unwritten.append(currency)
             continue
-        outcomes[currency] = outcome.value
+        outcomes[currency] = str(result)
     logger.info(
         "FX fetch finished",
         extra={
@@ -335,7 +377,7 @@ def fetch_all(
         },
     )
     if unwritten:
-        raise FxFetchIncomplete(f"FX fetch could not be recorded for: {', '.join(unwritten)}")
+        raise FxFetchIncomplete(f"FX fetch could not be completed for: {', '.join(unwritten)}")
     return outcomes
 
 
@@ -343,14 +385,19 @@ def fetch_all(
 def fetch() -> dict[str, str]:
     """Beat entry point (once a day). Safe to run again by hand: it is idempotent."""
     settings = get_settings()
-    return fetch_all(_session_factory(), build_fx_source(settings), settings.fx_currency_codes)
+    return fetch_all(
+        _session_factory(),
+        build_fx_source(settings),
+        settings.fx_currency_codes,
+        auto_publish=settings.fx_auto_publish,
+    )
 
 
 __all__ = [
     "QUOTE_CHANGED",
+    "FetchResult",
     "FxFetchIncomplete",
     "add_attempt",
-    "existing_bnm_version",
     "fetch",
     "fetch_all",
     "fetch_currency",

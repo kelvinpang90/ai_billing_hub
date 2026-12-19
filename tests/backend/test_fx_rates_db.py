@@ -636,13 +636,29 @@ def test_the_checks_tie_the_period_and_the_approver_to_the_status(
     db: Db, statement, params: dict[str, object]
 ) -> None:
     """CHECK 1 and 2: drafts and discarded drafts have no period and no approver; published
-    versions have both an approver and an approval time."""
+    versions have an approval time, and a manual one has an approver."""
     draft = db.draft()
 
     refused = db.refused(statement, id=draft, user=db.admin, **params)
 
     assert refused[0] == _ER_CHECK_CONSTRAINT_VIOLATED
     db.publish(draft, at(10))
+
+
+def test_only_a_bnm_version_may_be_published_without_an_approver(db: Db) -> None:
+    """0043（设计闸门 #908 v1 §2「数据库」）：没有发布人 = 系统发布，只能是 BNM；发布时刻仍必填。
+    手工录入的同一句写法在上面的 `published-without-approver` 里被拒绝。"""
+    version = db.bnm_draft()
+    no_time = _update("status = 'PUBLISHED', effective_from = :at")
+    assert db.refused(no_time, id=version, at=at(10))[0] == _ER_CHECK_CONSTRAINT_VIOLATED
+
+    db.execute(
+        _update("status = 'PUBLISHED', effective_from = :at, approved_at = :at"),
+        id=version,
+        at=at(10),
+    )
+    db.retire(version, at(11))
+    assert db.period(version) == ("RETIRED", at(10), at(11))
 
 
 @pytest.mark.parametrize("end", [at(10), at(9, 59, 59)], ids=["empty-on-published", "inverted"])
