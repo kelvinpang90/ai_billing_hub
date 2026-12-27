@@ -67,6 +67,70 @@ def test_the_ai_settings_reject_invalid_limits_and_infeasible_deadlines() -> Non
     assert Settings(ai_request_deadline_seconds=33).ai_request_deadline_seconds == 33
 
 
+AI_STANDARD_FIELDS = (
+    "ai_standard_max_request_bytes",
+    "ai_standard_max_output_tokens",
+    "ai_standard_large_request_bytes",
+    "ai_standard_large_request_slots",
+    "ai_standard_large_request_wait_seconds",
+)
+
+
+def test_the_ai_standard_settings_default_to_the_approved_design_values() -> None:
+    settings = Settings()
+
+    assert tuple(getattr(settings, field) for field in AI_STANDARD_FIELDS) == (
+        31_457_280,
+        8_192,
+        1_048_576,
+        2,
+        5.0,
+    )
+    assert isinstance(settings.ai_standard_large_request_wait_seconds, float)
+
+
+def test_the_ai_standard_settings_must_be_positive() -> None:
+    for field in AI_STANDARD_FIELDS:
+        for bad in (0, -1):
+            with pytest.raises(ValidationError):
+                Settings(**{field: bad})
+
+
+def test_the_ai_standard_settings_have_upper_bounds() -> None:
+    assert Settings(ai_standard_max_request_bytes=31_457_280).ai_standard_max_request_bytes == (
+        31_457_280
+    )
+    with pytest.raises(ValidationError):
+        Settings(ai_standard_max_request_bytes=31_457_281)
+
+    wait = Settings(ai_standard_large_request_wait_seconds=5).ai_standard_large_request_wait_seconds
+    assert wait == 5.0
+    with pytest.raises(ValidationError):
+        Settings(ai_standard_large_request_wait_seconds=5.01)
+
+
+def test_the_large_request_threshold_must_not_exceed_the_body_limit() -> None:
+    fits = Settings(
+        ai_standard_max_request_bytes=2_000_000, ai_standard_large_request_bytes=2_000_000
+    )
+    assert fits.ai_standard_large_request_bytes == 2_000_000
+    with pytest.raises(ValidationError):
+        Settings(ai_standard_max_request_bytes=2_000_000, ai_standard_large_request_bytes=2_000_001)
+    # 只调小上限、阈值留默认值时同样挡住。
+    with pytest.raises(ValidationError):
+        Settings(ai_standard_max_request_bytes=1_048_575)
+
+
+def test_the_slot_wait_does_not_raise_the_ai_deadline_lower_bound() -> None:
+    # 名额等待不算进鉴权与写入时限推出的下限（剩余时间不够在运行时处理）。
+    assert (
+        Settings(
+            ai_request_deadline_seconds=33, ai_standard_large_request_wait_seconds=5
+        ).ai_request_deadline_seconds
+        == 33
+    )
+
+
 def test_the_ai_pending_alert_threshold_comes_from_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("BILLING_AI_PENDING_ALERT_SECONDS", "123")
 
