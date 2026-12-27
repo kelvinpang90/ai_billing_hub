@@ -15910,3 +15910,501 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+  - id: AIH-TASK-277
+    title: 标准接口的请求校验：按允许清单逐字段检查 Anthropic 格式的请求体
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.2：新建标准接口的请求模型，只做校验与重新序列化，没有路由、没有数据库、没有网络。
+    status: ready
+    depends_on: []
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.2 全节与 §7 里「允许清单」「误伤」「重复键」「不支持的参数与版本」四行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/anthropic_request.py：用 pydantic 模型（strict、extra 一律 forbid）表达 §2.2 的允许清单，顶层只收表里列出的字段；对外提供两个纯函数：一个从原始字节解析并校验请求体、接收 max_tokens 上限作参数，一个把校验后的对象连同替换后的模型名直接输出成 UTF-8 字节（用 pydantic 的 JSON 输出，不经过 json.dumps，不转发原始字节）；输出只含调用方实际给过的字段。显式 null 只在这些位置接受并原样输出：任何一处的 cache_control、text 的 citations、document 的 title 与 context 与 citations、引用的 document_title 与 file_id、tool_use 与 tool_result 的 toolset_name、thinking 配置的 display；其他位置的 null 一律拒绝'
+      - '内容块只收这些字段（按官方 Python SDK 1.17 的类型核对过）：text（text、cache_control、citations）；image（source、cache_control；来源 type 为 base64、media_type 为 jpeg、png、gif、webp 四种、data）；document（source、cache_control、title、context、citations 且里面只有 enabled；来源 type 为 base64、media_type 为 application/pdf、data）；tool_use（id、name、input、cache_control、caller 且只能是 type 为 direct、toolset_name 只能是 null）；tool_result（tool_use_id、is_error、cache_control、toolset_name 只能是 null、content 为字符串或 text、image、document 块列表）；thinking（thinking、signature）；redacted_thinking（data）。引用只收 char_location、page_location、content_block_location 三种，字段为 type、cited_text、document_index、document_title、file_id 与该种的起止两个位置；另两种只来自服务器端工具与搜索结果，不收'
+      - 'messages 的 role 只收 user 与 assistant；tools 只收自定义工具（没有 type 或 type 为 custom），字段为 name、description、input_schema、cache_control、strict；tool_choice 为 auto、any、tool（带 name）、none，前三种可带 disable_parallel_tool_use；thinking 配置为 adaptive、enabled（带 budget_tokens）、disabled，前两种可带 display（summarized 或 omitted）；工具的 input 与 input_schema 必须是 JSON 对象，不检查里面的键与值；cache_control 在工具、系统提示、内容块、工具结果四处都只收 ephemeral，可带 ttl 且只能是 5m；output_config 只收 effort（low、medium、high、xhigh、max）与 format（type 为 json_schema，带 schema）；stream 只能是 false；messages 1 至 200 条；max_tokens 1 至传入的上限'
+      - '同一文件提供请求头规则的纯函数：anthropic-version 必须是 2023-06-01（缺失或其他值都拒绝）；anthropic-beta 缺省、为空或逗号分隔、去掉两侧空白后每一项都是 structured-outputs-2025-12-15 时通过（多项之间的空项拒绝），其他值拒绝；X-Acuven-Feature 必填，规则与 app/ai_api/messages.py 的 FEATURE_PATTERN 相同并复用它；X-Acuven-Conversation-Id 可选，规则与 app/schemas/usage_ingest.py 的 conversation_id（REQUEST_ID_PATTERN）相同，边界测试不许导入那个模块，所以在 app/ai_api/client_rules.py 新增一个常量并用测试断言两份相等；查询参数只接受没有、或恰好一个 beta=true'
+      - '校验失败抛出本模块自己的异常，只带字段路径，不回显任何值、键名或正文片段：路径只由本模型自己的字段名与列表下标组成，未知字段与任意 JSON 里的键名写成星号；不是合法 UTF-8 或 JSON 时路径写 body；路径是用点连接的一个字符串，例如 messages.0.content.1.source.type；type 认不出时路径指到那个 type 字段；tests/backend/test_ai_module_boundary.py 把新文件加进 REQUEST_FILES，不放宽任何允许清单'
+      - '新增 tests/backend/test_ai_anthropic_request.py：§7 四行逐条有用例，另加：messages 200 条通过、201 条拒绝；max_tokens 等于上限通过、大 1 拒绝；cache_control 四处的 1h 各一条；工具 input 里名为 cache_control 的键放行；同一个键写两遍时校验的值与输出的值一致；显式 null 与未给的字段在输出里分得清；含表情符号的正文输出后再解析与原对象相等；异常文本不含哨兵字符串'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/ai_api/anthropic_request.py
+      - app/ai_api/client_rules.py
+      - tests/backend/test_ai_anthropic_request.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-278
+    title: 长提示计价代码与对话编号：两个调用接口共用一套上报规则
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.4 的小表与 §2.7 的 conversation_id：新增决定上报模型名的纯函数，现有调用接口先用上；conversation_id 随用量载荷、未落库日志与补录命令贯通。不改表结构。
+    status: ready
+    depends_on:
+      - AIH-TASK-277
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.4「做法」的小表、前三条与最后一条，§2.7 第一条，§7 里「长提示边界」的单元部分与「计价代码不可直接调用」的旧接口部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/billing_model.py：一张只有一行的表（claude-haiku-5-5、100000、claude-haiku-5-5:over-100k）与两个纯函数。一个给出上报用的模型名：入参是目录解析后的模型代码、供应商应答里的模型名、四类 token；解析后的代码在表里、且输入加缓存写入加缓存读取大于阈值时返回长提示代码，否则原样返回应答里的模型名。另一个判断某个模型代码是否只供计价'
+      - 'app/ai_api/access.py：请求的模型名经直接匹配或别名解析后，请求的名字本身或解析出的代码只要有一个是只供计价的代码，一律按现有的 ModelNotAllowed 处理，不发往供应商；其余行为与查询不变'
+      - 'app/ai_api/routes.py：上报的模型名改由上面的函数决定（解析后的代码取 decision.model_code），返回给调用方的 model 仍是供应商应答里的模型名；其余不变。现有用例不改断言即通过'
+      - 'app/ai_api/client_rules.py 的 usage_payload 加可选参数 conversation_id：没给时载荷与现在逐字节相同（不出现这个键），给了才写入；app/ai_api/held.py 与 app/ai_api/outbox.py 的「AI usage not persisted」与缓冲溢出日志，在载荷有 conversation_id 时带上同名字段，没有时不出现'
+      - 'app/ai_api/ops.py 的 ai-usage-held import：conversation_id 是可选字段，缺失或为 null 都当作没有，旧日志行照样能补录且重建的载荷与现在相同；有值时按 app/schemas/usage_ingest.py 的 conversation_id 规则校验（那个模块不在允许清单里，复用 277 放在 app/ai_api/client_rules.py 的常量，由测试断言与摄取端相等），不合规则按现有写法拒绝（invalid conversation_id），合规则写进重建的载荷'
+      - '测试：新增 tests/backend/test_ai_billing_model.py（合计 100000 与 100001、全部来自缓存读取的 100001、别的模型超过阈值、应答带日期名而解析后代码在表里，以及 usage_payload 有无 conversation_id 两种）；在 tests/backend/test_ai_messages_api.py、test_ai_outbox.py、test_ai_ops_held.py 里各补本任务改动的用例，含直接用长提示代码与用指向它的别名请求旧接口都得到 MODEL_NOT_ALLOWED 且没有请求发往供应商；tests/backend/test_ai_module_boundary.py 登记新文件'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/ai_api/billing_model.py
+      - app/ai_api/access.py
+      - app/ai_api/routes.py
+      - app/ai_api/client_rules.py
+      - app/ai_api/held.py
+      - app/ai_api/outbox.py
+      - app/ai_api/ops.py
+      - tests/backend/test_ai_billing_model.py
+      - tests/backend/test_ai_messages_api.py
+      - tests/backend/test_ai_outbox.py
+      - tests/backend/test_ai_ops_held.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-279
+    title: 标准接口的供应商适配器：原样带回完整应答，按是否可能已收费区分失败
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.3 的供应商各行、§2.4「应答核对」、§2.5 的字节发送：新建标准接口专用的 Anthropic 适配器。现有适配器与旧接口不动。
+    status: ready
+    depends_on:
+      - AIH-TASK-277
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.3 表里由 Anthropic 一侧引起的各行、§2.4「应答核对」、§2.5 第四条，§7 里「结果不明」「应答核对」的适配器部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/anthropic_provider.py：入参是 277 输出的字节、Hub 的 Anthropic 密钥、剩余秒数；用 httpx2 以 content= 发送这些字节，只带 x-api-key、anthropic-version（2023-06-01）与 content-type 三个业务头，不接收也不转发调用方的任何头；不自动重试、不跟随重定向；整次调用受剩余秒数的总时限约束；可注入 transport 供测试使用'
+      - '成功返回：供应商应答正文的原始字节（字段不增不减）、应答里的模型名、四类 token（取法与现有适配器相同，复用 app/ai_api/provider.py 的 _usage 与 MODEL_PATTERN）、以及应答核对发现的异常列表'
+      - '失败按下面分成不同的异常类型，供接口映射到 §2.3 的错误码：连接没有建立（ConnectError、ConnectTimeout、PoolTimeout）、529、以及正文是 Anthropic 错误 JSON（顶层 type 为 error、带 error.type）的其他 5xx 为「不可用」；429 为「限流」并带 retry-after（只收 1 至 3600 的整数秒，其他当作没有）；401 与 403 为「未配置」；其余 4xx 为「拒绝」，只带对方的错误类型（复用现有的类型格式校验）；读写超时与总时限到点为「超时」；请求发出后的其他传输错误、3xx、正文不是上述错误 JSON 的 5xx（中间代理给的，说不清供应商是否已处理）、以及 2xx 但不是 JSON 对象、没有可用的模型名或用量，都为「结果不明」。分不清是否已发出时按可能已收费处理'
+      - '应答核对：应答的 usage 里 cache_creation.ephemeral_1h_input_tokens 大于 0、server_tool_use 任一计数大于 0、service_tier 不是 standard、speed 不是 standard 时，在成功结果里各列一项（固定的代号，不含正文）；字段缺失或为 null 不算异常（字段名与取值按官方 Python SDK 1.17 的类型核对过）'
+      - '任何异常文本、日志都不含请求或应答正文、供应商的错误信息原文与密钥'
+      - '新增 tests/backend/test_ai_anthropic_provider.py（用 httpx2 的模拟 transport）：发送的字节与入参逐字节相同；上面每一种失败各一条；应答核对四项各一条与全部正常一条；应答字节原样返回；哨兵字符串不出现在异常文本里；tests/backend/test_ai_module_boundary.py 登记新文件，不放宽允许清单'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/ai_api/anthropic_provider.py
+      - tests/backend/test_ai_anthropic_provider.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-280
+    title: 标准接口的准备件：配置项、先鉴权后查模型、大请求名额
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.5、§2.7「新配置项」：加配置项，把鉴权与查模型拆成两步可分别调用，新增大请求名额。只交付这三件与它们的测试，路由由下一个任务接上。
+    status: ready
+    depends_on:
+      - AIH-TASK-278
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.5 第二、三条，§2.7「新配置项」，§7 里「大请求名额」的单元部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/core/config.py 新增五个配置项，都有默认值、都要求大于 0：ai_standard_max_request_bytes（31457280，即 30 MB，上限同值）、ai_standard_max_output_tokens（8192）、ai_standard_large_request_bytes（1048576）、ai_standard_large_request_slots（2）、ai_standard_large_request_wait_seconds（5.0）。等待秒数的上限为 5（设计 §2.6 的预算），大请求阈值不得大于请求体上限；现有配置项、现有的 AI 时限校验与它的下限都不变，名额等待不算进那个下限（剩余时间不够由 281 在运行时处理）'
+      - 'app/ai_api/access.py：拆出两个可单独调用的函数。第一个只凭客户端编号与原始密钥做鉴权并判断状态，返回内部与公开的租户、项目标识，不需要模型名；第二个只在目录里解析模型名（直接匹配、别名、只供计价的代码一律拒绝）。两个各自开自己的只读会话。现有 resolve_access 改为复用同一套判断，签名、单次只读事务、查询顺序与对外行为不变，现有用例不改断言即通过'
+      - '新增 app/ai_api/large_requests.py：每个进程一份的名额，阈值、个数、等待秒数在构造时传入（不在导入时读配置），用异步上下文管理器占用；声明的长度不超过阈值时直接放行、不占名额；超过时最多等配置的秒数，等不到抛本模块的「忙」异常；正常结束、异常、取消（包括在等待途中取消）都归还，不多还也不少还'
+      - '测试：新增 tests/backend/test_ai_large_requests.py（恰好等于阈值不占名额；两个在途时第三个等到时限后得到忙；处理中取消、处理中异常、等待途中取消之后名额仍是两个）；新增 tests/backend/test_ai_access.py（鉴权失败、停用、模型解析三类分别只由对应的函数报出，鉴权失败时没有查过模型目录，别的租户的客户端编号配本租户密钥被拒）；tests/backend/test_config.py 补默认值、上限与阈值校验，现有断言不改；tests/backend/test_ai_module_boundary.py 登记新文件'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/core/config.py
+      - app/ai_api/access.py
+      - app/ai_api/large_requests.py
+      - tests/backend/test_ai_large_requests.py
+      - tests/backend/test_ai_access.py
+      - tests/backend/test_config.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-281
+    title: 标准接口上线到应用：鉴权、名额、转发、用量落库与统一的错误正文
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.1 至 §2.6：新增 POST /anthropic/v1/messages 路由，把 277 至 280 的部件按顺序接起来。边缘 nginx 的放行在后面的任务，合并本任务后公网与同机调用方都还访问不到它。
+    status: ready
+    depends_on:
+      - AIH-TASK-277
+      - AIH-TASK-278
+      - AIH-TASK-279
+      - AIH-TASK-280
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.1、§2.3 全节、§2.5 第二条、§2.6，§7 里「先鉴权后读体」「时限预算」「大请求名额」「结果不明」「应答核对」「计费全挂」「租户越权」「内容泄漏」「地址与查询参数」「计价代码不可直接调用」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/anthropic_routes.py，在 app/main.py 挂上，沿用现有的 AiRuntime（大请求名额随它一起建）。处理顺序固定：收到请求头即开始计 75 秒并生成 request_id；X-Api-Key 与 X-Acuven-Client-Id 鉴权加状态判断；查询参数与请求头规则；缺 Content-Length 返回 411，声明超过上限返回 413；大请求占名额；读正文；在线程里校验；解析模型；确认 Hub 的密钥；在线程里输出字节；调供应商；释放名额；落库；返回。鉴权失败、411、413、名额已满时都没有读过请求体'
+      - '发给供应商的时限等于 75 秒减去已用时间与写库预留（现有的 write_limit），且不超过 ai_provider_timeout_seconds；读正文也受总时限约束。读正文到点、或剩余时间不足 5 秒（模块常量，测试可替换）时，还没有产生费用，返回 503 AI_BUSY、x-should-retry 为 true（设计没有单列这一情况，登记时定）。查模型用与鉴权相同的时限，超时或读库失败返回 503 AI_STORE_UNAVAILABLE、可重试'
+      - '错误全部用 §2.3 的正文形状与表里的状态、code，每个错误响应都显式带 x-should-retry（true 或 false，值照表），429 带回 retry-after；未预料的异常返回 500、code 为 INTERNAL_ERROR、x-should-retry 为 false；error.type 的取值：400 与 411 为 invalid_request_error，401 为 authentication_error，403 为 permission_error，413 为 request_too_large，429 为 rate_limit_error，504 为 timeout_error，AI_BUSY 为 overloaded_error，其余 5xx 为 api_error；错误正文的 request_id、响应头 X-Acuven-Request-Id 与用量事件的 request_id 是同一个本路由生成的编号，不是中间件的 X-Request-ID；成功与失败都带这个响应头。只影响本路由，其他接口的错误信封不变'
+      - '成功时正文就是供应商应答的原始字节，content-type 为 application/json；用量经现有的 persist_usage 落库，模型名由 278 的函数决定，带 feature 与 conversation_id，request_id 与响应头相同；没确认落库返回 503 AI_USAGE_NOT_PERSISTED 且不重试，暂存与日志沿用现有做法。调用方断开不取消正在进行的供应商调用，做完照常计量；进程停机等原因在供应商调用途中取消任务时，拿不到用量，按「结果不明」记 CRITICAL 后继续抛出取消；应答之后、落库期间被取消，按 persist_usage 现有的取消规则记录'
+      - '「结果不明」与应答核对的每一项各记一条 CRITICAL 日志（固定消息加 request_id、租户与项目公开标识、feature、模型、代号）；带 x-stainless-retry-count 且是非负整数时记一条 INFO 日志；AI_BUSY 与供应商限流各记一条带项目标识的 WARNING。日志、数据库、错误正文都不含请求或应答内容'
+      - '新增 tests/backend/test_ai_anthropic_api.py：§2.3 应用一侧的每一行各一条，断言状态、code、x-should-retry 与供应商调用次数；上面点名的 §7 各行逐条有用例（甲的密钥配乙的客户端编号为 401，夹带其他乙的标识时用量归甲或 400）；同时 3 个大请求时第 3 个得到 AI_BUSY；慢读正文加等名额后发给供应商的时限等于剩余预算；tests/backend/test_ai_billing_down.py 参数化到新路由；tests/backend/test_ai_module_boundary.py 登记新文件。旧接口的用例不改断言即通过'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/ai_api/anthropic_routes.py
+      - app/ai_api/routes.py
+      - app/main.py
+      - tests/backend/test_ai_anthropic_api.py
+      - tests/backend/test_ai_billing_down.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-282
+    title: 长提示计价规则的持续检查：并入现有计价告警，并能列出受影响的项目
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.4「上线后持续检查」：定价规则漏配长提示代码时在现有 usage_pricing_error 告警行报 P1，另加一条只读命令列出项目；计价文档与运维手册写明录价与核对做法。不加新的 Healthchecks 检查。
+    status: ready
+    depends_on:
+      - AIH-TASK-278
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.4 从「漏建模型」起到「处理办法」为止的各条，§7 里「长提示的规则下落」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/services/long_prompt_rules.py：对每个有 ACTIVE 状态 AI 密钥的项目，在当前时刻、以及每条已发布但未生效的规则的生效时刻，分别解析 claude-haiku-5-5 与它的长提示代码命中哪条规则（两个代码都在供应商代码为 anthropic 的目录里用普通读查，不用会加锁的 resolve_model）。只有两种情况算正常：两者命中同一条 MARKUP 规则；或长提示代码命中为它单独定的模型级规则（规则的模型就是长提示代码），且级别不比普通代码命中的那条更宽（按现有的八级顺序）。其他情况都算异常，包括任一方没有命中规则。长提示代码与阈值表从 app/ai_api/billing_model.py 取，不另写一份。目录里没有普通代码、或没有长提示代码时这个成员为 OK、命令退出 0，摘要与命令输出写明没有建这个模型：没建时事件停在 MODEL_UNKNOWN、不扣款，由现有成员告警。「建了」只看有没有代码恰好相同的模型行，已停用（RETIRED）的也算，与计费一致；只有别名不算。例外（优先于前一句，不论普通代码建没建）：长提示代码没有自己的模型行、却是当前有效的别名（不论指向哪个模型）时，会按那个模型的价格扣款，对每个受检项目都算异常、报 P1；未来才生效的别名不查（以上登记时定，设计没有写）'
+      - 'app/repositories/pricing_rules.py 的 resolve_pricing_rule 加一个仅限关键字的参数，让检查用普通读、不加行锁也不拿规则锁；默认行为、计费路径的调用与 SQL 不变，现有用例不改断言即通过'
+      - 'app/services/alerts.py：在 usage_pricing_error 这一行里追加第四个成员 long_prompt_rules，异常时级别 P1，摘要只有项目个数，不含租户、项目标识、金额；DIMENSIONS 的个数、名字、顺序不变；整次请求仍是一个只读事务'
+      - 'app/cli.py 新增只读命令 ai-long-prompt-rules：逐行列出异常的项目公开标识、时刻、两个代码各自命中的规则公开标识与级别（没有命中写 none）；没有异常时打印一行说明；有异常退出 1、没有退出 0、读库失败退出 2；不写库、不写审计'
+      - '测试：新增 tests/backend/test_long_prompt_rules.py，覆盖 §7 那一行的五种情况（落到更宽一级的固定单价、不同倍数、已发布未生效的都报；同一条倍数规则、自己的模型级规则都不报），另加没有可用密钥的项目不算、两种目录缺失、长提示代码只是别名、模型已停用、检查不产生加锁读、命令的三种退出码；tests/backend/test_usage_alerts.py 与 tests/backend/test_internal_alerts.py 只更新这一行的期望文本；tests/backend/test_ai_module_boundary.py 把新的服务文件加进反向例外'
+      - '文档：docs/pricing-engine.md 写长提示代码是什么、什么时候用、首个价格版本的生效时间必须留空、每个租户上线前用试算对两个代码各算一次；docs/runbook.md 写这条 P1 的处理（跑命令、补规则、已扣错的用重算补扣更正）；docs/api.md 的告警维度表与 docs/deployment.md 列出 usage_pricing_error 成员的那一处都补上这个成员'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - app/services/long_prompt_rules.py
+      - app/services/alerts.py
+      - app/repositories/pricing_rules.py
+      - app/cli.py
+      - tests/backend/test_long_prompt_rules.py
+      - tests/backend/test_usage_alerts.py
+      - tests/backend/test_internal_alerts.py
+      - tests/backend/test_ai_module_boundary.py
+      - docs/pricing-engine.md
+      - docs/runbook.md
+      - docs/api.md
+      - docs/deployment.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-283
+    title: 用官方 SDK 验证标准接口：工具循环、文件、错误重试与现有项目的用法
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §7：把官方 Anthropic Python SDK 加进 dev 依赖，用它对着真实启动的应用跑集成测试，Anthropic 一侧用模拟。SDK 只给测试用，运行时不依赖它。
+    status: ready
+    depends_on:
+      - AIH-TASK-281
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §7 里「SDK 兼容」「工具循环回传」「重试」「产品提前放弃」「现有项目的用法」各行，§2.10 各项目的请求形状；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'pyproject.toml 的 dev 依赖加 anthropic，范围为大于等于 1.17、小于 2，并写注释说明原因：1.x 默认发 2023-06-01 且与本仓库一样用 httpx2；2.x 默认发更新的 API 版本，首版接口不接受。只改声明，本机不安装；CI 会按声明装上。应用代码不得导入它'
+      - '新增 tests/backend/ai_sdk_server.py（夹具，不以 test_ 开头，在 tests/backend/conftest.py 注册）：在本机回环地址的临时端口用 uvicorn 起真实应用，模拟的 Anthropic 通过注入 transport 接上，能记录收到的请求并按脚本应答；没装 SDK 时用例失败而不是跳过；不写主机名常量以外的真实地址'
+      - '新增 tests/backend/test_ai_anthropic_sdk.py：普通调用；SDK 自带的工具循环跑两轮，第一轮应答含 thinking、tool_use 与带 file_id 为 null 的 PDF 引用，第二轮 200、工具只执行一次、自动带的 beta 头没有转发；自己写的工具循环；用标准库直接发 HTTP 的纯文本与按格式输出（网店的用法）；图片（去掉 temperature 的票据识别形状）；PDF 带引用；关闭 thinking；按格式输出；带日期的模型名与别名；每次成功恰好一条用量且 feature 与 conversation_id 正确'
+      - '重试：对 §2.3 应用一侧的每一种错误（411 除外：SDK 总会带 Content-Length，由 281 的用例覆盖），用默认重试次数的真实 SDK 调一次，模型调用次数与表一致；用量没存下来、结果不明、超时三种只调一次；模拟的 429 带 retry-after 为 1，避免测试等太久；SDK 抛出的异常类型与状态对应，正文里取得到我们的 code'
+      - '产品提前放弃：模拟 Anthropic 要几秒才答，读超时 1 秒且 max_retries=0 时模型只调一次、最终一条用量；对照组默认重试时日志里能看到重试次数。等待用事件或短时长控制，单个用例不超过 15 秒'
+      - '测试发现 277 至 281 的实现与设计不一致时，在本任务里修正对应文件并在 PR 里逐条写明；允许清单只能补 SDK 实际发出、且设计 §2.2 已放行的字段，不能放行新的能力；补字段时同步补单元用例；需要改本任务路径之外的文件时停下并在 PR 里说明'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - pyproject.toml
+      - tests/backend/ai_sdk_server.py
+      - tests/backend/conftest.py
+      - tests/backend/test_ai_anthropic_sdk.py
+      - app/ai_api/anthropic_request.py
+      - app/ai_api/anthropic_provider.py
+      - app/ai_api/anthropic_routes.py
+      - tests/backend/test_ai_anthropic_request.py
+      - tests/backend/test_ai_anthropic_provider.py
+      - tests/backend/test_ai_anthropic_api.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-284
+    title: 标准接口的计费集成测试：从调用到入账，含长提示、停用恢复与新旧接口并存
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §7 的计费各行：在 MySQL 上从标准接口调用一路跑到账本，证明不多记、不少记、不记错人。只加测试。
+    status: ready
+    depends_on:
+      - AIH-TASK-281
+      - AIH-TASK-282
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §7 里「长提示边界」「别名请求的长提示」「停用与恢复」「旧接口并存」「新项目接入」「租户越权」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 tests/backend/test_ai_anthropic_billing.py，用现有的 MySQL 测试世界与夹具：标准接口调用、outbox 投递到摄取、计价、入账全部走真实代码，只有 Anthropic 是模拟；投递需要的签名与 HTTP 沿用 tests/backend/test_ai_delivery.py 的做法'
+      - '长提示：合计 100000 按普通价、100001 按长提示价入账，全部来自缓存读取的 100001 也按长提示价；用别名、用带日期的模型名请求且合计 100001 都按长提示价；目录里没建长提示代码时事件停在 MODEL_UNKNOWN、钱包不动'
+      - '停用与恢复：PREPAID 租户余额归零后调用得到 403 AI_SERVICE_BLOCKED 且没有请求发往供应商，充值后同一把密钥再调得到 200 并正常扣款'
+      - '新旧接口并存：同一项目先后用两个接口各调一次，恰好两条用量、两笔扣款，request_id 各自对应；两个项目各用自己的密钥与不同 feature 同时调用，用量各归各的，停用其中一个（测试里直接把该项目的 integration_status 改为 DISABLED，应用没有这个入口）后另一个不受影响'
+      - '越权：甲的密钥配乙的客户端编号得到 401；甲的密钥、头里夹带乙的租户或项目标识时，用量仍归甲'
+      - '测试发现实现与设计不一致时停下并在 PR 里说明，不在本任务里改应用代码；共用的夹具定义放在不以 test_ 开头的辅助模块并在 tests/backend/conftest.py 注册，不在用例模块里转引用'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - tests/backend/test_ai_anthropic_billing.py
+      - tests/backend/ai_mysql_world.py
+      - tests/backend/conftest.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-285
+    title: 开放标准接口：边缘 nginx 放行与限速、部署配置、接口文档和运维手册
+    purpose: >-
+      按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.3「nginx 自己产生的 5xx」、§2.7：边缘放行 /anthropic/v1/messages，用真实 nginx 与真实 SDK 验证，补齐部署配置与文档。合并后同机调用方即可访问；没有签发新密钥之前没有调用方。
+    status: ready
+    depends_on:
+      - AIH-TASK-283
+      - AIH-TASK-284
+    acceptance_criteria:
+      - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.3「nginx 自己产生的 5xx」、§2.7 后三条、§6 第三条，§7 里「nginx 自产错误」「地址与查询参数」「边缘配置」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'deploy/nginx/billing.conf：精确 location 放行 /anthropic/v1/messages，client_max_body_size 30m、proxy_read_timeout 90s、单独的限速区每来源每分钟 600 次、突发 120 且带 nodelay；/anthropic/ 下其他路径 404；413、429 与 nginx 自己产生的 502、504 改成的 424 用 §2.3 的正文形状，code 依次为 PAYLOAD_TOO_LARGE、RATE_LIMITED、AI_GATEWAY_UNAVAILABLE，error.type 依次为 request_too_large、rate_limit_error、api_error，413 的 message 与应用自己返回的相同，request_id 为 null；不加 add_header，不开 proxy_intercept_errors，不改其他 location'
+      - 'tests/backend/test_compose.py 断言上面的限制与正文，并断言新 location 没有 add_header；docker-compose.yml 按现有写法加 280 的五个配置项，默认值与 app/core/config.py 相同，由测试比对；现有部署不改 .env 也能起'
+      - '新增 tests/backend/test_ai_edge_gateway.py：用与 docker-compose.yml 相同的 nginx 镜像在 docker 里跑 billing.conf（只替换上游地址、解析器与监听端口，替换规则写在测试里），真实 SDK 经它访问测试上游。上游没启动、处理中被杀、超过读超时三种情况都得到 424 且上游或模型只被调一次；应用自己返回的 502 原样通过并按 x-should-retry 重试；413、429、424 与 200 都带全部安全头；/anthropic/ 下其他路径 404；读超时用例只在测试替换里把 90 秒改短。没有 docker 时跳过（CI 有 docker，且 CI 把跳过判成失败）；容器、端口按 xdist worker 区分并在结束时清理'
+      - 'docs/api.md 新增「标准 AI 接口」一节：请求头、允许的字段、错误表与重试、响应头、等待与重试规则、与旧接口的关系；docs/deployment.md 的 AI 配置表补五个配置项'
+      - 'docs/runbook.md 写：结果不明与应答核对的 CRITICAL 日志怎么处理；AI_BUSY 与 424 分别说明什么；走标准接口的项目只把 AI 密钥交给产品、投递用的签名凭据不交出去，曾经交出去过的一并吊销；上线前要实测的内存与长 PDF 时长（§2.5、§2.6 标明没有实测的两项）；大请求会在边缘容器里短暂落盘、请求结束即删，以及核对没有残留的做法'
+      - '文档不写真实主机名、IP、密钥与客户数据；给各产品看的标准接入说明与 .env.example 的注释样例不在本任务里（Worker 不能改 .env.example），由会话另开 PR，在 PR 的「已知未做」里写明'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #911'
+    allowed_change_paths:
+      - deploy/nginx/billing.conf
+      - docker-compose.yml
+      - tests/backend/test_compose.py
+      - tests/backend/test_ai_edge_gateway.py
+      - docs/api.md
+      - docs/deployment.md
+      - docs/runbook.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
