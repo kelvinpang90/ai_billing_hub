@@ -16408,3 +16408,429 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+  - id: AIH-TASK-286
+    title: 迁移规则：等锁最多三秒，关键表只许在线改表，删除类迁移必须声明前提
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） §2.6 的写法规则：让迁移不会锁住 AI 请求路径，并让删除旧结构的迁移写明从哪个提交起不再使用它。只加规则与测试，没有新迁移。
+    status: ready
+    depends_on: []
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.6 里「等锁上限」「AI 请求路径用到的表」「SAFE_AFTER 声明」三条，与 §7「删除迁移必须声明」「迁移锁」「迁移写法」三行；部署时的兼容检查由 AIH-TASK-287 做；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'alembic/env.py 在线模式下，MySQL 连接的会话级 lock_wait_timeout 为 3 秒，SQLite 不受影响；在连接建立时设置，不能让它提前开启事务、导致 alembic 不提交（用一条真实迁移后重新连接能读到结构来证明）'
+      - '新增 tests/backend/test_migration_rules.py，用 ast 查每个新迁移除 downgrade() 以外的全部代码（含辅助函数与模块级 SQL 常量；op、bind 或连接上的 execute、sa.text、batch_alter_table 都查）。实现时已有的迁移按文件名冻结成清单豁免，另有一条断言钉住清单里最大的修订序号，之后的迁移加不进去；清单之外的都要检查'
+      - 'upgrade() 里有删列、删表、改列名、改表名（op 的对应方法，以及 op.execute 里字面 SQL 的 DROP COLUMN、DROP TABLE、RENAME（含 RENAME COLUMN、RENAME TABLE、RENAME TO，不含 RENAME INDEX 与 RENAME KEY）、CHANGE（有没有 COLUMN 都算），大小写与换行不敏感）时，模块级必须有独占一行、顶格、双引号、等号两边各一个空格的 SAFE_AFTER = "<40 位小写十六进制提交 SHA>"，行尾不带注释；任何迁移只要出现 SAFE_AFTER 字样，全文件就必须恰好是这一行、别处不再提到；只在 SQLite 分支里的删除与改名不要求它；写法稍有不同也失败，因为部署脚本按这一行的原文解析（AIH-TASK-287）。SQL 不是字面量、测试看不懂时也失败并提示改写'
+      - 'upgrade() 改到 ai_client_keys、tenants、projects、ai_providers、ai_models、ai_model_aliases、ai_usage_outbox 任一张时：必须用 op.execute 的字面 SQL，写明 ALGORITHM=INSTANT，或 ALGORITHM=INPLACE 加 LOCK=NONE；同一个迁移里只许这一条 DDL。新建别的表、外键指向这些表不算改它们；只读写数据的语句不算 DDL。加删列、索引、约束、外键（外键从这些表发出）、改列定义都算；DROP TABLE、RENAME TABLE、建删触发器没有 ALGORITHM 写法，允许不写，但同样只许这一条 DDL；这些表不许 TRUNCATE。允许按数据库方言分支：MySQL 分支按上面的规则查，分支只认 if op.get_bind().dialect.name == ''mysql'' 这一种写法，SQLite 分支可用 op 方法，两个分支各算各的，分支之外的代码按 MySQL 查。加外键的在线写法要关掉 foreign_key_checks、加 CHECK 没有在线写法：关外键检查一律不许，这类改动因此会失败，是有意的，真需要时先升设计版本，在文档里写明'
+      - '上面两类规则各有正反例单元测试（样例源码放在测试里，不放进 alembic/versions）；另有一条 MySQL 集成测试：另一个事务占着某张表的元数据锁时，经真实 env.py（用临时目录放样例迁移与 env.py 的副本，不往 alembic/versions 放东西；连到测试自建的临时库，免得碰到 worker 库的版本表）改这张表在约 3 秒后失败，随后别的连接能立即查询这张表'
+      - 'scripts/review_checklist.md 的迁移条目补三点：收紧约束也要写 SAFE_AFTER（测试查不出，靠审查）；删除类改动拆成两次部署；上面那几张表的在线改法。docs/deployment.md 在讲部署顺序的地方新增一小节，写明同样的规则与 SAFE_AFTER 的写法'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - alembic/env.py
+      - tests/backend/test_migration_rules.py
+      - scripts/review_checklist.md
+      - docs/deployment.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-287
+    title: 部署前的迁移兼容检查：线上每个版本都能承受这次迁移才放行
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） §2.6 的部署时检查，做成独立的脚本函数与测试，先不接进部署脚本。
+    status: ready
+    depends_on:
+      - AIH-TASK-286
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.6 第二条「线上正在跑的不一定是上一个提交」全部子项，与 §7「迁移兼容检查」「停着的旧容器」两行，以及「版本不一致时部署另一版」「回滚之后再删列」两行里迁移前拒绝的那一部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 deploy/lib/migration_compat.sh：只定义函数，被 source 时没有任何副作用；不调用 exit，失败时打印原因并返回非零；经 $COMPOSE、log 使用 deploy.sh 已有的约定；本任务不在 deploy.sh 里 source 它，合并后线上部署行为不变'
+      - '对外一个函数，参数是要部署的提交与回滚版本（可为空；提交 SHA 或完整镜像名都收，镜像名取最后一个冒号之后）。取 api、api-b、celery-worker、celery-beat 所有已有容器（运行、停止、反复重启都算，按项目与服务标签用 docker ps -a 查，不在 compose 文件里的遗留 api-b 也算）的镜像标签，加上回滚版本，去重后逐个检查；compose 里还没有 api-b 这个服务时不报错'
+      - '对每个版本：目标提交里有、该版本里没有的 alembic/versions 下的迁移文件，按目标提交里的内容（git show，不读工作区）取 SAFE_AFTER；写了就要求 git merge-base --is-ancestor 成立。只认 AIH-TASK-286 规定的那一行原文；文件里有 SAFE_AFTER 字样却没有恰好一行合法声明时拒绝，除了合法的一行之外还在注释或说明里提到它也一样；目标提交不是 40 位小写十六进制或在 git 里找不到，直接拒绝'
+      - '标签不是 40 位小写十六进制、提交在 git 里找不到、git 命令本身出错、读取容器列表失败，都按不满足处理；没设 BILLING_IMAGE_REPO（演练模式）时打警告并放行，不做检查；没有任何容器也没有回滚版本时放行'
+      - '拒绝时返回非零，每个不满足的组合打一行（两个容器同一版本也各打一行）：哪个容器（或回滚版本）、它的版本、哪个迁移、缺哪个提交，并提示先完整部署含那个提交的版本；检查过程不改任何东西，只执行只读的 git 与 docker 命令'
+      - '新增 tests/backend/test_deploy_migration_compat.py：临时 git 仓库加假 docker，覆盖 §7 列的场景、两个接口版本不同、只有回滚版本不满足、目标比线上旧（没有缺的迁移，放行）、没有 SAFE_AFTER 的迁移放行；断言假 docker 只收到只读命令。临时仓库自己设置提交身份，不读用户的 git 配置'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - deploy/lib/migration_compat.sh
+      - tests/backend/test_deploy_migration_compat.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-288
+    title: 部署时的数据库、缓存与边缘代理：没变不碰，变了只在手动放行时重建
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） §2.4 第 3 至 5 步里关于 MySQL、Redis、边缘 nginx 的部分，做成独立的脚本函数与测试，先不接进部署脚本。
+    status: ready
+    depends_on:
+      - AIH-TASK-287
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.4 第 3 步的中断检查、第 4 步前两条、第 5 步第二条，§2.5 的表里前两行，§2.8 第一张表里 Redis、MySQL、边缘 nginx 与整栈各行（强制重建 nginx 那行除外），§7「中断检查」一行与「不碰运行中的 MySQL 与 nginx」里这些函数能单独验证的部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 deploy/lib/infra.sh：只定义函数，被 source 时没有任何副作用；不调用 exit，失败时打印原因并返回非零；经 $COMPOSE、log 使用 deploy.sh 已有的约定；本任务不在 deploy.sh 里 source 它，合并后线上部署行为不变'
+      - '中断检查：对正在运行的 mysql 与 billing_nginx（paused 算在运行；不在运行、不存在或反复重启的不算变化），比较容器标签 com.docker.compose.config-hash 与 $COMPOSE config --hash 算出的新值。取不到标签或算不出新值时按变了处理。有变化且 BILLING_ALLOW_OUTAGE 不是 1 时返回非零，写明哪个服务会被重建、请手动触发 Deploy；为 1 时放行并记警告。只执行只读命令'
+      - 'Redis 一步：先记下 Redis 所在网络与别名，再执行 up -d --no-build --no-deps redis。命令失败且输出含 has active endpoints 或 needs to be recreated 时，算网络要重建（§7「中断检查」一行里的网络变化按 §2.5 以这一步为准，动手前的检查不查网络）。没放行：docker start 拉回原容器，核对它仍在原网络上、别名 redis 还在，不在就 docker network connect 补回，等健康，返回非零；拉不回来也返回非零并单独写明。放行：$COMPOSE stop 停整栈（不许 down），再重新拉起 Redis。没放行且执行前 Redis 本来就没在跑时没有可拉回的，直接返回非零；放行时不看它之前在不在跑。其他失败原样返回非零，不停任何东西'
+      - 'MySQL 与边缘 nginx 各一个函数，规则相同：在运行、健康且定义没变时，不对它执行任何 up、start、restart；停着（exited、created、dead）或不存在就 up -d --no-build --no-deps；定义变了只在放行时 up。反复重启（docker inspect 的状态为 restarting）且定义没变时不动它，等健康到上限；定义变了则算没在跑，直接 up 成新定义。暂停（paused）返回非零并提示人工处理。定义变了又没放行时返回非零、什么都不做。在运行、定义没变但不健康：先等健康，上限沿用 deploy.sh 的 HEALTH_TIMEOUT_SECONDS，仍不健康返回非零，不自动重启'
+      - '新增 tests/backend/test_deploy_infra.py：用例执行真实脚本文件配假 docker（写法参照 test_deploy.py 的 run_start_database），记录全部 docker 调用并按顺序断言，等待的间隔与上限可由环境变量改短；断言不写死本机路径。覆盖定义变化 × 放行与否、网络变化 × 放行与否、Redis 拉回时缺网络或别名、拉不回来、与网络无关的失败、容器停着与不存在、哈希取不到；没放行时断言没有一条改动命令以运行中的 mysql、billing_nginx 或接口为对象'
+      - '文件头写明每个函数的用途、参数、返回码与它读的环境变量及默认值，接入任务照它调用；deploy.sh 现有的 start_database 与它的测试本任务不动，由 AIH-TASK-292 接入时替换'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - deploy/lib/infra.sh
+      - tests/backend/test_deploy_infra.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-289
+    title: 切换流量指向：只写固定内容，确认真的生效，不生效就退回
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） §2.2 里部署时指定流量走哪个接口的部分，做成独立的脚本函数与测试，先不接进部署脚本。
+    status: ready
+    depends_on:
+      - AIH-TASK-288
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.2 后半「部署时用一个临时文件」与「reload 必须确认生效」、§2.5 里 nginx 配置不能 reload 的处理、§5 里 reload 各行，§7「磁盘与 nginx 不一致」「切流量失败」「指向退不回去」「取消固定前核对别名」四行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 deploy/lib/edge.sh：只定义函数，被 source 时没有任何副作用；不调用 exit，失败时打印原因并返回非零；经 $COMPOSE、log 使用 deploy.sh 已有的约定；本任务不在 deploy.sh 里 source 它，合并后线上部署行为不变。文件头写明每个函数的用途、参数、返回码与它读的环境变量及默认值'
+      - '切流量只有一个函数，参数是 api、api-b 或 both：临时文件 deploy/nginx/runtime/api-target.inc 的两种内容是脚本里的常量，先写同目录临时文件再改名，both 就是删掉文件；nginx -t 不过就恢复原内容并返回非零。指向已经对时也照样 reload。nginx 没在跑时只写文件、不跑 nginx -t 与 reload，由拉起 nginx 后读 /nginx-target 确认'
+      - '确认生效要在 10 秒内同时看到：reload 前记下的工作进程都已退出或在 shutting down，且有新的工作进程；/nginx-target 返回要的值。/nginx-target 在 nginx 容器内经回环地址读；读不到时，判当前指向按「两个都接」处理，确认生效则按没生效处理。退回时删掉文件是安全的：线上 api 在接入前已带别名 billing_api（AIH-TASK-291），nginx 重启也能解析'
+      - '没确认时按 §2.2 退回到 reload 之前 /nginx-target 回答的指向并返回非零；退不回去用另一个返回码表示指向不明，文件留成调用方传入的、当时选定接流量的那个（切给刚换好的那个时留成它），调用方见到它就停手、也不回滚'
+      - '取消固定前，在 nginx 容器里解析 billing_api，必须恰好是两个接口在 billing_nginx 与它们共有的那个网络上的地址，否则保留固定并返回非零。另有一个函数等切流量函数记下的、reload 前就存在的工作进程（含更早留下、正在退出的；经全局变量交接）全部退出，最多 85 秒，到点记日志、返回零'
+      - '更新边缘配置的函数：reload 没生效、BILLING_ALLOW_OUTAGE 不是 1 时返回非零；是 1 时（包括指向不明）先把文件重新写成要的指向，再用 --no-deps --force-recreate 重建 billing_nginx（等健康沿用 HEALTH_TIMEOUT_SECONDS），按容器编号变了、健康、/nginx-target 正确来确认，不比较 PID；仍不对就返回非零'
+      - '新增 tests/backend/test_deploy_edge.py：用例执行真实脚本文件配假 docker（写法参照 test_deploy.py 的 run_start_database），记录全部 docker 调用并按顺序断言，等待的间隔与上限可由环境变量改短；断言不写死本机路径。覆盖 §7 对应四行、reload 返回 0 但没生效、旧配置没有 /nginx-target、nginx 没在跑、旧进程 85 秒不退出、更早留下的旧进程、放行与不放行时的重建'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - deploy/lib/edge.sh
+      - tests/backend/test_deploy_edge.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-290
+    title: 两个接口容器逐个更换与回滚：正在接流量的从不被重建
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） §2.3、§2.4 第 6 步与 §4 里换接口、回滚的规则，做成独立的脚本函数与测试，先不接进部署脚本。
+    status: ready
+    depends_on:
+      - AIH-TASK-289
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.3、§2.4 第 5 步第一条与第 6 步、§4、§5 里接口各行，§7「换好第一个就切过去」「整栈停过后回滚」「流量规则」三行；切流量、等旧进程、取消固定一律调用 AIH-TASK-289 的函数；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 deploy/lib/rollout.sh：只定义函数，被 source 时没有任何副作用；不调用 exit，失败时打印原因并返回非零；经 $COMPOSE、log 使用 deploy.sh 已有的约定；本任务不在 deploy.sh 里 source 它，合并后线上部署行为不变。文件头写明每个函数的用途、参数、返回码与它读的环境变量及默认值'
+      - '接口状态分可用、勉强、没在跑三种，按 §2.4 的表判定，反复重启算没在跑；直接检查在容器内请求 /healthz 与 /healthz/ai，每个请求最多 10 秒，AI 就绪按 deploy.sh 冒烟现有的正文判据。选谁接流量、相同时怎么选，按 §2.4，只定一次；切给刚换好的那个之前重新检查它仍然可用'
+      - '重建接口只有一个函数：流量没有确认指向另一个、而它自己在运行时拒绝执行；等旧工作进程退出后，up -d --no-build --no-deps --force-recreate 这一个，等健康最多 60 秒，再直接检查。脚本里没有不带服务名的 up'
+      - '换两个接口与回滚共用一个入口，参数是模式（部署或回滚）、部署时是否从两个都没在跑开始（与选谁接流量在同一刻判定，即第 5 步）、已选定接流量的接口（回滚时重新选），目标镜像经 BILLING_IMAGE 传给 compose。回滚时已是目标镜像（按镜像 ID 比较，演练模式同样适用）、可用且带别名 billing_api 的不重建；没有回滚版本时不回滚，流量留在原处，返回非零。回滚重新选时两个都不可用，由勉强的那个接，是 §4 写明的第二个例外。第二个换坏时先保持第一个接流量再返回非零；取消固定前把第一个再检查一次，它变坏了就切到刚通过的第二个并返回非零。遇到指向不明立即停手'
+      - '两个都没在跑时一起起，带 --force-recreate（§2.8 第二张表写的“逐个拉起”以 §2.4、§4 为准，是一起），两个都通过后照样核对别名，只有一个通过就固定指向它并返回非零，都没通过也返回非零。从这种状态开始又都没通过时，回滚是两个一起强制重建（§4 写明的例外，重建函数只对它放开检查），之后只有一个通过就固定指向它，都没通过就不固定，两种都返回非零'
+      - '新增 tests/backend/test_deploy_rollout.py：用例执行真实脚本文件配假 docker（写法参照 test_deploy.py 的 run_start_database），记录全部 docker 调用并按顺序断言，等待的间隔与上限可由环境变量改短；断言不写死本机路径。覆盖 §2.8 第二张表里与接口有关的每种起始状态、§7 对应三行、两个都勉强、换第二个途中第一个变坏、回滚途中指向不明；除 §4 的两个例外，每个场景都断言正在接流量的接口从不被重建'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - deploy/lib/rollout.sh
+      - tests/backend/test_deploy_rollout.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-291
+    title: 接入前的准备：接口别名、部署时间上限，并用真实容器验证网络改动不会停掉数据库
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） 部署方案依赖一个判断：网络定义变了时，compose 只停它这次要起的容器，接入之前先用真实 compose 验证；同时把接入要用、但单独合并也无害的两处配置先上线。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-285
+      - AIH-TASK-288
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.5 表里「网络的定义」一行、§10「生产的 compose 在网络要重建时只停 Redis」一条与 §7「网络定义变化，合并触发」一行（跑整个部署脚本的部分归 AIH-TASK-292 的演练）；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 tests/backend/test_deploy_network.py：用测试自带的 compose 小文件起 redis、mysql、billing_nginx、api、api-b 五个同名服务，全部用小镜像代替，只有 redis 用真镜像；直接调用 deploy/lib/infra.sh 的 Redis 一步'
+      - '分别改网段、网关、driver_opts，没放行时断言：返回非零；其余四个容器的编号、启动时间、所在网络与地址都不变，彼此仍能按服务名访问；Redis 在跑、健康、别名还在。放行时断言整栈停下后 Redis 在新网络上起来，再逐个 up 其余四个也都在新网络上健康。网络没变时断言返回零且什么都没重建'
+      - '每个用例的项目名与网段按 xdist worker 区分，网段避开生产那一段，结束时无论成败都清理；没有 docker 时跳过（CI 有 docker，且 CI 把跳过判成失败）'
+      - '.github/workflows/ci.yml 给跑后端用例的 job 装固定版本的 compose 插件，版本与生产相同、按校验和核对；版本与校验和写在 ci.yml 一处，装完后由 ci.yml 的步骤核对，不一致就失败；本机版本不同时照跑，只打印版本。生产版本由 Kelvin 提供或授权只读查询，拿到之前不合并；版本号写在一处，docs/deployment.md 写明生产升级 compose 时要同步改它并重跑'
+      - 'docker-compose.yml 只给 api 在默认网络上加别名 billing_api，不加 api-b，nginx 仍按服务名 api 转发。先上线它，是因为 AIH-TASK-292 首次部署万一被拒绝，磁盘上已是新的 nginx 配置，nginx 之后重启时别名必须已经能解析。它走现有的部署方式，会有一次平常的短暂中断'
+      - '.github/workflows/deploy.yml：只在 workflow_dispatch 时传 BILLING_ALLOW_OUTAGE=1（现有 deploy.sh 不读它），触发器形状不变、不加输入项；构建 8 分钟、部署 22 分钟、SSH 21 分钟，测试断言新值、两个 job 合计不超过 30、以及一定设了 BILLING_IMAGE_REPO'
+      - '测试证明判断不成立时停下：不改函数凑结果，回到 Issue #916 升版本'
+      - '本任务由会话实现，不交给 Worker：它要改 .github/ 并在本机起真实容器。只改本任务 allowed_change_paths 里的文件；不装依赖；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付、由 Kelvin 合并。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - tests/backend/test_deploy_network.py
+      - .github/workflows/ci.yml
+      - deploy/lib/infra.sh
+      - tests/backend/test_deploy_infra.py
+      - docs/deployment.md
+      - docker-compose.yml
+      - tests/backend/test_compose.py
+      - .github/workflows/deploy.yml
+      - tests/backend/test_deploy.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-292
+    title: 接入两个接口容器：部署改为逐个更换，会中断的改动等手动触发
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） 把前几项接进 compose、nginx、部署脚本与工作流，合并即上线。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-290
+      - AIH-TASK-291
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §2.1、§2.2、§2.4、§2.5、§2.8，与 §7 里「两个容器配置一致」「/nginx-target 的访问范围」「命令清单」「每个服务都有人管」「不碰运行中的 MySQL 与 nginx」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'docker-compose.yml 与 docker-compose.prod.yml：api 与新增的 api-b 共用一个锚点，除服务名外完全相同（测试比对两份文件合并后的结果）；两者在默认网络上有别名 billing_api，不接 proxy_net、不发布端口；不给 billing_nginx 加依赖、不改 mysql 与 billing_nginx 与网络的定义，mysql 与 billing_nginx 用 config --hash、网络用 compose config 输出的 networks 段前后比对证明；只改 compose 里 BILLING_AI_INGEST_BASE_URL 的默认值，应用自己的默认值不变'
+      - 'deploy/nginx/billing.conf：按 §2.2 加变量、runtime 目录的 include、proxy_next_upstream 三行、只许回环访问的 /nginx-target（按 $realip_remote_addr 判断）；没有 non_idempotent（测试钉住）；deploy/nginx/runtime/ 进 .gitignore。monitor.sh 与 log_ship.sh 的名单加 api-b（现有测试要求名单与 compose 一致）'
+      - 'deploy.sh 按 §2.4 的九步重写第 1 至 7 步，source deploy/lib 下四个文件，删掉 start_database；动手前用不接网络的一次性容器对新配置跑 nginx -t，镜像与挂载从 compose 合并后的配置里取、不写死，且不依赖主机上没有的工具。回滚版本取 .last-good-deploy，没有记录或记录里没有镜像名则取 api 容器镜像（停着的也算），本机没有就先拉，拉不到就停。测试从脚本里提取全部会动容器的命令，与 §2.8 第一张表一致，且每条 up 都带 --no-deps 与 --no-build；每个 compose 服务恰好属于一步；合并触发时对 §2.8 每种起始状态都不动运行中的 MySQL 与 nginx'
+      - '合并前三件事的结果写进 PR：AIH-TASK-291 已部署、线上 api 已带别名 billing_api（由 Kelvin 执行或授权核对）；在本机按 §7 第一行完整演练一次（持续请求、长请求、慢速上传、旧布局升级、改网络后按合并触发部署）；§8 第 1 步的余量核对由 Kelvin 执行或授权，可用内存低于 1.5 GB 就不合并、回来讨论'
+      - 'PR 正文写明：合并后到 AIH-TASK-293 完成之前，运维手册里改 .env 后直接 docker compose up -d 的步骤会同时重建两个接口，期间改 .env 一律手动触发 Deploy'
+      - '本任务由会话实现，不交给 Worker：它要改 .github/ 并在本机起真实容器。只改本任务 allowed_change_paths 里的文件；不装依赖；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付、由 Kelvin 合并。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - docker-compose.yml
+      - docker-compose.prod.yml
+      - deploy/nginx/billing.conf
+      - deploy/deploy.sh
+      - deploy/lib/infra.sh
+      - deploy/lib/edge.sh
+      - deploy/lib/rollout.sh
+      - deploy/monitor.sh
+      - deploy/log_ship.sh
+      - .gitignore
+      - tests/backend/test_deploy.py
+      - tests/backend/test_compose.py
+      - tests/backend/test_deploy_infra.py
+      - tests/backend/test_deploy_edge.py
+      - tests/backend/test_deploy_rollout.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+  - id: AIH-TASK-293
+    title: 部署没做完要报警，并更新部署文档与运维手册
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8） 巡检发现只剩一个接口在接流量时报警；把新的部署流程、手动放行与回滚限制写进文档。
+    status: ready
+    depends_on:
+      - AIH-TASK-292
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v8）逐条一致，本任务对应 §5 表后的巡检与手动回滚各条、§8 倒数第二段，以及 §8 任务拆分第 6 项；名单加 api-b 已由 AIH-TASK-292 做；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'deploy/monitor.sh：临时文件 deploy/nginx/runtime/api-target.inc 存在超过 30 分钟（按秒比）报 P2，并入现有的 services 检查，不新增 Healthchecks 检查；写明文件里指向哪个接口（注明是文件里写的、以 nginx 实际回答为准；内容认不出就写无法识别，照样报）、已存在多久、去看运维手册哪一节；文件不存在、时间读不到或时间在未来时不报；已存在多久按整分钟写。路径与时限可由环境变量改，时限只收 1 至 5 位、不以 0 开头的正整数，其他一律退回 30'
+      - 'tests/backend/test_deploy.py：执行真实函数，覆盖没有文件、29 分钟、31 分钟、时间读不到、非法时限；写法参照现有的 Celery 队列用例'
+      - 'docs/deployment.md：部署顺序、两个接口、固定流量、什么改动会被拒绝并要手动触发、手动触发会断多久、§5 的时间上限表与超时被切断后怎么办、被拒绝时的三种提示各怎么办、迁移兼容检查拒绝后怎么办；七个服务改成八个的地方只改描述现状的，历史验证记录不改'
+      - 'docs/runbook.md：新增一节「部署中断或只剩一个接口」，按现有小节结构（怎么发现、影响什么、立刻做什么、恢复、绝不能做什么）；所有改 .env 后直接 docker compose up -d 的步骤改成手动触发 Deploy、ref 填 .last-good-deploy 里的 SHA（与线上容器的标签不一致时先停下查上一次 Deploy），并写明不要直接在主机上跑 deploy.sh 的原因，PR 里列出改了哪几处；「应急退回」那一步例外，按 §8 改成按服务名逐个手动换，换之前先读 /nginx-target，不是 both 就先换没在接流量的那个，健康后删掉临时文件并 reload、读到 both 再换另一个；灾难恢复里在新主机上直接跑 deploy.sh 的那一步是例外，照旧，写明要带的镜像仓库变量；整栈本来就停着的灾难恢复步骤保留 up -d；读接口日志与 /tmp 的步骤写明要看两个接口'
+      - '回滚两条限制写进运维手册：回滚到本设计之前的版本会中断一次并留下 api-b 要手动删；回滚到比上一个成功版本更早的版本之前，要列出两版之间写了 SAFE_AFTER 的迁移，目标不含那个提交就不能回滚'
+      - '文档不写真实主机名、IP、密钥与客户数据'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；除测试夹具对本 worker 测试库执行的迁移外不对任何数据库执行迁移；不连生产、不登录主机；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #916'
+    allowed_change_paths:
+      - deploy/monitor.sh
+      - tests/backend/test_deploy.py
+      - docs/deployment.md
+      - docs/runbook.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
