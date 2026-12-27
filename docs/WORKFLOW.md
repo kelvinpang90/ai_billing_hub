@@ -1,8 +1,8 @@
 # WORKFLOW — 双 agent 开发流程
 
-> Claude Code 与 Codex 一个实现、另一个独立审查 · Kelvin 最终验收。
+> Claude Code 与 Codex 一个实现、另一个独立审查 · 会话按 §4 合并，几类 PR 先问 Kelvin。
 > **这份是流程的唯一事实来源**，`CLAUDE.md` 与 `AGENTS.md` 里的角色说明都指回这里。
-> 最后更新：2026-10-13
+> 最后更新：2026-12-27
 
 ---
 
@@ -10,9 +10,9 @@
 
 | 角色 | 是谁 | 能做 | 不能做 |
 | --- | --- | --- | --- |
-| **开发者** | 人手动开发：Claude Code（本机）；OpenClaw Worker：由控制面的提供方开关决定（2026-10-13 起 Codex） | 写设计、写代码与测试、开 PR、按审查意见修改 | 自己合并 |
+| **开发者** | 人手动开发：Claude Code（本机）；OpenClaw Worker：由控制面的提供方开关决定（2026-10-13 起 Codex） | 写设计、写代码与测试、开 PR、按审查意见修改；人手动开发的会话按 §4「谁来合并」合并自己的 PR | 没过审查或 CI 就合并；§4 列出的几类 PR 不问 Kelvin 就合并；Worker 的 run 一律不合并 |
 | **审查者** | 人手动开发：`scripts/codex-review.ps1`，默认 Codex（`codex exec -s read-only`），`-Reviewer claude` 为只读 Claude Code；OpenClaw Worker：开发者以外的另一个（2026-10-13 起 Claude Code） | 读设计与 diff、按清单审查、发判定 | **改任何文件、push、合并** |
-| **验收者** | Kelvin | 触发审查、裁决分歧、点 Squash and merge | — |
+| **验收者** | Kelvin | 裁决分歧、决定 §4 列出的几类 PR 是否合并 | — |
 
 > 下文的「Claude」「Codex」按人手动开发的默认分工分别指开发者、审查者；Worker 里分工对调时规则不变，署名前缀 `## 🔧 CLAUDE RESPONSE` / `## 🔍 CODEX REVIEW` 是机器校验的固定写法，不随实际是谁而改。开发者读根目录的 `CLAUDE.md` / `AGENTS.md`（同一份实现者规则），审查者的规则在 [审查清单](../scripts/review_checklist.md)「审查者守则」。
 
@@ -47,7 +47,7 @@
         │   REQUEST_CHANGES → Claude 逐条修 → push → 回到 CI
         └── APPROVE → 转正式 PR
                               ↓
-                   Kelvin Squash and merge
+          会话 Squash and merge（§4 列出的几类先问 Kelvin）
 ```
 
 ⚠️ **合并之后没有步骤。** `main` 受保护、不能直接推，任何「合并后再补记录」都得另开一个闸门外的 PR。所以**任务记录与审查教训必须在合并前完成**：勾选项随 PR 一起进 `main`，任务记录写在 PR 描述里。这也和 [TODO.md](TODO.md) 顶部「做完把 `[ ]` 改成 `[x]`，任务记录写在 PR 描述里」的约定对齐。
@@ -115,7 +115,15 @@
    `codex-review.ps1` 会先查这两样，**不满足就不调 Codex**——配额不花在注定被打回的材料上
 6. 跑 `scripts\codex-review.ps1 -Pr <N> -Post`
 7. `REQUEST_CHANGES` → Claude 发 `## 🔧 CLAUDE RESPONSE` 逐条回应（格式见 §6，**已修必须给 `完整 SHA · 文件:行`**）→ 修 → push → 回到 5
-8. `VERDICT: APPROVE` → Draft 转正式 PR，等 Kelvin 合并
+8. `VERDICT: APPROVE` → Draft 转正式 PR，按下面「谁来合并」合并
+
+### 谁来合并
+
+Kelvin 2026-12-27 定，只管人手动开发的会话开的 PR；OpenClaw Worker 的 PR 不变（见 §1）。
+
+- **会话自己合并**：最近一次 `VERDICT: APPROVE` 的 `reviewed-head` 就是当前头，且 CI 全绿。会话自己在后台等 CI 与审查，不请 Kelvin 回来催；合并后核对部署，再告诉他结果。
+- **登记任务的 PR**：Kelvin 已批准设计与任务清单的，就算同意合并，不再问第二次；登记时补了他没看过的规则、或任务超出那份清单的，先问。
+- **合并前仍先问 Kelvin**：改变收费或扣款的；改变登录或权限的；改变个人数据的保存或查看范围的；含数据库迁移的；改 `.github/workflows/` 的；页面外观有变化而视觉稿没经他确认的；改本节合并规则的。拿不准属不属于时，先问。设计闸门通过不等于这些 PR 可以自己合并。
 
 复审（第二轮起）时脚本会把**上轮审查、本轮回应、本轮相对上轮的增量 diff**（口径见下）一并放进材料，
 Codex 逐条核对回应，并把与修复无关的范围扩张判为阻断。**第三轮起回应里必须有 `### 完整影响面`**——
