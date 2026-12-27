@@ -422,8 +422,11 @@ def test_receipt_image_without_temperature(ai_sdk_server: SdkServer) -> None:
 
     result = client.messages.create(model=MODEL, max_tokens=512, messages=messages)
     # 迁移前的写法带 temperature：标准接口不接受，没有请求发往 Anthropic。
+    # SDK 本身不再收 temperature 这个参数，经 extra_body 照原样发出。
     with pytest.raises(server.sdk.BadRequestError) as caught:
-        client.messages.create(model=MODEL, max_tokens=512, temperature=0, messages=messages)
+        client.messages.create(
+            model=MODEL, max_tokens=512, messages=messages, extra_body={"temperature": 0}
+        )
 
     assert json.loads(result.content[0].text) == {"total": "12.50"}
     assert server.provider.bodies() == [{"model": MODEL, "max_tokens": 512, "messages": messages}]
@@ -526,7 +529,8 @@ RETRY_CASES = [
     RetryCase("AI_AUTH_FAILED", 401, False, False, _wrong_key),
     RetryCase("AI_SERVICE_BLOCKED", 403, False, False, _blocked),
     RetryCase("MODEL_NOT_ALLOWED", 400, False, False, _body(model="claude-unknown")),
-    RetryCase("VALIDATION_ERROR", 400, False, False, _body(temperature=0.5)),
+    # SDK 不收 temperature 参数：经 extra_body 发出，才打得到 Hub。
+    RetryCase("VALIDATION_ERROR", 400, False, False, _body(extra_body={"temperature": 0.5})),
     RetryCase("PAYLOAD_TOO_LARGE", 413, False, False, _too_large),
     RetryCase("AI_BUSY", 503, True, False, _busy),
     RetryCase(
@@ -568,7 +572,8 @@ RETRY_CASES = [
     RetryCase("AI_USAGE_NOT_PERSISTED", 503, False, True, _usage_lost),
 ]
 
-# SDK 按状态选的异常类型。
+# SDK 1.x 的 `_make_status_error` 按状态选的异常类型：4xx 各有专门的类，
+# 529 以外的 5xx 一律是 InternalServerError（502、503、504 都没有专门的类）。
 _SDK_ERRORS = {
     400: "BadRequestError",
     401: "AuthenticationError",
@@ -576,8 +581,8 @@ _SDK_ERRORS = {
     413: "RequestTooLargeError",
     429: "RateLimitError",
     502: "InternalServerError",
-    503: "ServiceUnavailableError",
-    504: "DeadlineExceededError",
+    503: "InternalServerError",
+    504: "InternalServerError",
 }
 
 
@@ -650,7 +655,10 @@ def test_giving_up_early_with_default_retries_shows_the_retries_in_the_log(
     caplog.set_level(logging.INFO, logger="app.ai_api.anthropic_routes")
     server = ai_sdk_server
     server.provider.default = _slow
-    client = server.client(feature=FEATURE, conversation_id="conv-control", timeout=READ_TIMEOUT)
+    # 2 即 SDK 默认的重试次数；写明，这样用例时长不随 SDK 的默认值变。
+    client = server.client(
+        feature=FEATURE, conversation_id="conv-control", timeout=READ_TIMEOUT, max_retries=2
+    )
 
     with pytest.raises(server.sdk.APITimeoutError):
         client.messages.create(model=MODEL, max_tokens=64, messages=ask())
