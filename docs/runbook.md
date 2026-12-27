@@ -1459,7 +1459,8 @@ N 个扫描，认领并计费到期的事件（`RECEIVED`，或退避到期的 `
 
 | 信号 | 说明 |
 | --- | --- |
-| `usage_pricing_error` 变 P2（2026-11-21 起这一行合并 `usage_pricing_error`、`usage_fx_rate_error`、`usage_model_unknown` 三个成员，共用 `ai_billing_hub usage_pricing_error` 一个检查） | 有事件停在某个错误状态。正文按成员列出 `usage_pricing_error <级别>: … \| usage_fx_rate_error <级别>: … \| usage_model_unknown <级别>: …`，是 P2 的那个成员就是事件所在的状态。每个成员的摘要有条数、最早接收时刻与至多 3 个细分码（`NO_PROVIDER_PRICE`、`MISSING_PROVIDER_COMPONENT`、`NO_PRICING_RULE`、`MISSING_RULE_COMPONENT`） |
+| `usage_pricing_error` 变 P2（2026-11-21 起这一行合并 `usage_pricing_error`、`usage_fx_rate_error`、`usage_model_unknown` 三个成员，共用 `ai_billing_hub usage_pricing_error` 一个检查；AIH-TASK-282 起加第四个成员 `long_prompt_rules`，见下一行） | 有事件停在某个错误状态。正文按成员列出 `usage_pricing_error <级别>: … \| usage_fx_rate_error <级别>: … \| usage_model_unknown <级别>: … \| long_prompt_rules <级别>: …`，是 P2 的那个成员就是事件所在的状态。每个错误状态成员的摘要有条数、最早接收时刻与至多 3 个细分码（`NO_PROVIDER_PRICE`、`MISSING_PROVIDER_COMPONENT`、`NO_PRICING_RULE`、`MISSING_RULE_COMPONENT`） |
+| `usage_pricing_error` 变 **P1**，成员 `long_prompt_rules P1`（设计闸门 #911 v7 §2.4，AIH-TASK-282） | 定价规则漏配了长提示代码 `claude-haiku-5-5:over-100k`：有可用 AI 密钥的项目里，长提示代码此刻、或在某条已发布未生效的规则生效时，会命中与普通代码不配套的规则，**正在或将要静默扣错**（不会进错误状态）。摘要只有项目个数，例如 `1 project with a long-prompt rule mismatch`；按下面「长提示规则漏配」处理 |
 | `usage_failed` 变 P2 / **P1** | 有 `FAILED_FINAL`，或有 `FAILED_RETRYABLE` 已尝试 ≥ 3 次。**P1** = 有 `LEDGER_CONFLICT`（同一事件已有金额不同的账本行，只可能是缺陷）或 `AMOUNT_OUT_OF_RANGE`（计算结果超出 DECIMAL(20,8)） |
 | `usage_processing_backlog` 变 P2 / **P1** | 最早的可处理事件等了 > 5 分钟（> 30 分钟 P1），或有租约过期仍未回收的 `PROCESSING`（> 10 分钟 P1 = **回收任务本身停了**）。摘要有到期数、`PROCESSING` 数、最早认领时刻、过期数。另两段（AIH-TASK-158，设计闸门 #565 v6 §2「告警」）接在后面，各报 P2：**缺失对账单** `<n> statements missing, earliest period <YYYY-MM>` = 某期到期后 6–30 小时内仍有合格租户没有对账单（没有时是 `0 statements missing`），按「月度对账单」一节处置；**晚到用量** `late usage 24h <a>/<b> rows (<x>%), <y>% of amount` = 最近 24 小时入账的预付用量里，过了原用量月 cut-off 才入账的条数或金额占比 ≥ 1%（宽限日内入账的上月用量不算），投递链路有延迟，按下面积压的处置查根因。第六段（AIH-TASK-250，设计闸门 #755 v1 §2「告警」）报 P2：**供应商成本未对账** `provider cost <code>,<code> not reconciled for <YYYY-MM>`（供应商代码按字母升序）= 上一个 UTC 月结束后第 9 至 12 天（`月末 + 9 天 ≤ now < 月末 + 12 天`，只报 72 小时，之后自动回到 OK，不长期遮住同一检查后来的故障）内，该月有经 AI 模块的已处理用量的供应商还没有当前对账记录；处置：到管理端「Provider costs」页录入上月 Console 成本页的消耗额（不含税）。首个对账月之前的月份不报；没有要报的时是 `provider cost reconciled or not due`。摘要恰好 `<积压>; <PROCESSING>; <过期租约>; <缺失对账单>; <晚到用量>; <供应商成本>`，级别取最严重的一段 |
 | `wallet_negative_balance` 变 P2 / **P1** | 一行合并负余额与钱包核对（设计闸门 #474 v13 §2「告警」），摘要恰好 `<负余额部分>; <核对部分>`，只有计数与日期。P2：有钱包余额 < 0（§7 第 7 条接受透支；停机规则仍是 `balance <= 0`，ADR-0010；摘要 `<n> wallets below zero`）；或核对从未完成（`reconciliation never completed`）、最近一次完成超过 30 小时（末尾 `stale`）；或有时钟异常的运行（`clock anomaly <行数>`）。**P1** = 核对发现余额与账本不一致（`inconsistent <M>` 或 `later inconsistent <K>` 大于 0），按下面「钱包核对发现不一致」处理。摘要末尾出现 `; payments: …` 时是支付的判据（AIH-TASK-175，设计闸门 #580 v3 §2「告警」；AIH-TASK-181，设计闸门 #585 v3 §2「告警」：未结案的复核一直报到结案、24 小时内的争议与退款、过期一小时仍 `PENDING`），按下面「支付：复核、事件冲突、事件积压与配置（`wallet_negative_balance` 告警的支付部分）」处理（争议与退款也在那一节） |
@@ -1531,6 +1532,45 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 
 缺失对账单（AIH-TASK-158）：按下面「月度对账单」一节处置 —— 先看 AIH-TASK-157 写的生成失败日志
 （`Statement generation failed`），再用管理端补生成（AIH-TASK-159 上线之后）。
+
+#### 长提示规则漏配（`long_prompt_rules` P1）
+
+依据：设计闸门 #911 v7 §2.4「上线后持续检查」（AIH-TASK-282）。Haiku 5.5 提示超过 100,000 token 的请求以长提示代码
+`claude-haiku-5-5:over-100k` 上报计价（见 [pricing-engine.md「长提示代码」](pricing-engine.md#长提示代码)）。规则按八级往下找，
+只给普通代码 `claude-haiku-5-5` 配了模型级规则时，长提示代码会落到更宽的一级：用错倍数，或落到固定单价按普通价扣。这不会让
+事件进错误状态，只有这个成员会报。
+
+判定：对每个有 `ACTIVE` AI 密钥的项目，在当前时刻、以及每条已发布但未生效的规则的生效时刻，分别解析两个代码命中的规则。只有两种
+情况正常：两者命中**同一条 `MARKUP`** 规则；或长提示代码命中**为它单独定的模型级规则**，且级别不比普通代码命中的那条更宽。其他一律
+P1，包括任一方没有命中规则、两者命中同一条 `FIXED_RATE` 规则。目录里没建其中一个代码时这个成员为 OK，摘要写明
+`<代码> not in catalog`（事件停在 `MODEL_UNKNOWN`、不扣款，由 `usage_model_unknown` 报）；长提示代码没有自己的模型行、却是此刻
+有效的别名时，计费会按别名指向的模型扣款，每个受检项目都算异常，摘要写 `claude-haiku-5-5:over-100k is an alias`。
+
+1. **列出项目**（只读：一个只读事务，不写库、不写审计；不打印租户、金额与倍数）：
+
+   ```bash
+   docker compose exec -T api python -m app.cli ai-long-prompt-rules
+   ```
+
+   退出码：`0` 没有异常（打印一行说明，没建模型时写明 `not in catalog`）；`1` 有异常；`2` 读库失败（只打印异常类名，重跑即可）。
+   有异常时每行一条：
+
+   ```text
+   <项目 public_id> <时刻 UTC> claude-haiku-5-5 <规则 public_id> <级别> claude-haiku-5-5:over-100k <规则 public_id> <级别>
+   ```
+
+   没有命中的一方写 `none`（不带级别）；长提示代码只是别名时行尾另有 `alias-of <模型代码>`。时刻是当前时刻的，表示**此刻已经在
+   扣错**；是未来时刻的，是某条已发布未生效的规则生效之后才会扣错，在那之前补上就不会扣错。
+2. **补规则**：在管理端「定价规则」给长提示代码发布它自己的模型级规则，级别与普通代码命中的那条相同或更窄（客户给普通代码配了
+   `CUSTOMER_PROVIDER_MODEL`，长提示代码也配一条 `CUSTOMER_PROVIDER_MODEL`；项目级同理），价格按长提示价（普通价的 5 倍）定；或者
+   把两者都放回同一条 `MARKUP` 规则。只是别名的情况：在 AI 目录里把 `claude-haiku-5-5:over-100k` 建成**自己的模型**并录价（别名段
+   不能改指向，要先截断那一段），再补规则。发布后用管理端试算对两个代码各算一次，再跑一次第 1 步，确认退出 `0`。
+3. **更正已扣错的**：第 1 步里时刻是当前时刻的项目，从漏配的规则生效起已经按错误规则扣了款。按 [Rebill](#rebill) 一节，用重算补扣
+   更正这些事件（筛选：该项目、模型代码 `claude-haiku-5-5:over-100k`、漏配规则生效以来；更正规则选第 2 步补上的规则）。未来时刻的
+   不用更正。
+
+- 告警在第 2 步发布后的下一轮巡检（最多约 5 分钟）转绿；规则改错后最多约 5 分钟就会报，未生效的规则在生效之前就会报。
+- **不要**为了消告警把长提示代码从目录里停用或改成别名：停用的模型照样计费（仍算「建了」），改成别名会按别名指向的模型扣款。
 
 ### 恢复
 

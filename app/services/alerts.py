@@ -17,8 +17,9 @@ outbox 积压，设计闸门 #181 v2 §2「告警维度」，AIH-TASK-032）往�
 内，有范围内已处理事件的供应商仍没有当前对账记录 P2；同样不加维度。
 2026-11-21（Kelvin 定，给别的项目腾 3 个 Healthchecks 位置）五个维度并成两行：
 `fx_fetch` 并进 `fx_stale`，`usage_fx_rate_error`、`usage_model_unknown` 并进
-`usage_pricing_error`，见「合并维度」。`fx_unpublished`（设计闸门 #908 v1）同样只是 `fx_stale`
-那一行的成员，不加检查。
+`usage_pricing_error`，见「合并维度」。长提示规则的持续检查 `long_prompt_rules`（设计闸门 #911
+v7 §2.4，AIH-TASK-282）是 `usage_pricing_error` 那一行的第四个成员，同样不加检查。
+`fx_unpublished`（设计闸门 #908 v1）同样只是 `fx_stale` 那一行的成员，不加检查。
 
 ⚠️ **维度查询全是普通读，不拿 `fx_rate_locks`**（设计 v3）：告警只是提示，
 不参与计费，不应让发布等它。整次请求一个只读事务，从不提交。
@@ -79,6 +80,7 @@ from app.repositories.usage_events import count_conflicts_since
 
 # ⚠️ 整个模块 import、用时取属性：`FIRST_RECONCILIATION_MONTH` 不拷进本模块的命名空间，
 # 测试 monkeypatch 那个模块上的常量才生效。
+from app.services import long_prompt_rules as long_prompt_checks
 from app.services import provider_cost_reconciliation as provider_costs
 from app.services.auth import utc_now
 from app.services.fx_rates import quote_date_of
@@ -395,6 +397,19 @@ def usage_fx_rate_error(session: Session, context: AlertContext) -> AlertResult:
 def usage_model_unknown(session: Session, context: AlertContext) -> AlertResult:
     """P2 when any event is in MODEL_UNKNOWN (§84: the reported model resolves to nothing)."""
     return _error_state(session, UsageEventStatus.MODEL_UNKNOWN)
+
+
+def long_prompt_rules(session: Session, context: AlertContext) -> AlertResult:
+    """P1 when a checked project's long-prompt code resolves to a rule other than the two accepted
+    ones (design gate #911 v7 §2.4「上线后持续检查」, AIH-TASK-282).
+
+    判定见 app/services/long_prompt_rules.py；普通读，不拿 `pricing_rule_locks`。摘要只有项目
+    个数与目录说明（没建的代码、只是别名的代码），不含租户、项目标识与金额；具体项目由
+    `python -m app.cli ai-long-prompt-rules` 列出。
+    """
+    report = long_prompt_checks.check(session, context.now)
+    level = AlertLevel.P1 if report.mismatches else AlertLevel.OK
+    return AlertResult(level, long_prompt_checks.summary(report))
 
 
 def usage_failed(session: Session, context: AlertContext) -> AlertResult:
@@ -1054,11 +1069,13 @@ FX_MEMBERS: Final[tuple[Dimension, ...]] = (
     Dimension("fx_stale", fx_stale),
     Dimension("fx_unpublished", fx_unpublished),
 )
-# AIH-TASK-032（设计闸门 #181 v2 §2「告警维度」）的三个错误状态，按设计表的顺序。
+# AIH-TASK-032（设计闸门 #181 v2 §2「告警维度」）的三个错误状态，按设计表的顺序；第四个是
+# 长提示规则的持续检查（设计闸门 #911 v7 §2.4，AIH-TASK-282），不加 Healthchecks 检查。
 USAGE_UNPRICED_MEMBERS: Final[tuple[Dimension, ...]] = (
     Dimension("usage_pricing_error", usage_pricing_error),
     Dimension("usage_fx_rate_error", usage_fx_rate_error),
     Dimension("usage_model_unknown", usage_model_unknown),
+    Dimension("long_prompt_rules", long_prompt_rules),
 )
 
 
@@ -1076,7 +1093,8 @@ def fx_rates(session: Session, context: AlertContext) -> AlertResult:
 
 
 def usage_unpriced(session: Session, context: AlertContext) -> AlertResult:
-    """`usage_pricing_error`, `usage_fx_rate_error` and `usage_model_unknown` in one line."""
+    """`usage_pricing_error`, `usage_fx_rate_error`, `usage_model_unknown` and
+    `long_prompt_rules` in one line."""
     return _merge(session, context, USAGE_UNPRICED_MEMBERS)
 
 
@@ -1169,6 +1187,7 @@ __all__ = [
     "fx_fetch",
     "fx_rates",
     "fx_stale",
+    "long_prompt_rules",
     "outbox_backlog",
     "quote_date_of",
     "render",
