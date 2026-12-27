@@ -1,7 +1,7 @@
 # Acuven Central AI Billing Platform
 ## Product Requirements & Technical Implementation Specification
 
-**Version:** 1.12  
+**Version:** 1.13  
 **Status:** V1 Development Specification — Revised after architecture and financial review  
 **Owner:** Acuven Technology Sdn Bhd  
 **Primary Market:** Malaysia  
@@ -25,6 +25,7 @@
 | 1.10 | 2026-10-30 | Normative. Pricing rules can be scoped to one project of a customer (design gate #507 v4, product owner decision of 2026-10-30). **§16** resolution order is now eight levels: three project levels (project + provider + model, project + provider, project default) before the five existing ones; a project-level rule only matches events of its own project, a project without one is resolved from the customer levels exactly as before, and a matched `FIXED_RATE` rule lacking a component does not fall through. **§59** an admin can assign a pricing rule to one project of a customer. **§74.3** `pricing_rules` gains `project_id`. **§141** states the convention "one project corresponds to one module of one product line" (not stored as data) and that pricing per project is done with project-level rules. |
 | 1.11 | 2026-12-19 | Normative, one rule. **§17.1** previously showed every fetched FX rate waiting for an administrator. It now defines the approval workflow for automatic retrieval: a fetched quote newer than the rate in effect and within 3% of it is published by the system with an audit record; anything else stays a draft, raises an alert, and waits for an administrator. Design gate #908 v1, ADR-0022. |
 | 1.12 | 2026-12-27 | Normative. Every Acuven product calls AI providers through one **standard interface** of the AI Module, and existing products migrate to it (product owner decisions of 2026-12-27; rationale and costs in `docs/adr/ADR-0023-standard-ai-interface.md`; implementation design is design gate #911 v7). Added **§141.7**. Amended to match: §2.1 (who calls providers), §3.3 and §126 (addenda: usage reporting by `ai_chatbot_demo` and `acuven_aichat` is no longer planned), §34 (transcription goes through the AI Module), §107 (provider-native bodies on the standard interface), §121 and §135 (the gateway exclusion now covers third-party systems only), and §141.1, §141.4, §141.5, §141.6. |
+| 1.13 | 2026-12-27 | Normative, transcription only (product owner decisions of 2026-12-27; implementation design is design gate #927 v3). **§141.7**: the project key is carried in the request header the provider's official SDK uses; audio and transcripts join the content that is never stored or logged; the transcription path and its metering source are named. **§34** points at the approved design. |
 
 ## Document Navigation
 
@@ -1524,7 +1525,7 @@ AUDIO_MINUTE
 
 Do not force speech usage into `input_tokens/output_tokens`.
 
-**2026-12-27 addendum:** Transcription for Acuven products goes through the AI Module under the rules of §141.7, metered as `AUDIO_SECOND`, with its own design gate. It must be live before the first paying Chatbot customer, because installations sold to customers include voice. Until then only an instance of the internal metered-only tenant may transcribe directly.
+**2026-12-27 addendum:** Transcription for Acuven products goes through the AI Module under the rules of §141.7, metered as `AUDIO_SECOND` (design gate #927 v3). It must be live before the first paying Chatbot customer, because installations sold to customers include voice. Until then only an instance of the internal metered-only tenant may transcribe directly.
 
 ---
 
@@ -4750,11 +4751,12 @@ Convention (product owner, 2026-10-30): one project corresponds to one module of
 Added in v1.12 (product owner, 2026-12-27). Rationale and costs: `docs/adr/ADR-0023-standard-ai-interface.md`. Implementation design: design gate #911 v7.
 
 - Every Acuven product calls AI providers only through this interface, under the same rules. Products that called a provider directly, or used `POST /v1/messages`, migrate to it one at a time, Chatbot first. After migration only this platform holds a provider API key for products. Development tools are not products and are out of scope.
-- Paths follow `/<provider>/<the provider's official path>`. The first is `POST /anthropic/v1/messages`; speech transcription is the second, under its own design gate. Requests and responses keep the provider's native format, so products use the official SDK; this platform defines no cross-provider format of its own.
-- Identity, attribution, and the `feature` label follow §141.2. An optional conversation identifier is passed through to the usage event. Each installation sold to a customer has its own project under a `PREPAID` tenant. A key of the internal metered-only tenant must never be placed on a customer's machine.
+- Paths follow `/<provider>/<the provider's official path>`. The first is `POST /anthropic/v1/messages`; `POST /openai/v1/audio/transcriptions` is the second (design gate #927 v3). Requests and responses keep the provider's native format, so products use the official SDK; this platform defines no cross-provider format of its own.
+- Identity, attribution, and the `feature` label follow §141.2. The project key is the same on every path, but it is carried in the header the provider's official SDK uses: `X-Api-Key` for Anthropic, `Authorization: Bearer` for OpenAI. An optional conversation identifier is passed through to the usage event. Each installation sold to a customer has its own project under a `PREPAID` tenant. A key of the internal metered-only tenant must never be placed on a customer's machine.
 - Request fields are an allowlist: anything not listed is rejected. A field, beta feature, API version, or tool type is added only after its effect on metering is known, because an unmetered option undercharges silently. Adding a capability requires its own design gate.
 - The product does not report usage, and the project's signed integration credential is never given to it. The status check of §141.3 applies: a blocked project gets `403` before any provider call and resumes without any action by the product.
 - A failure after which the provider may already have charged is returned in a way the official SDK does not retry. A product must either wait longer than the platform's edge timeout or disable automatic retries; otherwise one request can be charged several times.
 - When a provider's unit price depends on the request, for example on prompt length, usage is reported under a separate model code that has its own published price.
 - Credentials are verified before the application reads a large request body, and the number of large requests processed at the same time is bounded, so that AI traffic cannot exhaust the memory shared with billing.
-- Message content, images, and documents are never stored, logged, or included in errors (Invariant 9). The application handles them in memory only. The one exception on disk is the edge proxy's temporary buffer file for a large request body, which is deleted when the request ends and must be disclosed in the privacy notice.
+- Transcription is metered as `AUDIO_SECOND`, using the duration the provider reports. The platform measures the audio itself before the call only to reject recordings that are too long or unreadable, and falls back to that measurement, with an alert, when the provider reports no usable duration.
+- Message content, images, documents, audio, and transcripts are never stored, logged, or included in errors (Invariant 9). The application handles them in memory only. The one exception on disk is the edge proxy's temporary buffer file for a large request body, which is deleted when the request ends and must be disclosed in the privacy notice.

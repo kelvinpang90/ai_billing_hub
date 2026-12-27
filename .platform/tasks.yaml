@@ -16834,3 +16834,405 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+
+  - id: AIH-TASK-294
+    title: 语音请求的校验：在内存里拆表单，认出音频格式，量出大致长度
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.2、§2.3：新增语音转写请求的纯规则，没有路由、没有数据库、没有网络。
+    status: ready
+    depends_on:
+      - AIH-TASK-281
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §2.2 与 §2.3 全节，§7 里「量秒数」「读不出的音频」「看不出问题的音频」「时长边界」「表单」「表单上限」各行里的单元部分（「没有请求发往 OpenAI」由 AIH-TASK-298 验证）；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/audio_request.py，对外一个纯函数：输入请求体字节、Content-Type 与时长上限（秒），返回不可变对象（音频字节、格式、量出的秒数 Decimal、model、languages、prompt）；失败抛本模块的异常，带 code（VALIDATION_ERROR、AUDIO_NOT_READABLE、AUDIO_TOO_LONG 三种之一）与出错的字段名（只能是允许清单里的名字，其他情况为 None；两种音频错误为 file）。异常、repr 与日志都不含音频、prompt、文件名与未知字段的名字；model 只按 app/ai_api/client_rules.py 的 MODEL_PATTERN 校验形状，是否允许由路由判断；languages[] 的每一项匹配两到三个小写字母，后面可带一段连字符加二到四个小写字母或数字（zh-cn、es-419 收，两段以上不收）'
+      - '表单用 python-multipart 的底层解析器直接从内存字节解析，不用 FastAPI 与 Starlette 的表单解析（它们会把大文件写进临时文件）。Content-Type 不是 multipart/form-data、边界符缺失或异常、结尾不完整、file 不是恰好一个或没有文件名、未列出的字段、标量字段重复、文本不是 UTF-8、带 Content-Transfer-Encoding 都拒绝；部件总数最多 16 个，单个文本字段最多 8 KB。languages[] 与 languages 两种字段名只收前者'
+      - '格式按文件开头的字节判断：Ogg、WAV、FLAC、MP4/M4A（ftyp 主品牌以 3g 开头的拒绝）、MP3（可带 ID3 标签，标签之后必须是 MP3 帧，裸 AAC 的 ADTS 帧要认出并拒绝）；其他一律 AUDIO_NOT_READABLE，不看文件名与声明的类型。长度用 tinytag 从内存对象读，不落盘；tinytag 抛任何异常、结果为 None、不是有限数或不大于 0 都是 AUDIO_NOT_READABLE。它对只有文件头的 WAV 与 MP4 返回 None 而不抛错，要覆盖；伪造时长与截断后仍读得出长度的文件按读到的长度放行。浮点秒数经 str 转 Decimal，不直接用浮点构造'
+      - '时长恰好等于上限收，多 1 毫秒拒绝；函数是同步的，由调用方放进线程'
+      - 'pyproject.toml 运行依赖加 tinytag（大于等于 2.3、小于 3）与 python-multipart（大于等于 0.0.37、小于 0.1），注释写明用途，以及 tinytag 只用来判断上限、不用来计费；只改声明，本机不安装，CI 会按声明装上'
+      - '新增 tests/backend/audio_samples.py（不以 test_ 开头）：用标准库在代码里拼出 5 种格式的短样本，Ogg 另有一个像 WhatsApp 那样分很多页的 Opus 样本，拼的字节结构写注释；新增 tests/backend/test_ai_audio_request.py 覆盖第一条点名的各行，正常样本误差不超过 1 秒；tests/backend/test_ai_module_boundary.py 登记新文件'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - app/ai_api/audio_request.py
+      - pyproject.toml
+      - tests/backend/audio_samples.py
+      - tests/backend/test_ai_audio_request.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-295
+    title: 让按秒的用量能生成、暂存、记日志和补录，查模型时区分供应商
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.4、§2.5：AI 模块的用量代码现在只认 token，补上按秒的一种；没有路由，也不改表结构。
+    status: ready
+    depends_on:
+      - AIH-TASK-281
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §2.4 的计量与核对规则、§2.5 全节，§5「转写成功，用量没存下来」一行，§7 里「数量的写法」「按秒用量的暂存」两行，「载荷能过摄取」一行里不经过路由的部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/ai_api/client_rules.py 新增两个纯函数。一个决定数量：输入应答里的秒数（Decimal 或 None）与 Hub 量的秒数（AIH-TASK-294 已转好的 Decimal，不收浮点），返回 quantity 字符串与告警代号（没有、应答无可用秒数、两者相差很大）；应答的秒数不在大于 0 且不超过 86400 之内，或规范化后不合格，都改用 Hub 量的向上取整到整秒。相差很大指相差超过 2 秒且超过应答秒数的 5%。另一个生成按秒的载荷，字段照 §2.5 的表，不出现任何 token 字段。规范化照 §2.5 的例子逐个成立，全程 Decimal'
+      - '数量格式的规则在 app/ai_api/client_rules.py 里自己写一份（AI 模块的边界不许导入摄取端的 schema），由测试断言它与 app/schemas/usage_ingest.py 的 QUANTITY_PATTERN 相同，做法照现有的 CONVERSATION_ID_PATTERN。现有 usage_payload 的签名与输出字节不变'
+      - 'app/ai_api/outbox.py 与 app/ai_api/held.py 两处「AI usage not persisted」日志字段合成一个函数：token 用量的字段与现在完全相同；按秒的用量写 provider、usage_type、usage_quantity，不写四个 token 用量字段，其余字段相同。字段名不含会被 app/core/logging.py 整个脱敏的子串，测试经真实的 JsonFormatter 输出后核对'
+      - 'app/ai_api/ops.py 的日志补录两种都认：没有 usage_type 的按现有规则当 token 日志；usage_type 为 AUDIO_SECOND 的要求 provider 为 openai、usage_quantity 是合格的字符串且大于 0，用日志里的原字符串，不换算；其他 usage_type、两种字段混写都拒绝。补录写成的载荷与原来暂存的逐字节相同'
+      - 'app/ai_api/access.py 的 resolve_model 增加供应商参数，缺省为 anthropic；现有调用与 resolve_access 行为不变。查 openai 时查不到 anthropic 的模型与别名，反过来也一样；供应商停用时拒绝'
+      - '测试：tests/backend/test_ai_rules.py、test_ai_outbox.py、test_ai_ops_held.py、test_ai_access.py 补上述各项，含提交失败、超时、取消三种情况下按秒的用量不抛 KeyError、进暂存、库恢复后成为 HELD；新增 tests/backend/test_ai_audio_usage.py，把各种合格秒数生成的载荷送进真实的摄取接口，入库数量逐位相等，去掉 unit 与夹带 token 字段的两条对照被拒。现有用例不改断言即通过'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - app/ai_api/client_rules.py
+      - app/ai_api/outbox.py
+      - app/ai_api/held.py
+      - app/ai_api/ops.py
+      - app/ai_api/access.py
+      - tests/backend/test_ai_rules.py
+      - tests/backend/test_ai_outbox.py
+      - tests/backend/test_ai_ops_held.py
+      - tests/backend/test_ai_access.py
+      - tests/backend/test_ai_audio_usage.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-296
+    title: 转发语音给 OpenAI 的适配器：重拼表单、限时、按是否可能已收费分类错误
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.2、§2.4、§2.6、§2.8 里的配置项：新增调用 OpenAI 的适配器与配置，还没有路由。
+    status: ready
+    depends_on:
+      - AIH-TASK-294
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §2.2「重新拼表单」一条、§2.4 里从应答取秒数的规则、§2.6 里与 OpenAI 有关的各行、§2.8 的配置项，§7 里「应答形状」「余额用完」两行的适配器部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/openai_provider.py：输入 AIH-TASK-294 的请求对象、目录解析出的模型代码、密钥与剩余秒数，向固定地址发一次请求，不重试、不跟随重定向，整个调用在剩余秒数内结束，可注入 transport；写法照 app/ai_api/anthropic_provider.py。表单由 Hub 重拼：model、languages[]（有才发，保持顺序）、prompt（有才发）、response_format 固定 json、file；文件名固定为 audio 加格式的扩展名，Ogg 用 .ogg、MP4 用 .m4a；文件部件的 Content-Type 一律写 application/octet-stream（送审前的真实调用就是这样发的）；不带调用方的任何请求头。拼表单不写临时文件'
+      - '成功返回应答原始字节与秒数。2xx 且正文是 JSON 对象、text 是字符串（可以为空）才算成功，否则是「结果不明」。usage.type 为 duration 且 seconds 是 JSON 数字时取它，数字直接读成 Decimal、不经过浮点；布尔、字符串、NaN 与 Infinity、缺失、类型为 tokens 都返回没有秒数，不算失败'
+      - '错误分类与 app/ai_api/anthropic_provider.py 相同，差别只有：429 且 error.type 为 insufficient_quota 归为「没配好」，并能与密钥失效区分开，供路由记最高级告警；5xx 且正文是 OpenAI 错误形状（顶层 error 是对象）才算明确不可用，其余 5xx 与 3xx 是结果不明；拒绝时只带出合格的 error.type。密钥为空直接算没配好、不发请求。异常不含密钥、音频、文字、prompt 与对方的错误文字，也不把传输层异常链上去'
+      - 'app/core/config.py 新增三项：ai_openai_key_file（缺省空字符串，空表示没配）、ai_transcription_max_request_bytes（缺省 17825792，大于 0，上限同值）、ai_transcription_max_audio_seconds（缺省 300，大于 0，上限 1500）。部署配置在 AIH-TASK-300 才接，所以 tests/backend/test_compose.py 里核对每个密钥文件的那条用例，把 ai_openai_key_file 登记为暂时的例外，写法照现有的 Stripe 两项，并注释由 AIH-TASK-300 移除；其余断言不变'
+      - '新增 tests/backend/test_ai_openai_provider.py，用假 transport 覆盖：重拼的表单逐字段核对（传入奇怪的原文件名时不出现在请求里）、每种错误分类、普通 429 与余额用完的区分（实测的正文是 type 为 insufficient_quota、code 为 credit_balance_exhausted）、秒数的每种形状、超时与断线、异常与日志不含哨兵字符串；tests/backend/test_config.py 补默认值与边界；tests/backend/test_ai_module_boundary.py 登记新文件'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - app/ai_api/openai_provider.py
+      - app/core/config.py
+      - tests/backend/test_ai_openai_provider.py
+      - tests/backend/test_config.py
+      - tests/backend/test_compose.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-297
+    title: 把标准接口路由里各供应商通用的部分抽成一个模块，文字调用行为不变
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.1、§2.6、§2.7 要求语音地址与 Anthropic 地址用同样的顺序、时限、名额与落库规则：先把这些从 Anthropic 路由抽出来，供下一个任务复用。只搬代码，没有新接口。
+    status: ready
+    depends_on:
+      - AIH-TASK-285
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §1 完成标准第 6 条，以及 §2 开头「都按 AI-STANDARD-INTERFACE.md §2.0 的规则」、§2.7「时限规则不变」；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/standard_route.py，放 app/ai_api/anthropic_routes.py 里与供应商无关的部分：开始计时与生成 request_id、鉴权加状态判断、411 与 413、大请求名额、限时读正文、剩余时间计算、查模型的读库超时、供应商调用期间断开与取消的处理、落库与没确认时的 503、带 x-should-retry 与 X-Acuven-Request-Id 的响应。这些处理的顺序仍只写在一处'
+      - '供应商不同的部分由路由传入：密钥从哪个请求头取、请求体上限、错误正文怎么拼、怎样校验、怎样调供应商、怎样生成用量载荷。用普通函数或小的数据类表达，不加注册表、插件或配置框架，不为以后的供应商预留没有用到的参数'
+      - 'app/ai_api/anthropic_routes.py 改为复用它。对外行为逐字节不变：状态、正文、响应头、日志消息与字段、供应商调用次数、用量载荷、占名额与读正文的时机都不变'
+      - '现有用例不改断言即通过；只有直接替换模块内部名字的用例可以改导入或替换的位置，并在 PR 里逐条列出。不新增行为，所以不要求新的接口用例；抽出的纯函数没有被现有用例覆盖时补单元用例。tests/backend/test_ai_module_boundary.py 登记新文件'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - app/ai_api/standard_route.py
+      - app/ai_api/anthropic_routes.py
+      - tests/backend/test_ai_anthropic_api.py
+      - tests/backend/test_ai_standard_route.py
+      - tests/backend/test_ai_module_boundary.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-298
+    title: 语音转写接口上线到应用：鉴权、校验、转发、按秒记用量与错误正文
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.1、§2.4、§2.6、§2.7：新增 POST /openai/v1/audio/transcriptions 路由，把 294 至 297 接起来。边缘还没放行，合并后外部访问不到。
+    status: ready
+    depends_on:
+      - AIH-TASK-294
+      - AIH-TASK-295
+      - AIH-TASK-296
+      - AIH-TASK-297
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §2.1、§2.4 的核对与告警、§2.6 全节（nginx 那部分除外）、§2.7、§4、§5，§7 里「时长边界」「表单」「不落盘」「应答形状」「余额用完」「按秒用量的暂存」「模型串用」与「计费全挂、越权、内容泄漏、先鉴权后读体」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/ai_api/openai_routes.py，在 app/main.py 挂上，沿用现有 AiRuntime，大请求名额与 Anthropic 地址共用同一份。计时、顺序、时限预算、落库、取消与断开的处理都与 app/ai_api/anthropic_routes.py 相同，复用 AIH-TASK-297 抽出的 app/ai_api/standard_route.py；它不够用时可以小改，Anthropic 路由的对外行为不变、现有用例不改断言即通过'
+      - '与 Anthropic 地址的差别只有：密钥取自 Authorization: Bearer（X-Api-Key 不认，两个都带时只看前者）；带查询参数返回 400 VALIDATION_ERROR，检查的位置与 Anthropic 地址相同（鉴权之后、看长度之前），要有用例；/openai/ 下其他路径不加路由，用应用现有的 404；上限用 ai_transcription_max_request_bytes；校验在线程里调 AIH-TASK-294 的函数；查模型时供应商为 openai，解析出的代码必须是 gpt-transcribe（模块里的固定名单），否则 MODEL_NOT_ALLOWED；数量与告警用 AIH-TASK-295 的函数'
+      - '错误正文照 §2.6：只有 error 一层，字段 message、type、param、code；param 只写允许清单里的字段名，否则为 null。type 取值：400、411、413 为 invalid_request_error，401 为 authentication_error，403 为 permission_error，429 为 rate_limit_error，其余为 server_error。状态、code、x-should-retry、retry-after 照 docs/design/AI-STANDARD-INTERFACE.md §2.3 的表，加上 §2.6 新增的各行；成功与失败都带 X-Acuven-Request-Id，与用量的 request_id 相同'
+      - 'CRITICAL 日志各一条：结果不明、超时、OpenAI 余额用完、密钥缺失或失效、应答没有可用秒数、两边秒数相差很大。字段只有元数据，做法照 Anthropic 路由；日志、数据库、错误正文都不含音频、文字、prompt、文件名'
+      - '新增 tests/backend/test_ai_openai_api.py：第一条点名的 §7 各行逐条有用例，断言状态、code、x-should-retry、OpenAI 调用次数与用量条数；16 MB 音频全程断言没有创建临时文件（拦截 tempfile 的创建函数，并放一个对照证明拦截有效）；文字为空照常计量。tests/backend/test_ai_billing_down.py 参数化到新路由；tests/backend/test_ai_module_boundary.py 登记新文件'
+      - 'OpenAI 密钥没配时 /readyz 与 /healthz/ai 的结果不变，文字调用不受影响，有用例证明'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - app/ai_api/openai_routes.py
+      - app/ai_api/standard_route.py
+      - app/ai_api/anthropic_routes.py
+      - app/ai_api/routes.py
+      - app/main.py
+      - tests/backend/test_ai_openai_api.py
+      - tests/backend/test_ai_billing_down.py
+      - tests/backend/test_ai_module_boundary.py
+      - tests/backend/test_health.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-299
+    title: 用官方 OpenAI SDK 验证语音接口，并验证从转写到入账的整条链路
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §7：用官方 OpenAI Python SDK 对着真实启动的应用跑，再在 MySQL 上从转写一路跑到账本；OpenAI 一侧用模拟。
+    status: ready
+    depends_on:
+      - AIH-TASK-283
+      - AIH-TASK-284
+      - AIH-TASK-298
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §7 里「SDK 兼容」「载荷能过摄取」「计费」「停用与恢复」「模型串用」各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'pyproject.toml 的 dev 依赖加 openai，大于等于 3.76、小于 4，注释写明 3.x 与本仓库一样用 httpx2、只给测试用；只改声明，本机不安装。应用代码不得导入它'
+      - 'tests/backend/ai_sdk_server.py 扩成也能模拟 OpenAI（记录收到的表单、按脚本应答），Anthropic 一侧的用法不变；没装 SDK 时用例失败而不是跳过'
+      - '新增 tests/backend/test_ai_openai_sdk.py：SDK 用 base_url 加项目密钥调 audio.transcriptions.create，带 languages 与 prompt、文件给字节或带名字的元组都能用，得到的对象里 text 与用量可读；每种应用产生的错误用默认重试次数调一次，OpenAI 被调次数与表一致，异常类型与状态对应、取得到我们的 code；429 用 retry-after 为 1，单个用例不超过 15 秒。411 除外，由 AIH-TASK-298 覆盖'
+      - '新增 tests/backend/test_ai_openai_billing.py，用现有 MySQL 测试世界，投递、摄取、计价、入账全走真实代码：应答 15 秒与 7.3 秒按倍数规则、按固定单价规则入账，金额用测试里写死的 Decimal 逐位核对；命中的固定单价规则缺 AUDIO_SECOND 时停在 PRICING_ERROR，没录供应商价时停在现有对应的错误状态，两种都不扣款；用量归到该密钥的租户与项目，feature 与 conversation_id 正确'
+      - '停用与恢复：PREPAID 租户余额归零后转写得到 403 且没有请求发往 OpenAI，充值后同一把密钥得到 200 并扣款；同一项目先转写再调文字接口，恰好两条用量、两笔扣款；两个地址各用对方的模型都是 MODEL_NOT_ALLOWED'
+      - '发现 294 至 298 的实现与设计不一致时，只在下列路径内修正并在 PR 里逐条写明，允许清单不放行新能力；需要改别的文件时停下并说明。共用夹具放在不以 test_ 开头的模块并在 tests/backend/conftest.py 注册'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927'
+    allowed_change_paths:
+      - pyproject.toml
+      - tests/backend/ai_sdk_server.py
+      - tests/backend/ai_mysql_world.py
+      - tests/backend/conftest.py
+      - tests/backend/test_ai_openai_sdk.py
+      - tests/backend/test_ai_openai_billing.py
+      - app/ai_api/audio_request.py
+      - app/ai_api/openai_provider.py
+      - app/ai_api/openai_routes.py
+      - tests/backend/test_ai_audio_request.py
+      - tests/backend/test_ai_openai_provider.py
+      - tests/backend/test_ai_openai_api.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-300
+    title: 开放语音转写接口：边缘 nginx 放行、挂上 OpenAI 密钥、接口文档和运维手册
+    purpose: >-
+      按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.6「nginx 自己产生的」、§2.8、§5、§6、§8：边缘放行新地址，接上部署配置与文档。合并会触发部署，主机上必须先有密钥文件。
+    status: ready
+    depends_on:
+      - AIH-TASK-285
+      - AIH-TASK-292
+      - AIH-TASK-299
+    acceptance_criteria:
+      - '实现与 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3）逐条一致，本任务对应 §2.6 里 nginx 产生的错误、§2.8 全节（外层 nginx 那条只写进文档）、§6，§7 里「边缘」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'deploy/nginx/billing.conf：精确 location 放行 /openai/v1/audio/transcriptions，client_max_body_size 17m、读超时 90 秒，限速用 Anthropic 地址同一个限速区与同样的突发；转发到哪个接口的写法照 AIH-TASK-292 之后的 Anthropic location。/openai/ 下其他路径 404；413、429 与 nginx 自己产生的 502、504 改成的 424 用 §2.6 的正文形状，code 依次为 PAYLOAD_TOO_LARGE、RATE_LIMITED、AI_GATEWAY_UNAVAILABLE，type 依次为 invalid_request_error、rate_limit_error、server_error，param 为 null，message 与 Anthropic location 对应的三条逐字相同；不加 add_header，不改其他 location'
+      - 'docker-compose.yml：新增 secret billing_openai_key，文件为 ./secrets/openai.key，只挂给每个接口服务（AIH-TASK-292 之后有两个），worker 与 beat 不挂；接口服务加 BILLING_AI_OPENAI_KEY_FILE，固定写 /run/secrets/billing_openai_key（应用里的缺省是空，不改）；另外两个配置项放在现有 BILLING_AI_* 所在的公共环境里，默认值与 app/core/config.py 相同。不改网络、数据库、缓存与边缘代理服务的定义，不新增 .env 必填项'
+      - 'tests/backend/test_compose.py：移除 AIH-TASK-296 登记的暂时例外，断言密钥只挂给接口服务、另外两项默认值相同、新 location 的限制与正文、没有 add_header；其他测试里固定的服务与密钥清单若因此变红，只在下列路径内改，否则停下说明'
+      - 'tests/backend/test_ai_edge_gateway.py 扩到新地址，沿用现有的真实 nginx 与替换规则：413（超过 17 MB）、429、上游没启动与处理中被杀得到 424 且上游只被调一次、应用自己的 502 原样通过、/openai/ 下其他路径 404、全部带安全头；SDK 用官方 OpenAI SDK'
+      - 'docs/api.md 在「标准 AI 接口」一节加语音转写：身份头的差别、字段、支持的格式与时长、错误表与重试、计量方式。docs/deployment.md：密钥文件必须在部署前放好，给出放法、权限与核对办法（不读出内容），外层 nginx 要放行的路径、大小与时限，配置表补三项。docs/data-governance.md：新增一小段：图片、PDF、音频与转写文字不落库、不进日志；请求体较大时边缘代理会短暂写临时文件，请求结束即删'
+      - 'docs/runbook.md 写：OpenAI 余额用完、密钥失效、应答没有可用秒数、两边秒数相差很大、按秒的用量 DEAD 各怎么处理（DEAD 照 §5：手工调账补收或不收，再销账）；疑似伪造时长的文件照 §2.4 处理；上线步骤照 §8（建供应商与模型、录 0.000075 美元每秒、逐个租户试算、第二天对账单）'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产，不调用真实的 OpenAI 与 Anthropic；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #927。PR 描述开头用一行写明：合并前先由 Kelvin 确认主机上已放好 OpenAI 密钥文件，否则部署会失败'
+    allowed_change_paths:
+      - deploy/nginx/billing.conf
+      - docker-compose.yml
+      - tests/backend/test_compose.py
+      - tests/backend/test_ai_edge_gateway.py
+      - docs/api.md
+      - docs/deployment.md
+      - docs/runbook.md
+      - docs/data-governance.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
