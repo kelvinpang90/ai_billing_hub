@@ -12,6 +12,7 @@ import os
 
 import pytest
 from ai_mysql_world import mysql_world  # noqa: F401  (registers the shared fixture)
+from ai_sdk_server import ai_sdk_server  # noqa: F401  (registers the shared fixture)
 from alembic.script import ScriptDirectory
 from argon2 import PasswordHasher
 from ci_selection import long_running_first, split_sqlite_twins
