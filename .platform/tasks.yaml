@@ -16026,7 +16026,7 @@ tasks:
     title: 标准接口的供应商适配器：原样带回完整应答，按是否可能已收费区分失败
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.3 的供应商各行、§2.4「应答核对」、§2.5 的字节发送：新建标准接口专用的 Anthropic 适配器。现有适配器与旧接口不动。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-277
     acceptance_criteria:
