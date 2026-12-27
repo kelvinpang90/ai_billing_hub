@@ -419,6 +419,19 @@ class Settings(BaseSettings):
     ai_delivery_run_budget_seconds: float = Field(default=45.0, gt=0)
     ai_pending_alert_seconds: int = Field(default=900, gt=0)
 
+    # --- AI 标准接口（AIH-TASK-280，设计闸门 #911 v7 §2.5、§2.7「新配置项」） -------------
+
+    # 请求体上限，默认与上限都是 30 MB（§2.5；Anthropic 自己的上限是 32 MB）。
+    ai_standard_max_request_bytes: int = Field(default=31_457_280, gt=0, le=31_457_280)
+    # `max_tokens` 上限，与现有接口的 `ai_max_output_tokens` 分开（§2.2）。
+    ai_standard_max_output_tokens: int = Field(default=8_192, gt=0)
+    # `Content-Length` 超过它的算大请求；不得大于请求体上限（`_ai_standard_limits_fit`）。
+    ai_standard_large_request_bytes: int = Field(default=1_048_576, gt=0)
+    # 每个进程同时处理的大请求个数，与等名额的秒数（§2.6 的预算 ≤ 5 秒）。
+    # ⚠️ 等名额的时间不算进 `ai_request_deadline_seconds` 的下限：剩余时间不够时在运行时处理。
+    ai_standard_large_request_slots: int = Field(default=2, gt=0)
+    ai_standard_large_request_wait_seconds: float = Field(default=5.0, gt=0, le=5.0)
+
     # --- 异步计费（AIH-TASK-032，设计闸门 #181 v2 §2「认领、租约与防护令牌」） -----------
 
     # 认领的租约（秒）：认领时写 `lease_expires_at = 认领时刻 + 它`，过期仍是 PROCESSING 的
@@ -562,6 +575,15 @@ class Settings(BaseSettings):
             )
         if 59 >= self.ai_delivery_lease_seconds:
             raise ValueError("ai_delivery_lease_seconds must exceed the hard time limit")
+        return self
+
+    @model_validator(mode="after")
+    def _ai_standard_limits_fit(self) -> Settings:
+        # 阈值大于上限时没有一个请求会被算成大请求，名额形同虚设：宁可进程起不来。
+        if self.ai_standard_large_request_bytes > self.ai_standard_max_request_bytes:
+            raise ValueError(
+                "ai_standard_large_request_bytes must not exceed ai_standard_max_request_bytes"
+            )
         return self
 
     @model_validator(mode="after")

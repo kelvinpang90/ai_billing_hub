@@ -17,6 +17,14 @@ from app.models.tenancy import EffectiveStatus, Project, Tenant, compose_effecti
 
 
 @dataclass(frozen=True)
+class Principal:
+    internal_tenant_id: int
+    internal_project_id: int
+    tenant_id: str
+    project_id: str
+
+
+@dataclass(frozen=True)
 class AccessDecision:
     internal_tenant_id: int
     internal_project_id: int
@@ -46,6 +54,97 @@ def _token_from_header(value: str | None) -> str:
     return token
 
 
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC).replace(tzinfo=None)
+
+
+def _authenticate_in(session: Session, *, client_id: str, token: str) -> Principal:
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    key = session.scalar(
+        select(AiClientKey).where(
+            AiClientKey.client_id == client_id,
+            AiClientKey.status == AiClientKeyStatus.ACTIVE,
+        )
+    )
+    if key is None or not hmac.compare_digest(digest, key.token_sha256):
+        raise AuthenticationFailed
+    project = session.get(Project, key.project_id)
+    tenant = session.get(Tenant, key.tenant_id)
+    if project is None or tenant is None or project.tenant_id != tenant.id:
+        raise AuthenticationFailed
+    effective, _reason = compose_effective_status(
+        tenant.account_status,
+        tenant.billing_status,
+        tenant.billing_mode,
+        project.integration_status,
+    )
+    if effective is EffectiveStatus.BLOCK_AI:
+        raise ServiceBlocked
+    return Principal(key.tenant_id, key.project_id, tenant.public_id, project.public_id)
+
+
+def _resolve_model_in(session: Session, model: str, now: dt.datetime) -> str:
+    direct = session.scalar(
+        select(AiModel.code)
+        .join(AiProvider, AiProvider.id == AiModel.provider_id)
+        .where(
+            AiProvider.code == "anthropic",
+            AiProvider.status == CatalogStatus.ACTIVE,
+            AiModel.code == model,
+            AiModel.status == CatalogStatus.ACTIVE,
+        )
+    )
+    if direct is None:
+        alias = session.scalar(
+            select(AiModel.code)
+            .join(AiProvider, AiProvider.id == AiModel.provider_id)
+            .join(
+                AiModelAlias,
+                and_(
+                    AiModelAlias.provider_id == AiProvider.id,
+                    AiModelAlias.model_id == AiModel.id,
+                ),
+            )
+            .where(
+                AiProvider.code == "anthropic",
+                AiProvider.status == CatalogStatus.ACTIVE,
+                AiModelAlias.alias == model,
+                AiModel.status == CatalogStatus.ACTIVE,
+                or_(AiModelAlias.effective_from.is_(None), AiModelAlias.effective_from <= now),
+                or_(AiModelAlias.effective_to.is_(None), AiModelAlias.effective_to > now),
+            )
+        )
+        if alias is None:
+            raise ModelNotAllowed
+        direct = alias
+    if is_billing_only(model) or is_billing_only(direct):
+        raise ModelNotAllowed
+    return direct
+
+
+def authenticate(
+    factory: sessionmaker[Session], *, client_id: str | None, token: str | None
+) -> Principal:
+    """Authenticate the raw key and inspect status in its own read transaction; no model needed.
+
+    设计闸门 #911 v7 §2.5「先验密钥，再读请求体」：标准接口在读请求体之前调用它。
+    """
+    if not token or not client_id:
+        raise AuthenticationFailed
+    with factory() as session:
+        return _authenticate_in(session, client_id=client_id, token=token)
+
+
+def resolve_model(factory: sessionmaker[Session], model: str) -> str:
+    """The catalog code for a direct code or a live alias, in its own read transaction.
+
+    只供计价的代码（`is_billing_only`）无论直接请求还是经别名都拒绝。
+    """
+    now = _now()
+    with factory() as session:
+        return _resolve_model_in(session, model, now)
+
+
 def resolve_access(
     factory: sessionmaker[Session], *, client_id: str | None, authorization: str | None, model: str
 ) -> AccessDecision:
@@ -53,65 +152,14 @@ def resolve_access(
     token = _token_from_header(authorization)
     if not client_id:
         raise AuthenticationFailed
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
+    now = _now()
     with factory() as session:
-        key = session.scalar(
-            select(AiClientKey).where(
-                AiClientKey.client_id == client_id,
-                AiClientKey.status == AiClientKeyStatus.ACTIVE,
-            )
-        )
-        if key is None or not hmac.compare_digest(digest, key.token_sha256):
-            raise AuthenticationFailed
-        project = session.get(Project, key.project_id)
-        tenant = session.get(Tenant, key.tenant_id)
-        if project is None or tenant is None or project.tenant_id != tenant.id:
-            raise AuthenticationFailed
-        effective, _reason = compose_effective_status(
-            tenant.account_status,
-            tenant.billing_status,
-            tenant.billing_mode,
-            project.integration_status,
-        )
-        if effective is EffectiveStatus.BLOCK_AI:
-            raise ServiceBlocked
-
-        direct = session.scalar(
-            select(AiModel.code)
-            .join(AiProvider, AiProvider.id == AiModel.provider_id)
-            .where(
-                AiProvider.code == "anthropic",
-                AiProvider.status == CatalogStatus.ACTIVE,
-                AiModel.code == model,
-                AiModel.status == CatalogStatus.ACTIVE,
-            )
-        )
-        if direct is None:
-            alias = session.scalar(
-                select(AiModel.code)
-                .join(AiProvider, AiProvider.id == AiModel.provider_id)
-                .join(
-                    AiModelAlias,
-                    and_(
-                        AiModelAlias.provider_id == AiProvider.id,
-                        AiModelAlias.model_id == AiModel.id,
-                    ),
-                )
-                .where(
-                    AiProvider.code == "anthropic",
-                    AiProvider.status == CatalogStatus.ACTIVE,
-                    AiModelAlias.alias == model,
-                    AiModel.status == CatalogStatus.ACTIVE,
-                    or_(AiModelAlias.effective_from.is_(None), AiModelAlias.effective_from <= now),
-                    or_(AiModelAlias.effective_to.is_(None), AiModelAlias.effective_to > now),
-                )
-            )
-            if alias is None:
-                raise ModelNotAllowed
-            direct = alias
-        if is_billing_only(model) or is_billing_only(direct):
-            raise ModelNotAllowed
+        principal = _authenticate_in(session, client_id=client_id, token=token)
+        code = _resolve_model_in(session, model, now)
         return AccessDecision(
-            key.tenant_id, key.project_id, tenant.public_id, project.public_id, direct
+            principal.internal_tenant_id,
+            principal.internal_project_id,
+            principal.tenant_id,
+            principal.project_id,
+            code,
         )

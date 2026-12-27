@@ -21,6 +21,7 @@ REQUEST_FILES = {
     "outbox.py",
     "database.py",
     "held.py",
+    "large_requests.py",
     "models.py",
     "__init__.py",
 }
