@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.ai_api.billing_model import is_billing_only
 from app.ai_api.models import AiClientKey, AiClientKeyStatus
 from app.models.ai_catalog import AiModel, AiModelAlias, AiProvider, CatalogStatus
 from app.models.tenancy import EffectiveStatus, Project, Tenant, compose_effective_status
@@ -109,6 +110,8 @@ def resolve_access(
             if alias is None:
                 raise ModelNotAllowed
             direct = alias
+        if is_billing_only(model) or is_billing_only(direct):
+            raise ModelNotAllowed
         return AccessDecision(
             key.tenant_id, key.project_id, tenant.public_id, project.public_id, direct
         )

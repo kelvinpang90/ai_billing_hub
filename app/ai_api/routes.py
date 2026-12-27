@@ -20,6 +20,7 @@ from app.ai_api.access import (
     ServiceBlocked,
     resolve_access,
 )
+from app.ai_api.billing_model import reported_model
 from app.ai_api.client_rules import new_ulid, usage_payload
 from app.ai_api.database import AiDatabaseExecutor
 from app.ai_api.held import HeldBuffer, HeldUsage
@@ -154,7 +155,14 @@ async def _messages(request: Request) -> JSONResponse:
         project_id=decision.project_id,
         feature=message.feature,
         request_id=request_id,
-        model=generation.model,
+        model=reported_model(
+            decision.model_code,
+            generation.model,
+            input_tokens=generation.input_tokens,
+            output_tokens=generation.output_tokens,
+            cache_creation_input_tokens=generation.cache_creation_input_tokens,
+            cache_read_input_tokens=generation.cache_read_input_tokens,
+        ),
         input_tokens=generation.input_tokens,
         output_tokens=generation.output_tokens,
         cache_creation_input_tokens=generation.cache_creation_input_tokens,

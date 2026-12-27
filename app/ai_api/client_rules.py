@@ -87,9 +87,10 @@ def usage_payload(
     cache_read_input_tokens: int,
     occurred_at: datetime | None = None,
     event_id: str | None = None,
+    conversation_id: str | None = None,
 ) -> dict:
     moment = occurred_at or datetime.now(UTC)
-    return {
+    payload = {
         "schema_version": "1.0",
         "event_id": event_id or new_ulid(),
         "request_id": request_id,
@@ -107,3 +108,7 @@ def usage_payload(
         .isoformat(timespec="microseconds")
         .replace("+00:00", "Z"),
     }
+    # Absent unless given, so payloads without a conversation stay byte-for-byte unchanged.
+    if conversation_id is not None:
+        payload["conversation_id"] = conversation_id
+    return payload

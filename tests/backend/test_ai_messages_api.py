@@ -740,6 +740,91 @@ def test_a_retired_provider_allows_no_model(world: World) -> None:
     assert world.rows() == []
 
 
+HAIKU = "claude-haiku-5-5"
+LONG_PROMPT = "claude-haiku-5-5:over-100k"
+
+
+def _add_model(world: World, code: str, *aliases: str) -> None:
+    now = _now()
+    with world.factory.begin() as session:
+        provider = session.scalar(select(AiProvider).where(AiProvider.code == "anthropic"))
+        model = AiModel(
+            public_id=str(uuid.uuid4()),
+            provider_id=provider.id,
+            code=code,
+            display_name=code,
+            status=CatalogStatus.ACTIVE,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(model)
+        session.flush()
+        for alias in aliases:
+            session.add(
+                AiModelAlias(
+                    public_id=str(uuid.uuid4()),
+                    provider_id=provider.id,
+                    model_id=model.id,
+                    alias=alias,
+                    effective_from=None,
+                    effective_to=None,
+                    created_at=now - dt.timedelta(days=1),
+                    closed_at=None,
+                )
+            )
+
+
+@pytest.mark.parametrize(
+    ("code", "alias", "requested"),
+    [
+        (LONG_PROMPT, None, LONG_PROMPT),
+        (LONG_PROMPT, "claude-long-alias", "claude-long-alias"),
+        (HAIKU, LONG_PROMPT, LONG_PROMPT),
+    ],
+    ids=["code", "alias-to-code", "code-as-alias"],
+)
+def test_billing_only_codes_cannot_be_requested(
+    world: World, code: str, alias: str | None, requested: str
+) -> None:
+    _add_model(world, code, *([alias] if alias else []))
+
+    response = world.post(model=requested)
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "MODEL_NOT_ALLOWED"
+    assert world.provider_bodies == []
+    assert world.rows() == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "cache_read", "reported"),
+    [
+        (HAIKU, 40_000, "claude-haiku-5-5-20261201"),
+        (HAIKU, 40_001, LONG_PROMPT),
+        ("claude-haiku-latest", 40_001, LONG_PROMPT),
+    ],
+    ids=["code-100000", "code-100001", "alias-100001"],
+)
+def test_long_prompts_report_the_billing_code(
+    world: World, requested: str, cache_read: int, reported: str
+) -> None:
+    _add_model(world, HAIKU, "claude-haiku-latest")
+    dated = "claude-haiku-5-5-20261201"
+    world.respond = lambda request: reply(
+        model=dated,
+        usage={"input_tokens": 60_000, "output_tokens": 4, "cache_read_input_tokens": cache_read},
+    )
+
+    response = world.post(model=requested)
+
+    assert response.status_code == 200
+    assert response.json()["model"] == dated
+    assert [sent["model"] for sent in world.provider_bodies] == [HAIKU]
+    payload = json.loads(world.rows()[0].payload_json)
+    assert payload["model"] == reported
+    assert "conversation_id" not in payload
+
+
 async def _hang(request: httpx2.Request) -> httpx2.Response:
     await asyncio.sleep(30)
     return reply()
