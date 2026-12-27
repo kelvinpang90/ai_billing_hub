@@ -547,6 +547,8 @@ def resolve_pricing_rule(
     provider_id: int,
     model_id: int,
     occurred_at: dt.datetime,
+    *,
+    lock: bool = True,
 ) -> ResolvedPricingRule | None:
     """The pricing rule in effect for the event at `occurred_at`, or `None` (设计 §2「解析」).
 
@@ -582,6 +584,10 @@ def resolve_pricing_rule(
     索引。这不影响正确性：发布、停用改规则行之前都先等 `pricing_rule_locks`，计费事务持有它的
     共享锁直到提交，多出来的共享行锁不会让它们多等；不拿规则锁的草稿写入与计费的互等与逐级查
     时相同，只是涉及的行与间隙可能更多。
+
+    `lock=False` 只给长提示规则的持续检查（设计闸门 #911 v7 §2.4，
+    app/services/long_prompt_rules.py）：同样的语句去掉 `FOR SHARE`，是普通读；调用方也不拿
+    规则锁。它只是告警，不写快照、不扣费，不应让发布等它。计费路径一律用默认的 `lock=True`。
     """
     started = or_(PricingRule.effective_from.is_(None), PricingRule.effective_from <= occurred_at)
     not_ended = or_(PricingRule.effective_to.is_(None), PricingRule.effective_to > occurred_at)
@@ -597,17 +603,17 @@ def resolve_pricing_rule(
         started,
         not_ended,
     )
-    found = session.execute(_shared(in_effect)).scalars().all()
+    found = session.execute(_shared(in_effect) if lock else in_effect).scalars().all()
     for level in queried:
         hits = [rule for rule in found if PricingScope(rule.priority_scope) is level]
         if len(hits) > 1:
             raise MultipleResultsFound("Multiple rows were found when one or none was required")
         if hits:
-            return _resolved(session, hits[0])
+            return _resolved(session, hits[0], lock=lock)
     return None
 
 
-def _resolved(session: Session, rule: PricingRule) -> ResolvedPricingRule:
+def _resolved(session: Session, rule: PricingRule, *, lock: bool) -> ResolvedPricingRule:
     priced = (
         select(PricingRuleComponent, UsageMeterComponent)
         .join(
@@ -626,7 +632,7 @@ def _resolved(session: Session, rule: PricingRule) -> ResolvedPricingRule:
             rate_amount=row.rate_amount,
             currency=row.currency,
         )
-        for row, component in session.execute(_shared(priced))
+        for row, component in session.execute(_shared(priced) if lock else priced)
     )
     return ResolvedPricingRule(
         rule_id=rule.id,

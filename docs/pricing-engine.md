@@ -95,6 +95,38 @@ FIXED_RATE 发布时必须完整：至少一个分量，出现的计量类型的
 （`usage_events.project_id`）原样传给 `resolve_charge_inputs` 的 `project_id`；管理端试算的请求还没有项目字段
 （AIH-TASK-139），传空。
 
+### 长提示代码
+
+依据：设计闸门 #911 v7 §2.4（[design/AI-STANDARD-INTERFACE.md](design/AI-STANDARD-INTERFACE.md)）。
+
+**是什么**：Anthropic 对 Haiku 5.5 的提示超过 100,000 token 的请求，整次请求的输入、缓存、输出单价都按普通价的 5 倍收；
+价格版本每个模型只有一组分量单价，没有按提示长度分档。所以 AI 模块把这种请求以一个只用于计价的模型代码上报：
+
+| 模型 | 提示长度条件 | 上报的 `model` |
+| --- | --- | --- |
+| `claude-haiku-5-5` | 输入 + 缓存写入 + 缓存读取 > 100,000 | `claude-haiku-5-5:over-100k` |
+
+这张表在 `app/ai_api/billing_model.py`（`LONG_PROMPT_RULES`），是唯一的一份。长度用 Anthropic 应答里的实际 token 数；两个
+调用接口都拒绝用长提示代码当请求的 `model`（`MODEL_NOT_ALLOWED`）。摄取、计价、快照、账本对它与对普通模型没有区别。
+
+**什么时候用**：只要有租户经 Hub 调用 Haiku 5.5，就要在上线前把长提示代码配齐：
+
+1. **模型目录**：在 `anthropic` 供应商下把 `claude-haiku-5-5:over-100k` 建成一个**模型**（不是别名：别名会按它指向的模型的价格
+   扣款）。没建时事件停在 `MODEL_UNKNOWN`、不扣款，补建后重新入队。
+2. **供应商价格**：给它录入并发布它自己的价格版本（四个 token 分量都按长提示价）。⚠️ **第一个价格版本的生效时间必须留空**
+   （「一直以来」）：填了就不能早于发布时刻，更早发生的事件会一直没有价格（`PRICING_ERROR` / `NO_PROVIDER_PRICE`），价格不能
+   回溯补发。
+3. **定价规则**：规则按上面的八级往下找，客户如果只给普通代码配了模型级规则，长提示代码会落到更宽的一级 —— 用错倍数，或者
+   落到固定单价按普通价扣，**不报错、静默扣错**。只有两种配法是对的：两个代码命中同一条 `MARKUP` 规则；或者给长提示代码单独配
+   一条模型级规则，级别不比普通代码命中的那条更宽。
+4. **核对**：每个走 Hub 的租户上线前，用管理端试算（[api.md](api.md) 的「管理端试算预览」）对 `claude-haiku-5-5` 与
+   `claude-haiku-5-5:over-100k` **各算一次**，确认两者命中的规则符合第 3 步、长提示的金额是长提示价。
+
+**上线后持续检查**：`/internal/alerts` 的 `usage_pricing_error` 一行里的成员 `long_prompt_rules` 对每个有 `ACTIVE` AI 密钥的
+项目，在当前时刻与每条已发布未生效的规则的生效时刻分别解析两个代码，不符合第 3 步的报 **P1**（摘要只有项目个数）；
+`python -m app.cli ai-long-prompt-rules` 列出具体项目。检查是普通读，用 `resolve_pricing_rule(..., lock=False)`，不拿
+`pricing_rule_locks`。处理见 [runbook](runbook.md)「长提示规则漏配（`long_prompt_rules` P1）」。
+
 ## 计算
 
 代码在 `app/services/pricing_engine.py`（AIH-TASK-031）。三个函数：`price_event`（纯函数，不碰数据库）、

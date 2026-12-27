@@ -200,7 +200,9 @@ def test_the_merged_line_names_the_error_state_that_is_not_ok(factory) -> None:
         "usage_pricing_error OK: no PRICING_ERROR events"
         " | usage_fx_rate_error OK: no FX_RATE_ERROR events"
         f" | usage_model_unknown P2: 1 event MODEL_UNKNOWN, earliest received "
-        f"{stamp(NOW - 30 * MINUTE)}",
+        f"{stamp(NOW - 30 * MINUTE)}"
+        " | long_prompt_rules OK: claude-haiku-5-5 not in catalog;"
+        " claude-haiku-5-5:over-100k not in catalog; 0 projects with a long-prompt rule mismatch",
     )
 
 
