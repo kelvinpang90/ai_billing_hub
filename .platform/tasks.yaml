@@ -16357,7 +16357,7 @@ tasks:
     title: 开放标准接口：边缘 nginx 放行与限速、部署配置、接口文档和运维手册
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.3「nginx 自己产生的 5xx」、§2.7：边缘放行 /anthropic/v1/messages，用真实 nginx 与真实 SDK 验证，补齐部署配置与文档。合并后同机调用方即可访问；没有签发新密钥之前没有调用方。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-283
       - AIH-TASK-284
