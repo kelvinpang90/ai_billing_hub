@@ -373,7 +373,11 @@ def test_a_retired_provider_allows_no_model(store: Store) -> None:
 def test_resolve_model_never_reports_authentication_or_status(store: Store) -> None:
     _block_tenant_a(store)
     with store.factory.begin() as session:
-        session.execute(update(AiClientKey).values(status=AiClientKeyStatus.REVOKED))
+        session.execute(
+            update(AiClientKey)
+            .where(AiClientKey.status == AiClientKeyStatus.ACTIVE)
+            .values(status=AiClientKeyStatus.REVOKED, revoked_at=_now())
+        )
     store.statements.clear()
 
     assert resolve_model(store.factory, MODEL) == MODEL
