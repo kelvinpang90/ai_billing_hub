@@ -10,11 +10,13 @@ import inspect
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,7 +27,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, delete, event, select, update
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from alembic import command
 from app.ai_api.access import (
@@ -554,11 +555,11 @@ def integration_settings(tmp_path, **overrides: object) -> Settings:
 
 def _engine(kind: str, monkeypatch: pytest.MonkeyPatch) -> Engine:
     if kind == "sqlite":
-        engine = create_engine(
-            "sqlite+pysqlite:///:memory:",
-            poolclass=StaticPool,
-            connect_args={"check_same_thread": False},
-        )
+        # 临时文件库，每个线程各用一条连接：AI 执行器有两个线程，StaticPool 会让它们
+        # 同时用同一条 SQLite 连接，轻则读不到行、返回 503，重则段错误弄崩 worker 进程。
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        engine = create_engine(f"sqlite+pysqlite:///{Path(directory.name, 'ai.db').as_posix()}")
+        event.listen(engine, "engine_disposed", lambda _: directory.cleanup())
         Base.metadata.create_all(engine)
         return engine
     if not TEST_DATABASE_URL:
@@ -1279,7 +1280,7 @@ def test_a_stuck_database_caps_threads_rejects_overflow_and_recovers(
         assert len(world.rows()) == 1
     finally:
         blocker.release.set()
-        # 先等执行器的线程真正结束再拆 world：放出来的线程会去读同一条 StaticPool 连接，
+        # 先等执行器的线程真正结束再拆 world：放出来的线程还在用这个库，
         # 与 _clean / engine.dispose() 并发会弄崩 worker 进程。
         try:
             executor._executor.shutdown(wait=True, cancel_futures=True)
