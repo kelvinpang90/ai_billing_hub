@@ -16130,7 +16130,7 @@ tasks:
     title: 标准接口上线到应用：鉴权、名额、转发、用量落库与统一的错误正文
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.1 至 §2.6：新增 POST /anthropic/v1/messages 路由，把 277 至 280 的部件按顺序接起来。边缘 nginx 的放行在后面的任务，合并本任务后公网与同机调用方都还访问不到它。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-277
       - AIH-TASK-278
