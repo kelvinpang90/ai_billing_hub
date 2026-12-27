@@ -1458,6 +1458,38 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
 ⚠️ **镜像在 GitHub Actions 上构建，不在 VPS 上。**那台机器只有 1–2 核、12 GB 可用
 磁盘，上面还跑着另外八个项目 —— 在它上面构建会把同机的别人一起拖慢。
 
+#### 9.1.1 迁移的写法（设计闸门 #916 v11 §2.6，AIH-TASK-286）
+
+迁移仍在换容器之前执行，但新旧代码并存从几秒变成几分钟，回滚后旧代码还要继续用新结构。所以迁移
+必须让线上正在跑的每个版本照常读写，且不能锁住 AI 请求路径：
+
+- **等锁上限 3 秒**：`alembic/env.py` 在线模式下给 MySQL 迁移连接设会话级
+  `lock_wait_timeout = 3`（默认是一年），在连接建立时直接走 DBAPI 设，不提前开启事务。一条
+  `ALTER TABLE` 等在某个长事务后面时，3 秒后失败，部署在迁移步骤中止、旧版本继续跑；后来的查询
+  （包括 AI 鉴权）不会排在它后面。3 秒低于 AI 读写库的 5 秒时限。失败了就等那个长事务结束后重新部署。
+  SQLite 不受影响。
+- **删除类改动拆成两次部署**：删列、删表、改名、收紧约束，先部署「不再用旧结构」的代码，再部署
+  删除它的迁移。删除迁移的模块级必须有独占一行、顶格的
+
+  ```python
+  SAFE_AFTER = "<40 位小写十六进制提交 SHA>"
+  ```
+
+  SHA 是「不再用旧结构」那次改动合并到 `main` 的提交。双引号、等号两边各一个空格、行尾不带注释，
+  全文件别处不再出现 `SAFE_AFTER` 这个名字：部署时的兼容检查（AIH-TASK-287）按这一行原文解析，
+  要求线上每个版本与回滚版本都已包含这个提交。`tests/backend/test_migration_rules.py` 检查新迁移：
+  `upgrade()` 里有删列、删表、改列名、改表名却没写，或写法不对，就失败；只在 SQLite 分支里的不要求。
+  收紧约束测试查不出，靠审查（`scripts/review_checklist.md` B 第 13 条）。
+- **AI 请求路径用到的表只许在线改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、
+  `ai_models`、`ai_model_aliases`、`ai_usage_outbox`。改它们必须用 `op.execute` 的字面 SQL，写明
+  `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`，做不到时 MySQL 直接报错而不是悄悄锁表；
+  同一个迁移只许这一条 DDL。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，可以不写，
+  但同样只许一条。不许 `TRUNCATE`；不许关 `foreign_key_checks`，所以给这些表加外键、加 CHECK 目前
+  做不了，真需要时先升设计版本。按方言分支只认 `if op.get_bind().dialect.name == 'mysql':`，
+  SQLite 分支可以用 op 方法。新建别的表、外键指向这些表不算改它们；只读写数据的语句不算 DDL。
+
+静态检查只管本规则落地之后的迁移（`0043` 及以前按文件名冻结，不追溯）。
+
 ### 9.2 本地演练的结果
 
 ```

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, event, pool
 
 from alembic import context
 from app.ai_api import models as _ai_client_key_models  # noqa: F401  (registers AI client keys)
@@ -74,6 +74,26 @@ from app.models.base import Base  # noqa: F401  (imported for metadata side effe
 config = context.config
 target_metadata = Base.metadata
 
+# 设计闸门 #916 v11 §2.6「等锁上限 3 秒」：MySQL 的 lock_wait_timeout
+# 默认一年，一条 ALTER 等在长事务后面时，后来的查询（包括 AI 鉴权）
+# 全排在它后面。3 秒低于 AI 读写库的 5 秒时限；等不到就失败，旧版本继续跑。
+MIGRATION_LOCK_WAIT_TIMEOUT_SECONDS = 3
+
+
+def _limit_lock_wait(dbapi_connection, _connection_record) -> None:
+    """Session-level `lock_wait_timeout`, set on the raw DBAPI connection as it is made.
+
+    ⚠️ 不能在 `connectable.connect()` 之后用 `connection.execute` 设：
+    SQLAlchemy 会因此自动开启事务，`context.begin_transaction()` 见到
+    已有事务就不再提交，`alembic_version` 随连接关闭被回滚。
+    这里直接走 DBAPI 游标，`SET` 不开启 MySQL 事务。
+    """
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute(f"SET SESSION lock_wait_timeout = {MIGRATION_LOCK_WAIT_TIMEOUT_SECONDS}")
+    finally:
+        cursor.close()
+
 
 def _database_url() -> str:
     url = get_settings().database_url
@@ -101,6 +121,8 @@ def run_migrations_online() -> None:
     section = config.get_section(config.config_ini_section, {})
     section["sqlalchemy.url"] = _database_url()
     connectable = engine_from_config(section, prefix="sqlalchemy.", poolclass=pool.NullPool)
+    if connectable.dialect.name == "mysql":
+        event.listen(connectable, "connect", _limit_lock_wait)
 
     with connectable.connect() as connection:
         context.configure(
