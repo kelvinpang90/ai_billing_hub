@@ -15915,7 +15915,7 @@ tasks:
     title: 标准接口的请求校验：按允许清单逐字段检查 Anthropic 格式的请求体
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.2：新建标准接口的请求模型，只做校验与重新序列化，没有路由、没有数据库、没有网络。
-    status: ready
+    status: done
     depends_on: []
     acceptance_criteria:
       - '实现与 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7）逐条一致，本任务对应 §2.2 全节与 §7 里「允许清单」「误伤」「重复键」「不支持的参数与版本」四行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
