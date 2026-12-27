@@ -15966,7 +15966,7 @@ tasks:
     title: 长提示计价代码与对话编号：两个调用接口共用一套上报规则
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.4 的小表与 §2.7 的 conversation_id：新增决定上报模型名的纯函数，现有调用接口先用上；conversation_id 随用量载荷、未落库日志与补录命令贯通。不改表结构。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-277
     acceptance_criteria:
