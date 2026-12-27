@@ -7,8 +7,9 @@
 
 流程的唯一事实来源是 [docs/WORKFLOW.md](docs/WORKFLOW.md)，下面只是要点。
 
-- **Claude Code 与 Codex 一个实现、另一个独立审查，Kelvin 负责合并。** 读到本文件的你就是实现者；你不审查、不合并自己的 PR。
+- **Claude Code 与 Codex 一个实现、另一个独立审查。** 读到本文件的你就是实现者；你不审查自己的 PR。
   人手动开发时默认 Claude Code 实现、Codex 审查；OpenClaw Worker 里谁实现谁审查由控制面的提供方开关决定（Kelvin 2026-10-13 定为 Codex 实现、Claude Code 审查）
+- **合并**（Kelvin 2026-12-27）：人手动开发的会话开的 PR，审查 `VERDICT: APPROVE` 对应当前头且 CI 全绿后，由会话自己 Squash 合并，不再逐个问 Kelvin；仍要先问他的几类 PR 见 [WORKFLOW §4](docs/WORKFLOW.md)「谁来合并」。OpenClaw Worker 的 run 一律不合并，它的实现 PR 仍等 Kelvin 在 Telegram「批准」
 - 下文的 `scripts\codex-review.ps1` 是审查入口（`-Reviewer codex|claude` 选审查者）；`## 🔧 CLAUDE RESPONSE` 是机器校验的固定回应前缀，不论实现者是谁都照写
 - **任务收尾由 OpenClaw 自动完成**：`.platform/project.yaml` 的 `merge_owner: kelvin` 指 Worker 实现 PR 的合并由 Kelvin 在 Telegram「批准」；OpenClaw 的 run 仍然改不了 `.platform/`。run 完成后 OpenClaw 自动开收尾 PR，只含 `tasks.yaml` 的 `ready → done` 与从 `docs/TODO.md`「当前计划」移除这一项两处机械改动，CI 通过后自动合并、不触发部署。**只有自动收尾失败**（Telegram 收到「自动收尾失败」通知，附原因与建议）时才手工开收尾 PR，也只做这两处改动。交付不再另写记录：不在 `.platform/README.md` 写状态句、不在 `docs/TODO.md` 写交付记录、不在 `docs/REVIEW-LOG.md` 为交付加行，交付事实以实现 PR、run 的「状态」时间线和收尾 PR 为准（细节见 [.platform/README.md](.platform/README.md)「Worker 的启用状态」）
 - **碰钱的任务先过设计闸门**：钱包 / 账本 / 定价 / 汇率 / 支付 / 幂等 / 状态机 —— 用 [design-gate 模板](.github/ISSUE_TEMPLATE/design-gate.md) 开 Issue，`scripts\codex-review.ps1 -Issue <N> -Post` 拿到 `APPROVED: design v<N>` 之后才动手写代码。前端 / 文档 / CI / 脚本不走闸门；既不碰钱、也不碰用量摄取 / 认证与会话 / Webhook 的后端改动同样不走（分档看主题，不看「是不是 API」）

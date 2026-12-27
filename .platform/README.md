@@ -28,7 +28,7 @@ OpenClaw 是**私有控制面**，它不直接改这个业务仓库。它能做�
 按下面的契约把一个已登记的任务交给 Worker 去跑，然后记录状态。
 
 仓库的写入口没有变，还是那条已经跑了半年的路：
-Claude Code 实现 → Codex 只读审查 → Kelvin 合并。
+Claude Code 实现 → Codex 只读审查 → 合并（会话开的 PR 由谁合并见 WORKFLOW §4；Worker 的 PR 仍由 Kelvin 批准合并）。
 流程的唯一事实来源仍然是 [docs/WORKFLOW.md](../docs/WORKFLOW.md)，本目录不取代它、
 也不新增第二条入口。
 
@@ -66,7 +66,7 @@ Claude Code 实现 → Codex 只读审查 → Kelvin 合并。
 | --- | --- | --- |
 | 实现 | Claude Code | 写代码与测试，开 PR，按审查意见修改 |
 | 独立审查 | Codex | 只读审查，不改任何文件 |
-| 合并 | Kelvin | 唯一的 merge owner，也是唯一的批准角色。例外只有一个：OpenClaw 的自动收尾 PR 在 CI 通过后自动合并（见下面「Worker 的启用状态」） |
+| 合并 | Kelvin | Worker 的 PR 唯一的 merge owner，也是唯一的批准角色（会话开的 PR 见 [WORKFLOW §4](../docs/WORKFLOW.md)）。例外只有一个：OpenClaw 的自动收尾 PR 在 CI 通过后自动合并（见下面「Worker 的启用状态」） |
 
 Worker 本身不进入这三个角色中的任何一个，它只是执行环境。跑什么取决于任务：
 `AIH-TASK-001` 下只跑 `commands.yaml` 里的检查；`AIH-TASK-002` 到 `AIH-TASK-008`、`AIH-TASK-011` 到 `AIH-TASK-044` 下由 Worker
