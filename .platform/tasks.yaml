@@ -16077,7 +16077,7 @@ tasks:
     title: 标准接口的准备件：配置项、先鉴权后查模型、大请求名额
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.5、§2.7「新配置项」：加配置项，把鉴权与查模型拆成两步可分别调用，新增大请求名额。只交付这三件与它们的测试，路由由下一个任务接上。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-278
     acceptance_criteria:
