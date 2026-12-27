@@ -24,6 +24,7 @@ from app.ai_api.billing_model import reported_model
 from app.ai_api.client_rules import new_ulid, usage_payload
 from app.ai_api.database import AiDatabaseExecutor
 from app.ai_api.held import HeldBuffer, HeldUsage
+from app.ai_api.large_requests import LargeRequestSlots
 from app.ai_api.messages import MessageRequest, MessageResponse, Usage, validate_message_request
 from app.ai_api.outbox import persist_usage
 from app.ai_api.provider import (
@@ -51,6 +52,8 @@ class AiRuntime:
     held_buffer: HeldBuffer
     key_file: str
     _key: str | None | object = _MISSING
+    # 标准接口的大请求名额（设计闸门 #911 v7 §2.5），每个进程一份，随运行时一起建。
+    large_requests: LargeRequestSlots | None = None
 
     def key(self) -> str | None:
         if self._key is _MISSING:

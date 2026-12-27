@@ -8,12 +8,14 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.ai_api.anthropic_routes import router as ai_standard_router
 from app.ai_api.database import (
     AiDatabaseExecutor,
     create_ai_database_engine,
     create_ai_session_factory,
 )
 from app.ai_api.held import HeldBuffer, final_held_attempt, held_retry_loop
+from app.ai_api.large_requests import LargeRequestSlots
 from app.ai_api.routes import AiRuntime
 from app.ai_api.routes import router as ai_messages_router
 from app.api.admin_ai_access import router as admin_ai_access_router
@@ -92,6 +94,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ),
                 held_buffer=HeldBuffer(settings.ai_held_buffer_max),
                 key_file=settings.ai_anthropic_key_file,
+                large_requests=LargeRequestSlots(
+                    threshold_bytes=settings.ai_standard_large_request_bytes,
+                    slots=settings.ai_standard_large_request_slots,
+                    wait_seconds=settings.ai_standard_large_request_wait_seconds,
+                ),
             )
             application.state.ai_runtime = runtime
             retry_task = asyncio.create_task(
@@ -193,6 +200,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 机器接口，不在 /api/ 下、不套信封（app/api/internal_alerts.py）。
     app.include_router(internal_alerts_router)
     app.include_router(ai_messages_router)
+    # 标准接口（设计闸门 #911 v7 §2）：错误正文用 Anthropic SDK 的形状，只影响这一个路径。
+    app.include_router(ai_standard_router)
     # ⚠️ 必须是最后一个 add_middleware（最外层）：客户导出的租约只在这里、整个请求结束时释放
     # （设计闸门 #435 v10 §2「上限与资源边界」）。没有放进 token 的请求它什么都不做。
     app.add_middleware(ExportLeaseMiddleware)
