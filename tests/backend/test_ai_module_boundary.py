@@ -15,6 +15,7 @@ REQUEST_FILES = {
     "access.py",
     "provider.py",
     "messages.py",
+    "anthropic_request.py",
     "outbox.py",
     "database.py",
     "held.py",
