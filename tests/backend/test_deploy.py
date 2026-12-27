@@ -271,6 +271,23 @@ def test_merging_to_main_deploys_and_manual_dispatch_stays() -> None:
     assert "environment: production" in workflow
 
 
+def test_only_documentation_merges_skip_the_deployment() -> None:
+    """只改文档的合并不部署（Kelvin 2026-12-27）；清单必须逐项相等。
+
+    ⚠️ 多写一条就可能让代码合并后悄悄不上线，所以不是「包含」而是「等于」。前两条要原样
+    留着：OpenClaw Worker 按原文找它们，找不到就拒绝自动收尾。
+    """
+    workflow = uncommented(WORKFLOW)
+    trigger = workflow[workflow.index("on:") : workflow.index("workflow_dispatch:")]
+    ignored = trigger[trigger.index("paths-ignore:") :].splitlines()[1:]
+    assert [line.strip().removeprefix("- ").strip('"') for line in ignored if line.strip()] == [
+        ".platform/tasks.yaml",
+        "docs/TODO.md",
+        "docs/**",
+        "**/*.md",
+    ]
+
+
 BACKUP = REPO_ROOT / "deploy" / "backup.sh"
 
 

@@ -1576,8 +1576,12 @@ git checkout main
 | `concurrency: deploy-production`（不取消进行中的） | 连着合两个 PR 时两次部署排队，不会互相踩 |
 
 ⚠️ **合并的时刻就是部署的时刻。**会造成短暂停机的改动（例如改网络定义要整栈先停，§9.6；
-或重的迁移）要在 PR 正文里写明，由合并的人挑时间合。纯文档的合并同样会触发一次部署：
-镜像内容不变（构建缓存命中），但四个应用容器会按新标签重建一次，有几秒的重启。
+或重的迁移）要在 PR 正文里写明，由合并的人挑时间合。
+
+**只改文档的合并不部署**（Kelvin 2026-12-27）：全部改动都落在 `docs/**`、任意 `*.md` 或
+`.platform/tasks.yaml` 里时，`deploy.yml` 的 `paths-ignore` 不触发；混了别的文件就照常部署。因此生产报出的
+提交可能落后于 `main`，中间差的只有这些文件。OpenClaw Worker 交付的任务如果只改文档，合并后等不到部署，
+run 会以 `deploy_not_started` 结束，要手工开收尾 PR。
 
 ⚠️ 用例 `test_merging_to_main_deploys_and_manual_dispatch_stays` 钉着上面三件事
 （只有 `main` 触发、`workflow_dispatch` 留着、仍挂 `environment: production`）。
