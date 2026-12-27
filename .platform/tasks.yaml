@@ -16305,7 +16305,7 @@ tasks:
     title: 标准接口的计费集成测试：从调用到入账，含长提示、停用恢复与新旧接口并存
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §7 的计费各行：在 MySQL 上从标准接口调用一路跑到账本，证明不多记、不少记、不记错人。只加测试。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-281
       - AIH-TASK-282
