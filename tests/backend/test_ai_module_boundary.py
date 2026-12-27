@@ -17,6 +17,7 @@ REQUEST_FILES = {
     "provider.py",
     "messages.py",
     "anthropic_request.py",
+    "anthropic_provider.py",
     "outbox.py",
     "database.py",
     "held.py",
