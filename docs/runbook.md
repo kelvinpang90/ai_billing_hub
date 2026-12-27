@@ -2,7 +2,7 @@
 
 > spec §136 要求 runbook 覆盖 18 个故障场景。**这份文件按场景逐个补，不预留空条目** ——
 > 空标题会让人以为「已经有预案了」。
-> 最后更新：2026-12-08
+> 最后更新：2026-12-28
 
 ---
 
@@ -275,6 +275,133 @@ curl -sS -w '\n%{http_code}\n' http://127.0.0.1:<端口>/healthz/ai
 - **不要把 key 写进 `.env`、镜像或命令行**来「先让它绿」。key 只放文件
 - **不要为了让告警安静去改 `BILLING_MONITOR_AI_READY_URL`** 指向别的路径（例如 `/healthz`）：那条只是存活检查，永远是绿的
 - **不要放宽 `/healthz/ai` 的 nginx 名单**：它与 `/readyz` 同一份
+
+---
+
+## 标准 AI 接口：结果不明、应答核对、`AI_BUSY` 与 424
+
+**首次编写：2026-12-28（AIH-TASK-285）。依据：设计闸门 #911 v7（[AI-STANDARD-INTERFACE.md](design/AI-STANDARD-INTERFACE.md)）§2.0、§2.3–§2.8、
+§5、§6；`app/ai_api/anthropic_routes.py`；`deploy/nginx/billing.conf` 的 `location = /anthropic/v1/messages`。契约见
+[api.md](api.md)「标准 AI 接口」。**
+
+标准接口 `POST /anthropic/v1/messages` 与旧接口在同一个 api 进程里，用量走同一张 `ai_usage_outbox`。用量没存下来（503
+`AI_USAGE_NOT_PERSISTED`、CRITICAL `AI usage not persisted`）的处置与旧接口相同，见「AI 模块用量 outbox」一节；补录命令照旧，
+日志行里有 `conversation_id` 时一并补进去，没有也能补。
+
+### 上线前要做的（签发第一把标准接口的 AI 密钥之前）
+
+1. **只把 AI 密钥交给产品，投递用的签名凭据不交出去。** 走标准接口的项目，用量由 Hub 自己签名投递；产品拿到签名凭据，就能绕过 Hub
+   自己再上报一遍，同一次调用记两遍账，而且两边的 `event_id` 不同、去重挡不住。所以：
+   - 走标准接口的项目**新建**，不沿用签名凭据曾经交出去过的项目（CRM 与网店的签名凭据从没交出去过的可以沿用，核实不了就新建）；
+   - 签名凭据签好后只留在 Hub，密钥**不复制到任何地方**（工单、聊天、产品的 `.env` 都不行）；
+   - 产品以前拿过的签名凭据（不论是哪个项目的）在切换时一并吊销：管理端「集成 API 凭据」的 `POST …/credentials/{api_key}/revoke`，
+     见 [api.md](api.md)「管理端集成 API 凭据」。
+   - 验收时在 Demo 上打开产品自己的上报开关，确认摄取端没有收下第二条（设计 §7「重复上报」）。
+2. **实测内存**（设计 §2.5 标明**没有实测**）：先量 api 平时的占用（`docker stats --no-stream`，看 api 一行），再同时发两个约 28 MB 的请求
+   （PDF 加图片转成 base64 后的大小，对话里带中文与表情符号），量峰值。峰值要低于 api `mem_limit`（默认 768m）的七成；超过就先减
+   `BILLING_AI_STANDARD_LARGE_REQUEST_SLOTS`、调低 `BILLING_AI_STANDARD_MAX_REQUEST_BYTES`，或按设计 §5.2 先拆容器，不接大附件的调用方。
+3. **实测长 PDF 的应答时长**（设计 §2.6 标明**没有实测**）：用真实的长 PDF 走一遍，记下应答时长。大请求留给 Anthropic 的时间约 45 秒；
+   答不完会得到 504 `AI_PROVIDER_TIMEOUT`，这时要回设计闸门改时限，同时要改优雅停机时间（85 秒）与 nginx 的 90 秒，不能只改一处。
+4. 两项实测都要调用真实的 Anthropic，由 Kelvin 授权、在 Demo 上做；把数字写进该次验收记录。
+
+### 怎么发现
+
+⚠️ 巡检（`deploy/monitor.sh`）不读应用日志的内容，下面的 CRITICAL **不会自己推送通知**。要主动查：每次部署之后、每月供应商成本核对时、
+产品反馈「AI 报错」时，各查一次。
+
+```bash
+docker compose logs --no-log-prefix --since 24h api \
+  | grep -E '"level": ?"CRITICAL"' \
+  | grep -E 'AI provider result unknown|AI provider response audit failed|AI usage not persisted'
+```
+
+| 信号 | 含义 |
+| --- | --- |
+| CRITICAL `AI provider result unknown`，`code` 为 `AI_PROVIDER_RESULT_UNKNOWN` | 请求已发给 Anthropic 后断线，或 2xx 但正文、用量读不出来。产品收到 502，不重试 |
+| 同上，`code` 为 `AI_PROVIDER_TIMEOUT` | 等 Anthropic 超时。产品收到 504，不重试 |
+| 同上，`code` 为 `CANCELLED` | 调 Anthropic 途中这次调用被取消（多半是 api 停机）。产品多半收到 424 |
+| CRITICAL `AI provider response audit failed`，`code` 为 `ONE_HOUR_CACHE` / `SERVER_TOOL_USE` / `NON_STANDARD_SERVICE_TIER` / `NON_STANDARD_SPEED` | 应答核对：应答里出现了允许清单本该挡住的计费功能。已照常返回并计量 |
+| WARNING `AI standard interface busy`（`code` 为 `AI_BUSY`） | 产品收到 503 `AI_BUSY` |
+| WARNING `AI provider rate limited` | Anthropic 限流，产品收到 429 `AI_PROVIDER_RATE_LIMITED` |
+| INFO `AI standard request retried by SDK`，`retry_count` > 0 | 产品的 SDK 重发了。对照「等待与重试」规则找违反规则的项目 |
+| nginx 访问日志 `uri` 为 `/anthropic/v1/messages`、`status` 为 `424` | api 没有给出应答，nginx 自己产生了 502（`upstream_status` 为 `502`）或 504（`504`） |
+
+每条日志带 `ai_request_id`、`tenant_public_id`、`project_public_id`、`feature`、`model`、`code`，**不带**请求或应答的内容。
+nginx 一侧：`docker compose logs --no-log-prefix --since 1h billing_nginx | grep '/anthropic/v1/messages' | grep '"status":424'`。
+
+### 影响什么
+
+| 情况 | 产品看到的 | 数据 | 谁承担 |
+| --- | --- | --- | --- |
+| 结果不明（`AI_PROVIDER_RESULT_UNKNOWN`、`AI_PROVIDER_TIMEOUT`、`CANCELLED`） | 502 / 504 / 424，不重试 | 没有用量；Anthropic 可能已收费 | Acuven；每月成本核对能看到差额 |
+| 应答核对 | 正常的 200 | 一条用量，照现有价格计费，**这一笔很可能少收** | 少收的部分由 Acuven 承担，除非决定补扣 |
+| `AI_BUSY` | 503，可重试 | 没有用量，没调模型 | — |
+| 424 | 424，不重试；产品按自己的致歉话术处理 | 没有用量；api 被杀时已应答、未落库的那几次用量丢失，可能没有日志 | Acuven |
+
+**`AI_BUSY` 与 424 不是一回事**：
+
+- `AI_BUSY` 是 **api 活着、自己拒绝**：大请求（`Content-Length` 超过 1 MiB）名额已满、等了 5 秒还没有，或剩余时限不够再调一次模型。
+  大请求名额由所有走标准接口的项目共用（每个 api 进程 2 个），一个产品的高峰会让别的产品也遇到它。可重试，SDK 会自己重试。
+- 424 是 **nginx 没拿到 api 的应答**：api 没启动、正在重启、处理中被杀（包括内存超限被 OOM kill），或 90 秒没回。部署期间第一次请求
+  就会得到它。不重试是有意的（见 api.md）：原样给出 502 / 504 时 SDK 会把同一个大请求再发两次，而前一次可能已经计费。
+
+### 立刻做什么
+
+**结果不明**
+
+1. 不用补任何东西：没有用量行可补，`ai-usage-held import` 只接受 `AI usage not persisted` 的日志行。
+2. 记下 `ai_request_id`、项目与时间，月底做供应商成本核对时用来解释差额（见「供应商成本对账」一节）。
+3. `AI_PROVIDER_TIMEOUT` 集中出现在大请求上：多半是长 PDF 超时，按「上线前要做的」第 3 步重新实测，不要临时调大时限。
+4. `CANCELLED` 与一次部署或 api 重启同时出现是预期之内的；没有部署时出现，查 api 是不是被杀（下面 424 的第 2 步）。
+
+**应答核对**
+
+1. 按 `ai_request_id` 找到这条用量（用量事件的 `request_id` 与它相同），记下项目、模型与 `code`。
+2. 交给管理员（Kelvin）决定这一笔要不要补扣；补扣用现有的手工调账，不改事件。
+3. 另开任务修允许清单：出现这条日志说明清单有漏洞。放行或挡住一种计费功能都属于「加一种新能力」，要先过设计闸门。
+
+**`AI_BUSY`**
+
+1. 按 `project_public_id` 数一数是哪个项目、多频繁；偶发不用处理，SDK 会重试。
+2. 持续出现：先看「上线前要做的」第 2 步量出来的内存余量，再决定加不加 `BILLING_AI_STANDARD_LARGE_REQUEST_SLOTS`；没有余量时不能加，
+   只能限制调用方的大附件，或按设计 §5.2 拆容器。按项目限流要另过设计。
+
+**424**
+
+1. 看 `upstream_status`：`502` 是连不上或连接被断（api 没在跑、在重启、被杀）；`504` 是 api 90 秒没回（进程卡住）。
+2. `docker compose ps api`；`docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' $(docker compose ps -q api)`。
+   `OOMKilled` 为 `true` 时是大请求把内存撑爆了，按 `AI_BUSY` 第 2 步收紧名额与上限。
+3. 其余按「Billing API 不可用」一节处理；424 与那一节的信号同时出现时，以那一节为准。
+
+**大请求在边缘落盘的核对**
+
+nginx 收完请求体才转发：超过 `client_body_buffer_size`（nginx 默认 16k）的请求体会暂存到 `billing_nginx` 容器内的
+`/var/cache/nginx/client_temp`，请求结束即删。这是顾客的对话、图片与文件短暂落盘（设计 §6，隐私说明里要写）。核对没有残留：
+
+```bash
+docker compose exec billing_nginx sh -c 'find /var/cache/nginx/client_temp -type f | wc -l'
+```
+
+没有在途的标准接口请求时应为 `0`；有在途请求时，隔一分钟再看一次，数字应回到 `0`。一直不为 `0`，用
+`find /var/cache/nginx/client_temp -type f -mmin +5` 只看文件名与时间、**不打开文件**，记下后重建 `billing_nginx` 容器
+（`docker compose up -d --force-recreate billing_nginx`）清掉，并查 nginx 是不是异常退出过。验收时与每次改 nginx 配置后各核对一次。
+
+### 恢复
+
+- 结果不明、应答核对、`AI_BUSY` 都不需要恢复动作；记录写进事故或月度核对。
+- 424：api 恢复、`/healthz/ai` 返回 `data.status=ok` 之后，新请求即恢复正常，产品不用重启。
+- 故障期间的 `HELD` 与待复核用量，按「AI 模块用量 outbox」一节处理。
+
+### 绝不能做什么
+
+- **不要为了「让产品自己重试」在 `/anthropic/v1/messages` 里加 `add_header x-should-retry`，也不要开 `proxy_intercept_errors`**：
+  前者会丢掉全部安全头，后者会把应用自己带着 `x-should-retry` 的 502 / 503 / 504 也改成 424
+- **不要把 424 改回 502 / 504**：SDK 会把可能已经计费的大请求再发两次
+- **不要让产品把读超时设短又留着 SDK 的重试**：违反「等待与重试」，每次超时都多付两次钱
+- **不要把签名凭据交给走标准接口的产品**，也不要为了排障临时交出去：交出去过的项目以后不能再用于标准接口
+- **不要为结果不明的调用手工造用量**：没有 Anthropic 那边的 token 数，造出来的金额没有依据
+- **不要打开 `/var/cache/nginx/client_temp` 里的文件**，也不要把它们拷出容器：那是顾客的原始内容
+- **不要在没实测内存之前调大 `BILLING_AI_STANDARD_LARGE_REQUEST_SLOTS`**：撑爆的是整个计费平台，不只是 AI
 
 ---
 

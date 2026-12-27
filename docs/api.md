@@ -18,6 +18,7 @@
 - [管理端出站 webhook 签名密钥](#管理端出站-webhook-签名密钥)与[状态 webhook 签名](#状态-webhook-签名)（AIH-TASK-019）
 - [管理端项目集成状态与状态 webhook 地址](#管理端项目集成状态与状态-webhook-地址)、[状态 webhook 的接收与对账契约](#状态-webhook-签名)与[集成：有效 AI 服务状态](#集成有效-ai-服务状态)的新字段（AIH-TASK-050）
 - [管理端 AI 密钥](#管理端-ai-密钥)（AIH-TASK-059）
+- [标准 AI 接口](#标准-ai-接口)（AIH-TASK-285）：`POST /anthropic/v1/messages`，格式与 Anthropic 官方接口相同，错误**不套信封**，用 SDK 认得的形状
 - [管理端审计日志](#管理端审计日志)（AIH-TASK-022）
 - [管理端供应商价格](#管理端供应商价格)（AIH-TASK-026）
 - [管理端汇率](#管理端汇率)（AIH-TASK-041）
@@ -5167,6 +5168,137 @@ AIH-TASK-191（接口）。
 | 503 | `AI_STORE_UNAVAILABLE` / `AI_PROVIDER_NOT_CONFIGURED` / `AI_USAGE_NOT_PERSISTED` | 鉴权读库失败或超时、AI 库访问已满、未配置模型 key，或用量无法确认落库 |
 
 每次成功推理会先写本地 `ai_usage_outbox` 的 `PENDING` 行再返回 200；摄取、计费 worker 或 broker 不可用不阻断调用，恢复后由投递扫描补送。
+
+---
+
+## 标准 AI 接口
+
+设计依据：设计闸门 #911 `APPROVED: design v7`，全文见 [design/AI-STANDARD-INTERFACE.md](design/AI-STANDARD-INTERFACE.md) §2.0–§2.7。
+这是 Acuven 所有产品调用 AI 的标准接口：`POST /anthropic/v1/messages`，请求与成功应答的格式与 Anthropic 官方的 Messages 接口
+相同，产品直接用官方 SDK，把 `base_url` 设为 `https://<Hub>/anthropic`（SDK 自己拼上 `/v1/messages`）、`api_key` 设为项目的 AI 密钥。
+只用 SDK 1.x：它默认发 `anthropic-version: 2023-06-01`；2.x 默认发更新的版本，本接口不接受。
+处理代码在 `app/ai_api/anthropic_routes.py`，允许清单在 `app/ai_api/anthropic_request.py`，边缘在 `deploy/nginx/billing.conf`
+的 `location = /anthropic/v1/messages`。
+
+### 地址与查询参数
+
+- 只有 `POST /anthropic/v1/messages`。`/anthropic/` 下其他路径由 nginx 直接返回 404，不到应用。
+- 查询参数只能没有，或恰好是 `beta=true`（SDK 的工具循环会带它）；其他一律 400 `VALIDATION_ERROR`，路径为 `query`。
+- 同机的调用方经本栈的 `billing_nginx` 访问，不绕行公网。走公网的调用方还要经过外层的 `infra_nginx`（`vps_infra` 仓库）：那一跳在这个
+  路径上也要是 30 MB 上限、90 秒读超时，并同样把自己产生的 502、504 改成 424。那边改好之前，经公网超过 1 MB 的请求会被那一跳挡下，读超时按它的默认 60 秒算。
+
+### 请求头
+
+| 头 | 规则 |
+| --- | --- |
+| `X-Api-Key` | 必填，恰好一个。项目的 AI 密钥（`ait_…`，与[旧接口](#ai-调用接口)同一种，后台签发、吊销）；SDK 的 `api_key` 就发这个头 |
+| `X-Acuven-Client-Id` | 必填，恰好一个（`aic_…`）。缺失、重复或与密钥不配都是 401 |
+| `X-Acuven-Feature` | 必填。规则与旧接口的 `feature` 相同，例如 `customer_service.reply` |
+| `X-Acuven-Conversation-Id` | 可选。规则与摄取端的 `conversation_id` 相同，随用量保留 |
+| `anthropic-version` | 必填，只接受 `2023-06-01`。转发给 Anthropic 时由 Hub 自己写 |
+| `anthropic-beta` | 可选，只接受 `structured-outputs-2025-12-15`（可用逗号重复），**不转发** |
+| `Content-Length` | 必填，不超过 `BILLING_AI_STANDARD_MAX_REQUEST_BYTES`（默认 31457280，即 30 MiB，与 nginx 的上限相同） |
+| `x-stainless-retry-count` | SDK 自动带。Hub 只记进日志（INFO `AI standard request retried by SDK`），用来发现违反「等待与重试」的项目，不参与计费 |
+| 其他 | 忽略，**一律不转发**给 Anthropic |
+
+上面受管的头（`anthropic-*`、`X-Acuven-Feature`、`X-Acuven-Conversation-Id`）出现两次是 400。归属只由密钥决定：请求头与正文里的任何租户、
+项目标识都不起作用。
+
+### 请求体（允许清单）
+
+没列出的字段一律 400 `VALIDATION_ERROR`，错误里只写字段路径（如 `Invalid request field: messages.0.content.1.source.type.`），不回显内容。
+校验后由 Hub **重新序列化**再转发，不转发原始字节。
+
+| 位置 | 允许 |
+| --- | --- |
+| 顶层 | `model`、`max_tokens`、`system`、`messages`、`tools`、`tool_choice`、`thinking`、`output_config`、`stop_sequences`、`stream`（只能是 `false`） |
+| `model` | 模型目录里 `anthropic` 下的 `ACTIVE` 模型或生效别名，与旧接口相同；计价专用的代码（如 `claude-haiku-5-5:over-100k`）不能直接请求 |
+| `max_tokens` | 整数，1 至 `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS`（默认 8192） |
+| `messages` | 1–200 条；`role` 为 `user` / `assistant`；`content` 是字符串或内容块列表 |
+| `system` | 字符串，或 `text` 块列表 |
+| 内容块 | `text`（`citations` 可为 `null`）、`image`、`document`（`title`、`context`、`citations.enabled`）、`tool_use`（`caller` 只能是 `direct`）、`tool_result`（`is_error`）、`thinking`（`signature`）、`redacted_thinking` |
+| `image` / `document` 的来源 | 只许 `base64`；不许网址，不许文件编号。图片为 jpeg / png / gif / webp，文档为 pdf |
+| `tools` | 只许自定义工具：没有 `type`，或 `type` 为 `custom`；`input_schema` 是任意 JSON |
+| `tool_choice` | `auto` / `any` / `tool` / `none` |
+| `thinking` | `adaptive` / `enabled`（带 `budget_tokens`）/ `disabled` |
+| `cache_control` | 只许 `{"type": "ephemeral"}`，可带 `"ttl": "5m"`；1 小时缓存不接受 |
+| `output_config` | `effort`、`format`（`json_schema`） |
+
+不接受 `temperature`、服务器端工具、MCP、`stream: true`。
+
+### 成功响应
+
+200，正文是 Anthropic 应答 JSON 的原始字节，字段不增不减。响应头 `X-Acuven-Request-Id` 是 Hub 生成的 26 位 ULID，与这次调用的用量事件
+`request_id` 相同，供对账。每次成功调用恰好一条用量，提交进 `ai_usage_outbox` 之后才返回 200；摄取、计费 worker、Redis 不可用不影响调用。
+
+### 错误与重试
+
+错误正文是 SDK 认得的形状，带我们自己的 `code`：
+
+```json
+{"type": "error", "error": {"type": "permission_error", "code": "AI_SERVICE_BLOCKED", "message": "AI service is blocked."}, "request_id": "01J…"}
+```
+
+**应用返回的每个错误**都带 `x-should-retry`（`true` / `false`）与 `X-Acuven-Request-Id`，SDK 照 `x-should-retry` 决定是否重试。
+**nginx 自己产生的错误**（下表「谁返回」为 nginx 的三行）请求没到应用：`request_id` 为 `null`，没有 `X-Acuven-Request-Id`，也没有
+`x-should-retry`，SDK 按状态码决定：429 重试，413 与 424 不重试。
+
+| HTTP | `code` | `error.type` | 谁返回 | 什么时候 | 重试 |
+| --- | --- | --- | --- | --- | --- |
+| 401 | `AI_AUTH_FAILED` | `authentication_error` | 应用 | 密钥或客户端编号缺失、重复、错误或已吊销 | 否 |
+| 403 | `AI_SERVICE_BLOCKED` | `permission_error` | 应用 | 余额不足、账户或项目停用；恢复后自动可用 | 否 |
+| 400 | `MODEL_NOT_ALLOWED` | `invalid_request_error` | 应用 | 模型不在目录里、已停用，或是计价专用代码 | 否 |
+| 400 | `VALIDATION_ERROR` | `invalid_request_error` | 应用 | 不符合上面的请求头、查询参数或允许清单 | 否 |
+| 411 | `LENGTH_REQUIRED` | `invalid_request_error` | 应用 | 缺 `Content-Length` | 否 |
+| 413 | `PAYLOAD_TOO_LARGE` | `request_too_large` | nginx 或应用 | 超过 30 MiB 由 nginx 拒；超过 `BILLING_AI_STANDARD_MAX_REQUEST_BYTES` 由应用拒。两边 `message` 相同 | 否 |
+| 429 | `RATE_LIMITED` | `rate_limit_error` | nginx | 同一来源超过每分钟 600 次（突发 120） | 是（SDK 对 429 默认重试） |
+| 503 | `AI_BUSY` | `overloaded_error` | 应用 | 大请求（`Content-Length` 超过 1 MiB）名额已满、等了 5 秒还没有；或剩余时限不够再调模型 | 是 |
+| 429 | `AI_PROVIDER_RATE_LIMITED` | `rate_limit_error` | 应用 | Anthropic 限流，带回 `retry-after` | 是 |
+| 502 | `AI_PROVIDER_UNAVAILABLE` | `api_error` | 应用 | Anthropic 过载、明确的 5xx，或连接根本没建立；没有产生费用 | 是 |
+| 502 | `AI_PROVIDER_RESULT_UNKNOWN` | `api_error` | 应用 | 请求已发出后断线，或 2xx 但正文、用量读不出来；对方可能已计费 | **否** |
+| 504 | `AI_PROVIDER_TIMEOUT` | `timeout_error` | 应用 | 等 Anthropic 应答超时；对方可能已计费 | 否 |
+| 400 | `PROVIDER_REJECTED_REQUEST` | `invalid_request_error` | 应用 | Anthropic 拒绝请求内容；只带对方的错误类型，不带对方的正文 | 否 |
+| 503 | `AI_PROVIDER_NOT_CONFIGURED` | `api_error` | 应用 | Hub 的 Anthropic 密钥缺失或失效 | 否 |
+| 503 | `AI_STORE_UNAVAILABLE` | `api_error` | 应用 | 鉴权或查模型读库失败；还没调模型 | 是 |
+| 503 | `AI_USAGE_NOT_PERSISTED` | `api_error` | 应用 | 模型已应答，用量没存下来 | **否** |
+| 500 | `INTERNAL_ERROR` | `api_error` | 应用 | 意外错误，日志只记异常类型 | 否 |
+| 424 | `AI_GATEWAY_UNAVAILABLE` | `api_error` | nginx | 接口进程没启动、处理中被杀、正在重启，或超过 90 秒没回：nginx 自己产生的 502、504 改成 424 | 否 |
+
+⚠️ 424 不重试是有意的：这一层带不上 `x-should-retry`，原样给出 502 / 504 时 SDK 会把同一个大请求再发两次，而前一次可能已经在
+Anthropic 那边计费。应用自己返回的 502、503、504 不受影响，原样到调用方。代价是部署期间第一次就失败。
+
+判定顺序：鉴权（401 / 403）→ 查询参数与请求头（400）→ `Content-Length`（411 / 413）→ 大请求名额（503 `AI_BUSY`）→ 读正文与允许清单
+（400）→ 模型（400）→ 调 Anthropic → 存用量。鉴权失败、411、413、名额已满时应用都没有读请求体。
+
+### 响应头
+
+| 头 | 什么时候有 |
+| --- | --- |
+| `X-Acuven-Request-Id` | 成功与应用返回的每个错误；nginx 自己的 413 / 429 / 424 没有 |
+| `x-should-retry` | 应用返回的每个错误；成功与 nginx 自己的错误没有 |
+| `retry-after` | 只在 `AI_PROVIDER_RATE_LIMITED` 且 Anthropic 给了合法值时 |
+| `X-Frame-Options`、`Content-Security-Policy`、`X-Content-Type-Options`、`Referrer-Policy`、`Strict-Transport-Security` | 边缘对所有响应都加，包括 413、429、424 |
+
+### 等待与重试（每个调用方必须遵守）
+
+二选一：
+
+1. **读超时 ≥ 100 秒**，可以用 SDK 默认的重试。100 秒要大于 nginx 的 90 秒读超时；走公网时还要大于外层 nginx 的读超时。
+2. **读超时更短**，必须关掉 SDK 的自动重试（`max_retries=0`），自己的代码也不许在超时后重发。在外层限时、到点取消整个调用的，按这一种办。
+
+原因：调用方超时放弃时拿不到任何响应头，`x-should-retry` 与 424 都不起作用；SDK 默认再发两次，Hub 会把每一次都做完，于是 Anthropic 收三次费、
+产生三条用量、客户被扣三次。遵守之后一次调用最多一条用量；调用方提前放弃的那一次仍会做完、计量并由该项目承担。违反规则造成的多扣按现有的
+调账流程退回。
+
+接口不做请求级幂等：SDK 因网络断开而重试时，前一次可能已在 Hub 完成并计费，这时会有两条用量。
+
+### 与旧接口的关系
+
+- [`POST /v1/messages`](#ai-调用接口) 与本接口共用同一种 AI 密钥、模型目录、`ai_usage_outbox` 与计费链路；同一次调用只走一个接口，不会记两遍。
+- 旧接口的契约不变（请求是纯文本、应答是扁平的 `{text, usage, …}`、错误是 §107 信封、边缘上限 80 KiB、每分钟 120 次），但**不再增加功能、
+  不接新的调用方**。CRM 与网店迁到本接口、生产日志连续 30 天没有旧接口调用之后另开任务下线，之后它返回 404。
+- 本接口不接受旧接口的正文：`feature` 改成 `X-Acuven-Feature` 请求头，密钥从 `Authorization: Bearer` 改成 `X-Api-Key`，错误码 `REQUEST_TOO_LARGE`
+  对应本接口的 `PAYLOAD_TOO_LARGE`，校验失败是 400 而不是 422。
 
 ---
 

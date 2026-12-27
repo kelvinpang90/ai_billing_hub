@@ -174,6 +174,18 @@ AI 模块合并后才可签发 AI 密钥；在此之前必须先在宿主机创�
 | `BILLING_AI_DB_THREADS` / `BILLING_AI_DB_QUEUE_MAX` | `10` / `20` |
 | `BILLING_AI_PENDING_ALERT_SECONDS` | `900` |
 | `BILLING_AI_HELD_BUFFER_MAX` / `BILLING_AI_HELD_RETRY_SECONDS` | `1000` / `30` |
+| `BILLING_AI_STANDARD_MAX_REQUEST_BYTES` | `31457280`（30 MiB，也是允许的最大值；与 `deploy/nginx/billing.conf` 里 `/anthropic/v1/messages` 的 `client_max_body_size 30m` 相同） |
+| `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS` | `8192` |
+| `BILLING_AI_STANDARD_LARGE_REQUEST_BYTES` | `1048576`（`Content-Length` 超过它算大请求；不得大于上面的请求体上限，否则进程起不来） |
+| `BILLING_AI_STANDARD_LARGE_REQUEST_SLOTS` / `BILLING_AI_STANDARD_LARGE_REQUEST_WAIT_SECONDS` | `2` / `5.0`（每个进程同时处理的大请求个数与等名额的秒数；秒数最大 5） |
+
+后五项是标准 AI 接口（`POST /anthropic/v1/messages`，设计闸门 #911 v7 §2.5、§2.7）的配置，只有 api 读；都有默认值，现有部署不改
+`.env` 也能起。compose 不读 `.env` 整份，五项都在 `docker-compose.yml` 的 `x-backend` 里逐个转发，默认值由 `tests/backend/test_compose.py`
+与 `app/core/config.py` 比对。接口契约见 [api.md](api.md)「标准 AI 接口」，处置见 [runbook.md](runbook.md)「标准 AI 接口」。
+
+边缘：`deploy/nginx/billing.conf` 的 `location = /anthropic/v1/messages` 上限 30m、读超时 90 秒，单独的限速区每来源每分钟 600 次、
+突发 120；nginx 自己产生的 502、504 改成 424。这只管同机调用方。走公网的调用方还要过 `infra_nginx`（`vps_infra` 仓库），那边的这个路径
+要同样设 30 MB、90 秒并把自产的 502、504 改成 424（设计 §2.7，另行登记）；改好之前，经公网超过 1 MB 的请求会被那一跳挡下，读超时按它的默认 60 秒算。
 
 为 `ai_usage_outbox` 新建一个 Healthchecks 检查，读取应用告警维度后按现有的每维度一检查规则
 推送；8 个基础检查（备份三个、logs、config、services、readyz、disk）加 12 个告警维度各一个，正好是免费档 20 个上限（2026-11-03 接通时核实，见 §8.4「生产接通状态」）。2026-11-21 起五个维度并成两个，告警维度剩 9 个、共 17 个检查（见 §8.4「2026-11-21 合并维度」）。检查名使用 `ai_billing_hub ai_usage_outbox`，
