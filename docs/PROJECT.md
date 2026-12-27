@@ -113,7 +113,7 @@ Acuven 目前运营多个面向租户的 AI 应用（`acuven_aichat`、`ai_chatb
 
 ## V1 范围外
 
-客户端多用户 RBAC、自动退款、LHDN e-Invoice、多币种、信用卡自动充值、中心 AI 网关、存对话内容、客户自带密钥（BYOK）、复杂后付费开票、Kubernetes、微服务拆分。
+客户端多用户 RBAC、自动退款、LHDN e-Invoice、多币种、信用卡自动充值、给第三方系统用的 AI 网关、存对话内容、客户自带密钥（BYOK）、复杂后付费开票、Kubernetes、微服务拆分。
 
 完整列表见 spec §121，未来兼容性考虑见 §122。
 

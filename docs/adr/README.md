@@ -2,7 +2,7 @@
 
 > spec §136 要求：中心摄取语义、财务期间与 cut-off、凭据加密、生产数据库隔离、外部供应商选型
 > 这几类决策**必须在对应实现阶段之前**落成 ADR。
-> 最后更新：2026-12-19
+> 最后更新：2026-12-27
 
 ---
 
@@ -62,7 +62,7 @@
 | [0009](ADR-0009-notification-channels.md) | 通知通道：Outbox 投递 + Adapter；WhatsApp 由计费平台独立 App 直连 | 已接受（Email 现阶段走 SMTP，重新评估条件见 ADR-0014） | 2026-09-11 |
 | [0010](ADR-0010-suspension-threshold.md) | 停机 / 复机阈值：保持 `balance <= 0`，缓冲放进最小恢复额（R1） | 已接受 | 2026-09-28 |
 | [0011](ADR-0011-per-event-usage-ledger.md) | AI 用量入账粒度：每事件一行账本，不按窗口聚合（R3） | 已接受 | 2026-09-28 |
-| [0012](ADR-0012-ai-module-in-billing-process.md) | AI API 并入计费平台：同一进程、同一部署、同一个库 | 已接受 | 2026-10-12 |
+| [0012](ADR-0012-ai-module-in-billing-process.md) | AI API 并入计费平台：同一进程、同一部署、同一个库 | 已接受，部分被 ADR-0023 取代 | 2026-10-12 |
 | [0013](ADR-0013-email-api-service.md) | Email 传输层：改用带退信与投诉回调的 API 服务 | 已被 ADR-0014 取代 | 2026-10-15 |
 | [0014](ADR-0014-email-smtp-for-now.md) | Email 传输层：现阶段继续用 SMTP，出现送达问题再换 API 服务 | 已接受 | 2026-10-15 |
 | [0015](ADR-0015-stripe-payment-gateway.md) | 支付网关选定 Stripe：沙箱实测 H1–H4 的结果 | 已接受 | 2026-11-06 |
@@ -73,6 +73,7 @@
 | [0020](ADR-0020-replay-protection-store.md) | 重放保护存储：过期时刻 = 请求 timestamp + 5 分钟；支付 Webhook 落库，其余走 Redis（自 ADR-0004 拆出） | 已接受 | 2026-09-10 |
 | [0021](ADR-0021-master-key-backup-and-runbook-boundary.md) | 主密钥备份与恢复：与数据库备份分开、两套访问控制；runbook 公私边界（自 ADR-0004 拆出） | 已接受 | 2026-09-10 |
 | [0022](ADR-0022-fx-auto-publish.md) | 汇率：改从政府开放数据平台拉取，变动 3% 以内由系统自动发布 | 已接受 | 2026-12-19 |
+| [0023](ADR-0023-standard-ai-interface.md) | 所有 Acuven 产品经 AI 模块的标准接口调用 AI | 已接受 | 2026-12-27 |
 
 ## 待写（spec §136 要求）
 
