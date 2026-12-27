@@ -62,6 +62,10 @@ dev = [
     # 只给 tests/backend/test_compose.py 用：把 docker-compose.yml 的若干条
     # 不变量钉成用例，这样不必在 CI 里起一整个栈也能挡住回退。
     "pyyaml>=6.0",
+    # 只给 tests/backend/test_ai_anthropic_sdk.py 用：真实的官方 SDK 对着本机起的应用跑
+    # （设计闸门 #911 v7 §7），应用代码不导入它。1.x 默认发 anthropic-version 2023-06-01，
+    # 且与本仓库一样用 httpx2；2.x 默认发更新的 API 版本，首版接口不接受（§2.2），所以上界是 2。
+    "anthropic>=1.17,<2",
 ]
 
 # 必须用自动发现：显式写 packages = ["app"] 只会把根包打进 wheel，
