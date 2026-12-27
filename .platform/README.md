@@ -152,7 +152,7 @@ ACVDEV-TASK-019），所以任务交付之后必须改成 `done` 并移出「当
 实现 PR 做不到这一步；run 完成（合并、部署观察、声明过的浏览器验收都通过）之后，Worker 另开一个非 Draft 的
 收尾 PR，只做两处机械改动：`tasks.yaml` 里这个任务 `status: ready` 改成 `status: done`，从
 [docs/TODO.md](../docs/TODO.md) planning-v1 的「当前计划」删掉这一项（其后各项序号减一）。CI 通过后它自动合并；
-`.github/workflows/deploy.yml` 的 `paths-ignore` 让只改这两个文件的合并不触发部署。
+`.github/workflows/deploy.yml` 的 `paths-ignore` 让只改这两个文件的合并不触发部署（2026-12-27 起，只改文档的合并也不触发）。
 只有自动收尾失败（Telegram 收到「自动收尾失败」通知，附原因与建议）时，才由人按同样的两处改动手工开收尾 PR。
 
 **交付不再另写仓库记录**：不在本文件追加状态句或交付经过，不在 `docs/TODO.md` 写交付记录，不在
