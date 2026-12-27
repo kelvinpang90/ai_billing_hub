@@ -33,7 +33,7 @@ class HeldUsage:
 
 def log_fields(item: HeldUsage) -> dict[str, Any]:
     p = item.payload
-    return {
+    fields = {
         "event_id": p["event_id"],
         "ai_request_id": item.ai_request_id,
         "feature": p["feature"],
@@ -47,6 +47,9 @@ def log_fields(item: HeldUsage) -> dict[str, Any]:
         "occurred_at": p["occurred_at"],
         "commit_outcome": item.commit_outcome,
     }
+    if "conversation_id" in p:
+        fields["conversation_id"] = p["conversation_id"]
+    return fields
 
 
 class HeldBuffer:

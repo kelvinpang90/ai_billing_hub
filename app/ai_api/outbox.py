@@ -199,23 +199,23 @@ async def persist_usage(
         recorded = True
         item = replace(held_item, commit_outcome=outcome)
         payload = item.payload
-        logger.critical(
-            "AI usage not persisted",
-            extra={
-                "event_id": payload["event_id"],
-                "ai_request_id": item.ai_request_id,
-                "feature": payload["feature"],
-                "tenant_public_id": payload["tenant_id"],
-                "project_public_id": payload["project_id"],
-                "model": payload["model"],
-                "usage_input": payload["input_tokens"],
-                "usage_output": payload["output_tokens"],
-                "usage_cache_write": payload["cache_creation_input_tokens"],
-                "usage_cache_read": payload["cache_read_input_tokens"],
-                "occurred_at": payload["occurred_at"],
-                "commit_outcome": outcome,
-            },
-        )
+        fields = {
+            "event_id": payload["event_id"],
+            "ai_request_id": item.ai_request_id,
+            "feature": payload["feature"],
+            "tenant_public_id": payload["tenant_id"],
+            "project_public_id": payload["project_id"],
+            "model": payload["model"],
+            "usage_input": payload["input_tokens"],
+            "usage_output": payload["output_tokens"],
+            "usage_cache_write": payload["cache_creation_input_tokens"],
+            "usage_cache_read": payload["cache_read_input_tokens"],
+            "occurred_at": payload["occurred_at"],
+            "commit_outcome": outcome,
+        }
+        if "conversation_id" in payload:
+            fields["conversation_id"] = payload["conversation_id"]
+        logger.critical("AI usage not persisted", extra=fields)
         held_buffer.put(item)
 
     try:

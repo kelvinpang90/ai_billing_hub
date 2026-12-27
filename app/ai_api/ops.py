@@ -15,6 +15,7 @@ from typing import Any, Final
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.ai_api.client_rules import CONVERSATION_ID_PATTERN
 from app.ai_api.database import create_ai_database_engine, create_ai_session_factory
 from app.ai_api.messages import MAX_FEATURE_LENGTH
 from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus
@@ -56,10 +57,11 @@ class ImportItem:
     cache_read_input_tokens: int
     occurred_at: str
     commit_outcome: str
+    conversation_id: str | None = None
 
     @property
     def payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": "1.0",
             "event_id": self.event_id,
             "request_id": self.request_id,
@@ -75,6 +77,10 @@ class ImportItem:
             "cache_read_input_tokens": self.cache_read_input_tokens,
             "occurred_at": self.occurred_at,
         }
+        # Same shape as `usage_payload`: the key is absent when there is no conversation.
+        if self.conversation_id is not None:
+            payload["conversation_id"] = self.conversation_id
+        return payload
 
 
 def _reason(reason: str) -> str | None:
@@ -415,6 +421,13 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
         "unknown",
     }:
         return None, "invalid commit_outcome", event_id
+    # Optional so that log lines written before conversations were recorded still import.
+    conversation_id = document.get("conversation_id")
+    if conversation_id is not None and (
+        not isinstance(conversation_id, str)
+        or re.fullmatch(CONVERSATION_ID_PATTERN, conversation_id) is None
+    ):
+        return None, "invalid conversation_id", event_id
     return (
         ImportItem(
             event_id,
@@ -426,6 +439,7 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
             *usages,
             occurred_at,
             document["commit_outcome"],
+            conversation_id,
         ),
         "",
         event_id,

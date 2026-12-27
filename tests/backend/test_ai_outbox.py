@@ -466,3 +466,53 @@ def test_usage_fields_survive_json_formatter(caplog, monkeypatch) -> None:
         "usage_cache_read": 4,
     }
     executor.shutdown()
+
+
+def _with_conversation(number: int) -> HeldUsage:
+    item = _held(number)
+    return HeldUsage(
+        {**item.payload, "conversation_id": "conv-42"},
+        item.internal_tenant_id,
+        item.internal_project_id,
+        item.ai_request_id,
+        item.commit_outcome,
+    )
+
+
+@pytest.mark.parametrize("conversation", [False, True])
+def test_not_persisted_log_carries_the_conversation_id_only_when_present(
+    caplog, monkeypatch, conversation: bool
+) -> None:
+    item = _with_conversation(71) if conversation else _held(71)
+    buffer, executor = HeldBuffer(2), AiDatabaseExecutor(threads=1, queue_max=0)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("executor stopped")
+
+    monkeypatch.setattr(executor, "run_with_timeout", unavailable)
+    with caplog.at_level(logging.CRITICAL):
+        asyncio.run(persist_usage(executor, None, buffer, item, timeout_seconds=1))
+    record = next(r for r in caplog.records if r.message == "AI usage not persisted")
+    rendered = json.loads(JsonFormatter().format(record))
+    if conversation:
+        assert rendered["conversation_id"] == "conv-42"
+    else:
+        assert "conversation_id" not in rendered
+    executor.shutdown()
+
+
+@pytest.mark.parametrize("conversation", [False, True])
+def test_overflow_log_carries_the_conversation_id_only_when_present(
+    caplog, conversation: bool
+) -> None:
+    first = _with_conversation(72) if conversation else _held(72)
+    buffer = HeldBuffer(1)
+    with caplog.at_level(logging.CRITICAL):
+        buffer.put(first)
+        buffer.put(_held(73))
+    record = next(r for r in caplog.records if r.message == "AI usage held buffer overflow")
+    rendered = json.loads(JsonFormatter().format(record))
+    if conversation:
+        assert rendered["conversation_id"] == "conv-42"
+    else:
+        assert "conversation_id" not in rendered
