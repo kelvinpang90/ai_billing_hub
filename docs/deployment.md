@@ -1393,7 +1393,7 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
 | 合并行（沿用的检查与 `.env` 键） | 成员 | 不再上报、要删的检查 |
 | --- | --- | --- |
 | `fx_stale`（`ai_billing_hub fx_stale`，`BILLING_HEALTHCHECK_ALERT_FX_STALE_URL`） | `fx_fetch`、`fx_stale`、`fx_unpublished`（2026-12-19 加） | `ai_billing_hub fx_fetch` |
-| `usage_pricing_error`（`ai_billing_hub usage_pricing_error`，`BILLING_HEALTHCHECK_ALERT_USAGE_PRICING_ERROR_URL`） | `usage_pricing_error`、`usage_fx_rate_error`、`usage_model_unknown` | `ai_billing_hub usage_fx_rate_error`、`ai_billing_hub usage_model_unknown` |
+| `usage_pricing_error`（`ai_billing_hub usage_pricing_error`，`BILLING_HEALTHCHECK_ALERT_USAGE_PRICING_ERROR_URL`） | `usage_pricing_error`、`usage_fx_rate_error`、`usage_model_unknown`、`long_prompt_rules`（AIH-TASK-282 加，设计闸门 #911 v7 §2.4；不加检查） | `ai_billing_hub usage_fx_rate_error`、`ai_billing_hub usage_model_unknown` |
 
 - 合并行的级别取成员里最严重的；通知正文按成员顺序列出每个成员的名字、级别与原摘要（`P2 fx_stale: fx_fetch OK: … | fx_stale P2: …`），
   看得出是哪一项出的问题。格式见 [api.md](api.md)「内部告警接口」

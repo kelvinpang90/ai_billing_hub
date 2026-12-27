@@ -22,7 +22,11 @@ import sys
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
-from app.core.database import create_database_engine, create_session_factory
+from app.core.database import (
+    DatabaseNotConfigured,
+    create_database_engine,
+    create_session_factory,
+)
 from app.core.emails import InvalidEmail, normalise_email
 from app.core.passwords import WeakPassword, hash_password, validate_password_strength
 from app.models.auth import AuditAction, User, UserRole, UserStatus
@@ -287,6 +291,35 @@ def admin_role(user_id: int, role: str, reason: str) -> int:
     return 0
 
 
+def ai_long_prompt_rules() -> int:
+    """List projects whose long-prompt code hits a wrong rule (design gate #911 v7 §2.4).
+
+    `usage_pricing_error` 一行里 `long_prompt_rules` 报 P1 时跑它：每个异常一行
+    `<项目公开标识> <时刻> <普通代码> <规则公开标识> <级别> <长提示代码> <规则公开标识> <级别>`
+    （没有命中写 `none`）；没有异常时打印一行说明。退出码：0 没有异常；1 有异常；2 读库失败。
+    ⚠️ 只读：一个只读事务、从不提交，不写审计；不打印租户、金额与倍数。
+    """
+    from app.services import long_prompt_rules
+
+    try:
+        engine = create_database_engine(get_settings())
+    except DatabaseNotConfigured as exc:
+        print(exc.message, file=sys.stderr)
+        return 2
+    try:
+        report = long_prompt_rules.read_report(create_session_factory(engine), utc_now())
+    except SQLAlchemyError as exc:
+        # 只打异常类名（同 `admin_role`），免得带出连接信息。
+        print(f"Database error ({type(exc).__name__}); nothing was checked.", file=sys.stderr)
+        return 2
+    finally:
+        engine.dispose()
+
+    for line in long_prompt_rules.report_lines(report):
+        print(line)
+    return 1 if report.mismatches else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -336,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Create the DML-only runtime database account if missing, then check it.",
     )
 
+    sub.add_parser(
+        "ai-long-prompt-rules",
+        help="Read-only: list projects whose long-prompt model code resolves to a wrong rule.",
+    )
+
     role = sub.add_parser("admin-role", help="Switch an account between ADMIN and ADMIN_READONLY.")
     role.add_argument("--user-id", type=int, required=True)
     # 不用 choices：不合法的角色由服务层拒绝，退出 2，提示与其余参数错误一致。
@@ -349,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
         return restore_verify(args.database)
     if args.command == "db-runtime-account":
         return db_runtime_account()
+    if args.command == "ai-long-prompt-rules":
+        return ai_long_prompt_rules()
     if args.command == "create-admin":
         return create_admin(args.email, args.password)
     if args.command == "publish-initial-tax-policy":
