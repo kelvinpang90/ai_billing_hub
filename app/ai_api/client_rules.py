@@ -12,6 +12,8 @@ from typing import Final
 INGEST_PATH: Final = "/api/v1/integration/usage-events"
 MODEL_PATTERN: Final = r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$"
 MAX_TOKENS: Final = 10**12
+# Same rule as the ingest side's `conversation_id` (REQUEST_ID_PATTERN); a test keeps them equal.
+CONVERSATION_ID_PATTERN: Final = r"^[A-Za-z0-9._:-]{1,128}$"
 _ALPHABET: Final = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _RECEIPT_STATUSES = {202: {"accepted"}, 200: {"already_received", "already_processed"}}
 
