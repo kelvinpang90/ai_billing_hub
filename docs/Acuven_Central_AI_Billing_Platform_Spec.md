@@ -1,7 +1,7 @@
 # Acuven Central AI Billing Platform
 ## Product Requirements & Technical Implementation Specification
 
-**Version:** 1.11  
+**Version:** 1.12  
 **Status:** V1 Development Specification — Revised after architecture and financial review  
 **Owner:** Acuven Technology Sdn Bhd  
 **Primary Market:** Malaysia  
@@ -24,6 +24,7 @@
 | 1.9 | 2026-10-17 | Normative, one rule. §45.1 previously required accounting/tax advice before Phase 4. It now also allows the decision maker to approve the tax treatment directly when Acuven has no accounting or tax adviser engaged; the ADR must state that no adviser was consulted, and the treatment must be re-reviewed once an adviser is engaged or when taxable turnover approaches the SST registration threshold. The six questions, the approval requirement, `REQ-TAX-001`, and the ban on inventing a tax rate are unchanged. See ADR-0008 §5. |
 | 1.10 | 2026-10-30 | Normative. Pricing rules can be scoped to one project of a customer (design gate #507 v4, product owner decision of 2026-10-30). **§16** resolution order is now eight levels: three project levels (project + provider + model, project + provider, project default) before the five existing ones; a project-level rule only matches events of its own project, a project without one is resolved from the customer levels exactly as before, and a matched `FIXED_RATE` rule lacking a component does not fall through. **§59** an admin can assign a pricing rule to one project of a customer. **§74.3** `pricing_rules` gains `project_id`. **§141** states the convention "one project corresponds to one module of one product line" (not stored as data) and that pricing per project is done with project-level rules. |
 | 1.11 | 2026-12-19 | Normative, one rule. **§17.1** previously showed every fetched FX rate waiting for an administrator. It now defines the approval workflow for automatic retrieval: a fetched quote newer than the rate in effect and within 3% of it is published by the system with an audit record; anything else stays a draft, raises an alert, and waits for an administrator. Design gate #908 v1, ADR-0022. |
+| 1.12 | 2026-12-27 | Normative. Every Acuven product calls AI providers through one **standard interface** of the AI Module, and existing products migrate to it (product owner decisions of 2026-12-27; rationale and costs in `docs/adr/ADR-0023-standard-ai-interface.md`; implementation design is design gate #911 v7). Added **§141.7**. Amended to match: §2.1 (who calls providers), §3.3 and §126 (addenda: usage reporting by `ai_chatbot_demo` and `acuven_aichat` is no longer planned), §34 (transcription goes through the AI Module), §107 (provider-native bodies on the standard interface), §121 and §135 (the gateway exclusion now covers third-party systems only), and §141.1, §141.4, §141.5, §141.6. |
 
 ## Document Navigation
 
@@ -115,7 +116,9 @@ This specification uses **Integrated Application Backend** for an Acuven-managed
 
 Integrated Application Backends and the Central Billing Platform are separate trust and failure domains even when both are operated by Acuven. They communicate only through authenticated REST APIs and signed Webhooks. They never share direct database access. Per-project credentials, tenant authorization, HMAC signing, and least-privilege isolation remain mandatory.
 
-**AI Module exception (v1.8).** The AI Module of §141 runs inside this platform's process and database. It is the only component that both calls AI providers and sits inside the Central Billing trust domain. It still reports usage only through the signed ingestion API, its request path is restricted as §141.1 states, and it serves only Acuven's own module backends. Every other Integrated Application Backend keeps the separation above.
+**AI Module exception (v1.8).** The AI Module of §141 runs inside this platform's process and database. It is the only component that both calls AI providers and sits inside the Central Billing trust domain. It still reports usage only through the signed ingestion API, its request path is restricted as §141.1 states, and it serves only Acuven's own products, including installations that run on a customer's machine. Every other separation above stays in force: a product never shares database access with this platform.
+
+**Provider calls by Acuven products (v1.12).** Acuven products call AI providers only through the standard interface of the AI Module (§141.7). Where this specification makes an Integrated Application Backend responsible for calling a provider, extracting and reporting usage, keeping a usage outbox, or tracking a local service status (§20–§21, §26, §28–§30, §35, §103), the AI Module carries that responsibility for a product on the standard interface. Those sections keep describing a backend that calls a provider itself: a product that has not migrated yet, until it does.
 
 ```text
                      ACUVEN CENTRAL AI BILLING PLATFORM
@@ -155,7 +158,7 @@ Integrated Application Backends and the Central Billing Platform are separate tr
       MySQL            MySQL            MySQL
 ```
 
-Each Integrated Application Backend continues to call the AI provider directly, and the AI response must NOT wait for Billing API completion. The asynchronous boundaries and the request flow are defined once in §20; the Integrated Application Backend request flow is in §103.
+Acuven products call AI providers through the AI Module (§141.7); a product that has not migrated yet still calls the provider directly. In both cases the AI response must NOT wait for usage ingestion, pricing, or wallet posting to complete. The asynchronous boundaries and the request flow are defined once in §20; the Integrated Application Backend request flow is in §103.
 
 ---
 
@@ -232,6 +235,8 @@ The first pilot is `E:\projects\ai_chatbot_demo`. It already has request-level A
 **2026-10-09 addendum:** The product owner moved the first Phase 3 pilot to `acuven_ai_api`, which reports usage for Acuven's internal metered-only tenant. `ai_chatbot_demo` stays a demo and still integrates, as a separate project of the same internal tenant; it carries the conversation lifecycle and OpenAI transcription items of §126, which the conversation-less AI API does not have. See `docs/TODO.md` Phase 3. The list below still describes `ai_chatbot_demo`; `acuven_ai_api` already has a local outbox, its own delivery worker, signed usage delivery and a live status query, but no local versioned status or reconciliation.
 
 **2026-10-12 addendum:** The product owner merged `acuven_ai_api` into this platform as the AI Module (§141). The first Phase 3 pilot is therefore the AI Module of this repository, which still reports usage through signed calls to this platform's own ingestion API. `acuven_aichat` is the second integrator and the first one on another host.
+
+**2026-12-27 addendum:** The product owner decided that every Acuven product calls AI through the standard interface of the AI Module (§141.7). `ai_chatbot_demo` is the first product to adopt it, and `acuven_aichat` follows; neither builds its own usage outbox, signed usage reporting, or status synchronization. The list below remains as the record of the starting point, not as work to do; the conversation lifecycle item stays with `ai_chatbot_demo`.
 
 The pilot currently has:
 
@@ -1518,6 +1523,8 @@ AUDIO_MINUTE
 ```
 
 Do not force speech usage into `input_tokens/output_tokens`.
+
+**2026-12-27 addendum:** Transcription for Acuven products goes through the AI Module under the rules of §141.7, metered as `AUDIO_SECOND`, with its own design gate. It must be live before the first paying Chatbot customer, because installations sold to customers include voice. Until then only an instance of the internal metered-only tenant may transcribe directly.
 
 ---
 
@@ -3807,6 +3814,8 @@ Error:
 
 Do not expose internal stack traces.
 
+Exception: the standard interface of the AI Module (§141.7) returns the provider's native success and error shapes, so that the provider's official SDK can parse them. Its error objects still carry this platform's stable error `code`.
+
 ---
 
 # 108. Pagination
@@ -4133,7 +4142,7 @@ Explicitly NOT required in V1:
 - LHDN e-Invoice
 - multi-currency
 - automatic credit card auto-top-up
-- central AI Gateway for Integrated Application Backends: they keep calling AI providers directly (the AI Module of §141 serves only Acuven's own module backends)
+- AI Gateway for systems developed by third parties: the standard interface of the AI Module (§141.7) serves only Acuven's own products (product owner, 2026-12-27)
 - storing AI conversation content
 - customer BYOK
 - usage reporting from a backend the customer operates: §2.1 trusts only Acuven-managed Integrated Application Backends, and a customer-controlled machine could under-report usage that Central Billing cannot verify (product owner, 2026-10-11)
@@ -4274,6 +4283,8 @@ Modify `E:\projects\ai_chatbot_demo` as the first pilot.
 **2026-10-09 addendum:** The product owner moved the first Phase 3 pilot to `acuven_ai_api`, which reports usage for Acuven's internal metered-only tenant. `ai_chatbot_demo` stays a demo and still integrates, as a separate project of the same internal tenant; it carries the conversation lifecycle and OpenAI transcription items of §126, which the conversation-less AI API does not have. See `docs/TODO.md` Phase 3. Because the internal tenant is never debited or suspended for balance, the pilot also runs the no-double-debit, suspension and reactivation acceptance on a project of a `PREPAID` test tenant; it succeeds only when both paths pass.
 
 **2026-10-12 addendum:** With the merge (§141) the pilot is the AI Module of this repository, accepted on both paths above plus the product owner's round-one success criteria (average tokens and estimated provider cost per summary are recorded as a pricing basis). For the AI Module, "Billing is offline" is exercised as the ingestion endpoint being unreachable from the delivery worker and as billing workers failing; a database or API-process outage takes the AI Module down by design (§141.5). The webhook receiver, local versioned effective service status, and periodic reconciliation items apply to external integrators only (§141.3), first `acuven_aichat`. The self-call cannot exercise cross-host networking or clock skew; the acceptance record must say so, and those are accepted with `acuven_aichat`.
+
+**2026-12-27 addendum:** Acuven products now adopt the standard interface of the AI Module (§141.7) instead of reporting usage themselves. For `ai_chatbot_demo` and `acuven_aichat`, the items below on usage extraction, local outbox, delivery, billing client, integration authentication, webhook receiver, local service status, and reconciliation are therefore met by the AI Module and are not built in those products. `conversation_id` and the complete conversation lifecycle stay with `ai_chatbot_demo`. OpenAI transcription usage is recorded by the AI Module (§34). With no external integrator left on the signed reporting path, cross-host networking and clock skew of that path stay unexercised; they must be accepted before any future integrator uses it from another host.
 
 Implement:
 
@@ -4531,7 +4542,7 @@ These constraints bind every implementation phase.
 - Do not calculate customer selling price inside an Integrated Application Backend.
 - Do not trust monetary amount submitted by an Integrated Application Backend.
 - Do not put Provider API secrets in frontend.
-- Do not create a central AI Gateway in V1 (§121). The AI Module (§141) is a model-call API for Acuven's own module backends only; Integrated Application Backends such as Chatbot keep calling providers directly.
+- Acuven products call AI providers only through the standard interface of the AI Module (§141.7) and hold no provider API key of their own; products that predate this rule migrate to it. Do not open that interface to systems developed by third parties (§121).
 - Prefer simple modular monolith architecture for Central Billing V1 rather than unnecessary microservices.
 - Work phase-by-phase (§123). All significant architecture decisions that differ from this specification must be documented as ADRs before implementation (§136).
 
@@ -4689,7 +4700,7 @@ Any implementation that violates these priorities should be treated as architect
 
 Added in v1.8 (2026-10-12; feature definitions moved to the calling module backends on 2026-10-13). The product owner's decisions are recorded in `acuven_hub/DECISIONS.md` (E-17 to E-20) and in design gate #281 §10; the rationale and costs are in `docs/adr/ADR-0012-ai-module-in-billing-process.md`; the implementation design is design gate #281.
 
-The system-side AI API, formerly built as the separate `acuven_ai_api` service, runs inside this platform as the **AI Module**: one application, one deployment, one database. It stays a product line of its own, separate from AI Chatbot, and the two are priced separately per project. Chatbot backends remain external Integrated Application Backends that call AI providers directly; they never call providers through the AI Module.
+The system-side AI API, formerly built as the separate `acuven_ai_api` service, runs inside this platform as the **AI Module**: one application, one deployment, one database. It stays a product line of its own, separate from AI Chatbot, and the two are priced separately per project. Since v1.12 it is also the way every Acuven product, Chatbot included, calls AI providers (§141.7).
 
 Convention (product owner, 2026-10-30): one project corresponds to one module of one product line. The product line and module are not stored on the project; the convention only says how projects are created. Pricing per project is done with the project-level pricing rules of §16: a customer whose AI Chatbot project and AI API project use the same model is priced differently for each by a rule on each project, and a project without its own rule is priced by the customer's rules as before.
 
@@ -4698,7 +4709,8 @@ Convention (product owner, 2026-10-30): one project corresponds to one module of
 - The AI Module is one code subpackage. Its request path reads only the AI client keys, the AI model catalog, and the tenant and project status columns, and writes only its local usage outbox (§21).
 - The AI Module never imports wallet, ledger, pricing, FX, payment, usage-ingestion, or usage-billing code. An automated import test enforces this.
 - The AI Module calls models and meters usage; it does not define product features. Each feature (prompt, input and output format, output parsing, quality evaluation, and defences against instructions hidden in business data) is defined and developed in the calling module backend, so adding a feature changes only that backend.
-- The AI Module serves only Acuven's own module backends. It is not a central AI Gateway for Integrated Application Backends (§121, §135): Chatbot and other integrators keep calling providers directly.
+- The AI Module serves only Acuven's own products, including installations on a customer's machine. It is not offered to systems developed by third parties (§121, §135).
+- Tools are executed by the calling product. The AI Module only relays the model's tool calls and never holds credentials of business systems.
 
 ## 141.2 Identity
 
@@ -4717,17 +4729,32 @@ Convention (product owner, 2026-10-30): one project corresponds to one module of
 
 - The AI Module delivers its usage events asynchronously through the same signed ingestion API (§37, §38) that external integrators use, to this platform's own endpoint, signed with the project's integration credential (§36). Verification, idempotency, ingestion, and billing are the same code path as for any integrator; there is no in-process shortcut into ingestion.
 - Delivery is driven only from database state (Invariant 14). The AI request path never depends on Redis or Celery.
-- A self-call cannot exercise cross-host networking or clock skew between integrator and platform. Those are accepted with the first external integrator on another host (`acuven_aichat`).
+- A self-call cannot exercise cross-host networking or clock skew between integrator and platform. No Acuven product is planned on the signed reporting path any more (§141.7), so these must be accepted before any future integrator uses that path from another host.
 
 ## 141.5 Availability
 
 - For the AI Module, the Central Billing failures that `REQ-AVAIL-001` and Invariant 1 forbid from blocking AI are the billing functions: the ingestion endpoints, pricing, wallet posting, billing workers, and Redis/Celery. Their failure must not fail an AI request. A CI test keeps this true: with ingestion and billing workers failing, AI calls still succeed and usage stays in the outbox.
-- Accepted coupling: the AI Module shares this platform's process and database. When the database or the API process is unavailable, the AI Module is unavailable, just as an Integrated Application Backend is unavailable when its own database is down.
+- Accepted coupling: the AI Module shares this platform's process and database. When the database or the API process is unavailable, the AI Module is unavailable, just as an Integrated Application Backend is unavailable when its own database is down. Since v1.12 this applies to every product on the standard interface: each product must have a fallback message or behavior for it.
 - Accepted release coupling, with mitigations: separate readiness checks `/healthz/ai` (used by the post-deploy smoke test) and `/healthz/billing`; graceful shutdown longer than the longest AI call; AI Module changes and wallet or payment changes never in the same pull request.
+- Before the first paying Chatbot customer goes live, a deployment of this platform must no longer interrupt AI calls (separate design).
 
 ## 141.6 Contract and Exposure
 
-- The AI Module exposes one call endpoint, `POST /v1/messages`: a subset of the provider's Messages API (model, system prompt, messages, maximum output tokens, structured output settings) plus the required `feature` label. It returns the model text, the stop reason, token counts, and a request identifier; it never returns cost. Error bodies use the §107 envelope. The capability-specific endpoints of `acuven_ai_api` are not carried over; it never had a caller.
+- The original call endpoint is `POST /v1/messages`. It accepts no new callers or features, and is removed once its existing callers have migrated to the standard interface (§141.7) and production has seen no call to it for 30 consecutive days. Until then its behavior does not change. It is a subset of the provider's Messages API (model, system prompt, messages, maximum output tokens, structured output settings) plus the required `feature` label. It returns the model text, the stop reason, token counts, and a request identifier; it never returns cost. Error bodies use the §107 envelope. The capability-specific endpoints of `acuven_ai_api` are not carried over; it never had a caller.
 - Guardrails: only models that are active in the AI model catalog may be called, and request size and maximum output tokens are capped by configuration.
 - The AI Module is reachable over public HTTPS through the platform edge, so that a module backend on another host (for example a customer-hosted CRM) can call it remotely; callers on the same host may use the internal network instead (product owner, 2026-10-12). The public entry is protected by the AI client key and by a per-source request rate limit at the edge against abuse. That edge limit is not a per-client usage limit.
 - What the AI Module does not do in V1 is listed in §121.
+
+## 141.7 Standard Interface for Acuven Products
+
+Added in v1.12 (product owner, 2026-12-27). Rationale and costs: `docs/adr/ADR-0023-standard-ai-interface.md`. Implementation design: design gate #911 v7.
+
+- Every Acuven product calls AI providers only through this interface, under the same rules. Products that called a provider directly, or used `POST /v1/messages`, migrate to it one at a time, Chatbot first. After migration only this platform holds a provider API key for products. Development tools are not products and are out of scope.
+- Paths follow `/<provider>/<the provider's official path>`. The first is `POST /anthropic/v1/messages`; speech transcription is the second, under its own design gate. Requests and responses keep the provider's native format, so products use the official SDK; this platform defines no cross-provider format of its own.
+- Identity, attribution, and the `feature` label follow §141.2. An optional conversation identifier is passed through to the usage event. Each installation sold to a customer has its own project under a `PREPAID` tenant. A key of the internal metered-only tenant must never be placed on a customer's machine.
+- Request fields are an allowlist: anything not listed is rejected. A field, beta feature, API version, or tool type is added only after its effect on metering is known, because an unmetered option undercharges silently. Adding a capability requires its own design gate.
+- The product does not report usage, and the project's signed integration credential is never given to it. The status check of §141.3 applies: a blocked project gets `403` before any provider call and resumes without any action by the product.
+- A failure after which the provider may already have charged is returned in a way the official SDK does not retry. A product must either wait longer than the platform's edge timeout or disable automatic retries; otherwise one request can be charged several times.
+- When a provider's unit price depends on the request, for example on prompt length, usage is reported under a separate model code that has its own published price.
+- Credentials are verified before the application reads a large request body, and the number of large requests processed at the same time is bounded, so that AI traffic cannot exhaust the memory shared with billing.
+- Message content, images, and documents pass through memory only. They are never stored, logged, or included in errors (Invariant 9).

@@ -33,7 +33,10 @@
 - 待登记：验收管理员降为只读之后，泄露凭据文件仍能读全部客户数据（设计闸门 #886 §6 残余风险）；真实客户增长后是否叠加按租户限定的只读，或只在验收期间启用账号（要控制面配合），由 Kelvin 定
 - 待登记：开放客户自助配置状态 webhook 地址之前，补 DNS 解析后的内网地址拦截（SSRF 第二层防线，见设计闸门 #241 §10）
 - 待登记：Billing Client 支持一个接入方的多个 worker（每个 worker 各自的 outbox 文件，需设计闸门；第一版限定一个 outbox 文件只给一个进程用，设计闸门 #571 §1）
-- 待登记：Phase 3 ai_chatbot_demo 接入：用量进内部租户 Acuven Technology 下的独立项目，承担会话生命周期与 OpenAI 转写用量（在 ai_chatbot_demo 仓库做，OpenClaw 尚未登记该项目；2026-10-09 Kelvin）
+- 待登记：AI 标准接口（设计闸门 #911 v7，docs/design/AI-STANDARD-INTERFACE.md §8 任务 2 至 5b）：请求校验与长提示计价、供应商适配器、接口、nginx 与配置、规则告警、接入说明
+- 待登记：部署时 AI 不中断（需设计闸门；第一个付费 Chatbot 客户之前必须完成，ADR-0023）
+- 待登记：语音转写经标准接口（需设计闸门，按 AUDIO_SECOND 计量；第一个付费 Chatbot 客户之前必须完成，且早于 whisper-1 停用，ADR-0023）
+- 待登记：现有产品逐个迁到标准接口（设计 §2.10，在各自仓库做，Chatbot 第一个；取代原定的 ai_chatbot_demo 自己上报用量），全部迁完后删除旧接口 POST /v1/messages
 - 待登记：Phase 6 低余额、停机、复机通知的 WhatsApp 通道（需设计闸门，挂在 `notifications` 逻辑通知之下，依赖 D7）；门户内通知（设计闸门 #471，AIH-TASK-125..128）、Email 通道（设计闸门 #559，AIH-TASK-152..153）已登记
 - 待登记：Phase 6 WhatsApp adapter（依赖 D7）
 - 待登记：Phase 6 健康告警的其余信号（Celery 队列长度已登记为 AIH-TASK-208，日志量增长已登记为 AIH-TASK-252；HTTP 错误率与用量摄取速率要指标管道）；AI 就绪检查已由 AIH-TASK-075 并入 readyz；通知死信、TLS 证书到期、主机时钟同步已登记为 AIH-TASK-149..150。Healthchecks 这个项目 2026-11-03 起 20 个检查实际用满（免费档上限），2026-10-17 Kelvin 定：不升级付费档，新信号并进已有维度、不新增检查；登记时每项写明并进哪个维度
@@ -257,6 +260,8 @@
 **2026-10-12 起**：`acuven_ai_api` 并入本服务，试点改为本仓库的 AI 模块（spec §141、设计闸门 #281，任务 AIH-TASK-056–071）。AI 模块在进程内直接读状态，下面「Webhook 接收端」「本地版本化的有效服务状态」「周期性状态对账」三项只对外部接入方（`acuven_aichat`）适用；验收要写明自调验不到跨主机网络与时钟偏差。
 
 `ai_chatbot_demo` 仍然接入，用量进同一个内部租户下的独立项目（与 AI API 的项目分开，参考价统计才不混）。AI API 没有会话，下面「OpenAI 转写用量」与「`conversation_id` + 完整会话生命周期」两项归 `ai_chatbot_demo`（以后是 `acuven_aichat`）验收；其余各项以本仓库的 AI 模块验收。在 `ai_chatbot_demo` 里改时仍然**扩展它现有的窄接口，不要推倒重来**（§3.3）。
+
+**2026-12-27 起**：所有 Acuven 产品改为经 AI 模块的标准接口调用 AI（spec §141.7、[ADR-0023](adr/ADR-0023-standard-ai-interface.md)、设计闸门 #911）。`ai_chatbot_demo` 与 `acuven_aichat` 不再自己上报用量，所以下面「Webhook 接收端」「本地版本化的有效服务状态」「周期性状态对账」三项目前没有产品要做，保留未勾，等以后真有走签名上报的外部接入方再做；「OpenAI 转写用量」改由 AI 模块记录；「`conversation_id` + 完整会话生命周期」仍归 `ai_chatbot_demo`，编号经标准接口的请求头带进来。
 
 - [x] 供应商用量提取层
 - [x] Anthropic 用量

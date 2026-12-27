@@ -4,6 +4,7 @@
 > 放进仓库，是因为 OpenClaw Worker 在沙箱里不联网、读不到 GitHub Issue。
 > **实现以本文件为准**；与 Issue 不一致时，以 Issue #281 上被批准的 v23 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
 > §8「拆分」的十一项登记为十六个任务（§8 第 6、8 项写明可分批交付）：第 1–5 项依次是 `AIH-TASK-056`（数据库）、`AIH-TASK-057`（摄取契约加 `feature`）、`AIH-TASK-058`（管理规则）、`AIH-TASK-059`（管理接口）、`AIH-TASK-060`（AI 纯规则）；第 6 项分四批：`AIH-TASK-061`（用量写入、提交结果核查与落库失败处置）、`AIH-TASK-062`（配置、key 文件、公网入口与优雅停机）、`AIH-TASK-063`（调用接口）、`AIH-TASK-064`（模块边界与计费全挂测试、调用接口文档）；第 7 项是 `AIH-TASK-065`（投递）；第 8 项分三批：`AIH-TASK-066`（告警维度）、`AIH-TASK-067`（重投与死信处理确认）、`AIH-TASK-068`（待处置用量命令与运维文档）；第 9、10、11 项依次是 `AIH-TASK-069`（健康检查）、`AIH-TASK-070`（前端）、`AIH-TASK-071`（CI 策略）。
+> **2026-12-27 起部分被取代**：§1「明确不做」里「不给 Chatbot 或其他外部接入方转发模型调用」与工具、图片两项，由设计闸门 #911（[AI-STANDARD-INTERFACE.md](AI-STANDARD-INTERFACE.md)，[ADR-0023](../adr/ADR-0023-standard-ai-interface.md)）改变；正文保持批准时的原文。
 > 要搬的 `acuven_ai_api` 源码与测试放在 [ai-module-reference/](ai-module-reference/README.md)（`b57c5b0` 的逐字副本）。
 > 正文与 Issue 逐字相同；正文里的相对链接按本文件在 `docs/design/` 下的位置书写，可直接点开。
 
