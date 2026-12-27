@@ -287,6 +287,34 @@ def admin_role(user_id: int, role: str, reason: str) -> int:
     return 0
 
 
+def ai_long_prompt_rules() -> int:
+    """List the projects whose long-prompt code falls to another pricing rule (design gate #911
+    v7 §2.4「上线后持续检查」, app/services/long_prompt_rules.py).
+
+    退出码：0 没有异常；1 有异常（每行一个项目与时刻）；2 读库失败。只读：一个从不提交的事务，
+    不写库、不写审计。stdout 只有项目与规则的公开标识、级别与模型代码。
+    """
+    from app.services import long_prompt_rules
+
+    engine = create_database_engine(get_settings())
+    try:
+        with create_session_factory(engine)() as session:
+            try:
+                report = long_prompt_rules.check(session, utc_now())
+            finally:
+                session.rollback()
+    except SQLAlchemyError as exc:
+        # 只打异常类名（同 `admin_role`），免得带出连接信息。
+        print(f"Database error ({type(exc).__name__}); nothing was checked.", file=sys.stderr)
+        return 2
+    finally:
+        engine.dispose()
+
+    for line in long_prompt_rules.describe(report):
+        print(line)
+    return 1 if report.mismatches else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -342,7 +370,14 @@ def main(argv: list[str] | None = None) -> int:
     role.add_argument("--role", required=True, help="ADMIN or ADMIN_READONLY")
     role.add_argument("--reason", required=True)
 
+    sub.add_parser(
+        "ai-long-prompt-rules",
+        help="Read-only: list projects whose long-prompt model code falls to another rule.",
+    )
+
     args = parser.parse_args(argv)
+    if args.command == "ai-long-prompt-rules":
+        return ai_long_prompt_rules()
     if args.command == "admin-role":
         return admin_role(args.user_id, args.role, args.reason)
     if args.command == "restore-verify":

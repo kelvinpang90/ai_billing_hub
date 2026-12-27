@@ -1580,6 +1580,61 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 
 ---
 
+## 长提示计价规则（`usage_pricing_error` 告警的 `long_prompt_rules` 成员，P1）
+
+依据：设计闸门 #911 v7 §2.4「上线后持续检查」（AIH-TASK-282）。长提示代码是什么、怎么录价见
+[pricing-engine.md「长提示代码」](pricing-engine.md#长提示代码设计闸门-911-v7-24)。处理人：管理员（Kelvin）。
+
+### 怎么发现
+
+Healthchecks 的 `ai_billing_hub usage_pricing_error` 检查变红（不另设检查），通知正文里是
+`long_prompt_rules P1: <n> projects with a long prompt rule mismatch`。巡检每 5 分钟读一次，所以改错规则后最多约
+5 分钟就会报；已发布但还没生效的规则，在它生效之前就会报。摘要只有项目个数。
+
+`long_prompt_rules OK: <代码> not built` 不是故障：目录里还没建这个模型，长提示事件停在 `MODEL_UNKNOWN`、不扣款，由同一行的
+`usage_model_unknown` 报，按「用量计费」一节补建后重新入队。
+
+### 影响什么
+
+AI 服务照常回复。受影响项目的长提示请求（`claude-haiku-5-5:over-100k`）按错误的规则**照常扣款，不报错**：落到更宽一级的
+`FIXED_RATE` 规则时按普通价扣（少收），落到别的倍数规则时用错倍数；长提示代码被建成别名时按别名指向的模型扣。
+
+### 立刻做什么
+
+1. 列出项目（只读：不写库、不写审计）：
+
+   ```bash
+   docker compose exec -T api python -m app.cli ai-long-prompt-rules
+   ```
+
+   每个异常一行：`project <项目 public_id> at <UTC 时刻>Z: claude-haiku-5-5 -> <规则 public_id> <级别>; claude-haiku-5-5:over-100k -> <规则 public_id> <级别>`，
+   没有命中写 `none`；长提示代码只是别名时行末加 `; claude-haiku-5-5:over-100k is only an alias`。时刻是此刻，或一条已发布未生效
+   规则的生效时刻（那时才会错）。退出码：`0` 没有异常（打印 `no long prompt rule mismatch`，没建的代码另起一行说明）；`1` 有异常；
+   `2` 读库失败（换个时间重跑，仍失败按「MySQL 不可用」处理）。
+2. 按输出补规则（管理端定价规则页）：
+   - 普通代码命中了模型级规则、长提示代码落到了更宽一级：给 `claude-haiku-5-5:over-100k` 发布一条**同一级别（或更窄）**的模型级
+     规则，价格或倍数按长提示价格定；
+   - 两个代码命中同一条 `FIXED_RATE` 规则：同上，给长提示代码单独定一条模型级规则；
+   - 长提示代码命中 `none`：补规则，未计费的 `PRICING_ERROR` 事件补好后重新入队；
+   - 「只是别名」：在模型目录里把这个别名段截断，再把 `claude-haiku-5-5:over-100k` 建成模型、录价（第一个价格版本生效时间留空）；
+   - 时刻在将来：在它生效之前补上长提示代码的规则（同一时刻起生效），或撤销那条预约。
+3. 再跑一次命令，直到退出 `0`；告警下一轮巡检转 OK。
+4. 上线前未发现、期间**已经按错误规则扣款**的事件：用 [Rebill](#rebill)（重算补扣）更正，更正规则选第 2 步新发布的规则。
+   在用量明细里按项目与模型 `claude-haiku-5-5:over-100k`、出错时段筛出事件，按客户逐个做。
+
+### 恢复
+
+命令退出 `0`、告警行回到 OK；Rebill 详情的明细与合计核对过。新租户上线前，按 [pricing-engine.md](pricing-engine.md) 用后台试算对
+两个代码各算一次。
+
+### 绝不能做什么
+
+- **不要用手工调账更正按错误规则扣的长提示费用**：这是计价错误，走 Rebill
+- **不要把长提示代码建成别名**来「省一次录价」：别名按指向的模型扣款，正是这条告警要抓的情形
+- **不要为了消告警回溯发布规则**：规则只在末尾追加；已经扣错的部分由 Rebill 更正
+
+---
+
 ## outbox 死信的处置（`outbox_backlog` 告警的死信部分）
 
 **首次编写：AIH-TASK-149。**
