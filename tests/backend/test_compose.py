@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from app.ai_api import anthropic_routes
 from app.core.celery_app import USAGE_BILLING_SWEEP_PARALLELISM
 from app.core.config import Settings
 from app.core.errors import INTEGRATION_PREFIX
@@ -364,6 +365,97 @@ def test_ai_edge_entrypoint_has_the_approved_limits_and_error_envelopes() -> Non
 
 def test_other_v1_paths_are_not_proxied_to_api() -> None:
     block = nginx_location_block("^~ /v1/")
+
+    assert "return 404;" in block
+    assert "proxy_pass" not in block
+
+
+# --- 标准 AI 接口（设计闸门 #911 v7 §2.3「nginx 自己产生的 5xx」、§2.7） -------------------
+
+STANDARD_AI_SETTINGS = (
+    "ai_standard_max_request_bytes",
+    "ai_standard_max_output_tokens",
+    "ai_standard_large_request_bytes",
+    "ai_standard_large_request_slots",
+    "ai_standard_large_request_wait_seconds",
+)
+
+
+def _returned_json(name: str, status: int) -> dict:
+    named = nginx_location_block(name)
+    assert "default_type application/json;" in named
+    assert "proxy_pass" not in named
+    returned = re.search(rf"return {status} '([^']*)';", named)
+    assert returned is not None, f"{name} must return {status} with a quoted body"
+    return json.loads(returned.group(1))
+
+
+def _standard_error(error_type: str, code: str, message: str) -> dict:
+    return {
+        "type": "error",
+        "error": {"type": error_type, "code": code, "message": message},
+        "request_id": None,
+    }
+
+
+def test_the_standard_ai_settings_reach_backend_services(compose: dict) -> None:
+    """§2.7「新配置项」：都有默认值，现有部署不改 `.env` 也能起；默认值必须与 `Settings` 一致。"""
+    env = compose["x-backend"]["environment"]
+    for field in STANDARD_AI_SETTINGS:
+        key = f"BILLING_{field.upper()}"
+        default = Settings.model_fields[field].default
+        assert str(env.get(key)) == f"${{{key}:-{default}}}", key
+
+
+def test_the_standard_ai_entrypoint_has_the_approved_limits() -> None:
+    conf = instructions(NGINX_CONF)
+    block = nginx_location_block("= /anthropic/v1/messages")
+
+    assert "limit_req_zone $binary_remote_addr zone=billing_ai_standard:10m rate=600r/m;" in conf
+    assert "limit_req zone=billing_ai_standard burst=120 nodelay;" in block
+    assert "client_max_body_size 30m;" in block
+    assert "proxy_read_timeout 90s;" in block
+    assert "error_page 413 = @ai_standard_too_large;" in block
+    assert "error_page 429 = @ai_standard_rate_limited;" in block
+    assert "error_page 502 504 = @ai_standard_gateway_unavailable;" in block
+    assert "proxy_pass $billing_api$request_uri;" in block
+    assert "include /etc/nginx/conf.d/billing-proxy-headers.inc;" in block
+    assert "allow " not in block
+    # 一个 location 写了 add_header，就不再继承 server 层的全部安全头。
+    assert "add_header" not in block
+    # 开了它，应用自己返回的 502 / 503 / 504（带 x-should-retry）也会被改成 424。
+    assert "proxy_intercept_errors" not in conf
+
+    # 边缘与应用的上限相等：比应用小，应用那条判定形同虚设；比应用大，那一段由应用拒。
+    [size] = re.findall(r"client_max_body_size\s+([^;\s]+);", block)
+    default = Settings.model_fields["ai_standard_max_request_bytes"].default
+    assert nginx_size_in_bytes(size) == default
+    # 读超时要比应用的总时限长：应用自己的 504 先到，nginx 的 424 只在进程卡住时出现。
+    assert 90 > Settings().ai_request_deadline_seconds
+
+
+def test_the_standard_ai_edge_errors_have_the_sdk_shape() -> None:
+    """§2.3：SDK 认得的形状，带我们自己的 code；请求没到应用，`request_id` 为 null。
+
+    413 的 message 与应用自己返回的相同：同一个 code 不该有两种说法。
+    """
+    status, _, message = anthropic_routes._ERRORS["PAYLOAD_TOO_LARGE"]
+    assert status == 413
+    assert anthropic_routes._ERROR_TYPES[413] == "request_too_large"
+
+    assert _returned_json("@ai_standard_too_large", 413) == _standard_error(
+        "request_too_large", "PAYLOAD_TOO_LARGE", message
+    )
+    assert _returned_json("@ai_standard_rate_limited", 429) == _standard_error(
+        "rate_limit_error", "RATE_LIMITED", "Too many requests."
+    )
+    assert _returned_json("@ai_standard_gateway_unavailable", 424) == _standard_error(
+        "api_error", "AI_GATEWAY_UNAVAILABLE", "AI gateway is unavailable."
+    )
+
+
+def test_other_anthropic_paths_are_not_proxied() -> None:
+    block = nginx_location_block("^~ /anthropic/")
 
     assert "return 404;" in block
     assert "proxy_pass" not in block
