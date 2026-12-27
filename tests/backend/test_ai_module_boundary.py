@@ -54,6 +54,7 @@ REVERSE_EXCEPTIONS = {
     Path("app/api/admin_ai_access.py"),
     Path("app/api/health.py"),
     Path("app/services/alerts.py"),
+    Path("app/services/long_prompt_rules.py"),
     Path("app/cli.py"),
     Path("alembic/env.py"),
     Path("scripts/packaging_smoke.py"),

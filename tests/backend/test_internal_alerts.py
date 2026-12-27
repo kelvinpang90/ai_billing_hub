@@ -264,7 +264,8 @@ EMPTY_DATABASE_LINES = (
     "usage_event_conflicts OK no conflicts in 24 hours\n"
     "usage_pricing_error OK usage_pricing_error OK: no PRICING_ERROR events"
     " | usage_fx_rate_error OK: no FX_RATE_ERROR events"
-    " | usage_model_unknown OK: no MODEL_UNKNOWN events\n"
+    " | usage_model_unknown OK: no MODEL_UNKNOWN events"
+    " | long_prompt_rules OK: claude-haiku-5-5, claude-haiku-5-5:over-100k not built\n"
     "usage_failed OK no failed events\n"
     "usage_processing_backlog OK 0 due; 0 PROCESSING; 0 lease expired; 0 statements missing; "
     "late usage 24h 0/0 rows (0.00%), 0.00% of amount; provider cost reconciled or not due\n"
@@ -527,6 +528,7 @@ def test_the_merged_dimensions_keep_a_member_name_and_their_members(
         ("usage_pricing_error", alerts.usage_pricing_error),
         ("usage_fx_rate_error", alerts.usage_fx_rate_error),
         ("usage_model_unknown", alerts.usage_model_unknown),
+        ("long_prompt_rules", alerts.long_prompt_rules),
     ]
     for gone in ("fx_fetch", "usage_fx_rate_error", "usage_model_unknown"):
         assert gone not in registered
