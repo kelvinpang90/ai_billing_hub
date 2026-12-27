@@ -16247,7 +16247,7 @@ tasks:
     title: 用官方 SDK 验证标准接口：工具循环、文件、错误重试与现有项目的用法
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §7：把官方 Anthropic Python SDK 加进 dev 依赖，用它对着真实启动的应用跑集成测试，Anthropic 一侧用模拟。SDK 只给测试用，运行时不依赖它。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-281
     acceptance_criteria:
