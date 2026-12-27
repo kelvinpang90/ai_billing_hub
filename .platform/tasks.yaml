@@ -16187,7 +16187,7 @@ tasks:
     title: 长提示计价规则的持续检查：并入现有计价告警，并能列出受影响的项目
     purpose: >-
       按 docs/design/AI-STANDARD-INTERFACE.md（设计闸门 #911 已批准 v7） §2.4「上线后持续检查」：定价规则漏配长提示代码时在现有 usage_pricing_error 告警行报 P1，另加一条只读命令列出项目；计价文档与运维手册写明录价与核对做法。不加新的 Healthchecks 检查。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-278
     acceptance_criteria:
