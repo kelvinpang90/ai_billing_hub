@@ -77,7 +77,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | --- | --- |
 | `id`、`public_id`、`subscription_id`、`tenant_id`、`project_id`、`sequence` | `(subscription_id, sequence)` 唯一；`(id, tenant_id, project_id)` 唯一，供事件引用；`(subscription_id, tenant_id, project_id)` 复合外键指向订阅，保证账期与订阅同属一个客户和项目 |
 | `starts_at`、`ends_at` | 左闭右开，UTC |
-| `usable_from` | 从何时起可以动用：取收费时刻与 `starts_at` 中较早的一个，见 §2.2 |
+| `usable_from` | 从何时起可以动用：取收费时刻与 `starts_at` 中较早的一个，见 §2.2。收费时刻取整秒，同一秒内的用量算在收费之后 |
 | `fee`、`allowance_granted` | 收费当时的快照 |
 | `allowance_used` | CHECK：0 ≤ 已用 ≤ 额度 |
 | `warned_at`、`exhausted_at` | 到 80%、用完的时刻，各只写一次 |
@@ -117,8 +117,8 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 1. **先锁钱包**（这类事件本来就要锁，只是提前到读账期之前），再查该项目 `usable_from ≤ occurred_at < ends_at` 的账期（最多两期），按 `ends_at` 升序 `FOR UPDATE`，取第一个还有剩余额度的；都没有就全部从钱包扣。用加锁读，不会读到旧快照。随后锁租户行并核对没有关户（`CLOSED` 按现有的 `ACCOUNT_CLOSED` 处理，额度不动）：完全由额度抵扣的事件不经过 `post_transaction`，不能漏掉这一步。**一个事件只用一个账期**，不够的部分从钱包扣，不拆到第二期。
 2. `covered = min(C, 额度 − 已用)`，`billable = C − covered`。两个数都是 8 位小数，只做减法，不再舍入。
-3. `covered > 0`：增加 `allowance_used`；首次达到 80% 时写 `warned_at` 与出站事件（账期此刻已结束的只写 `warned_at`，不发通知）；用完时只写 `exhausted_at`，通知由 §2.4 的扫描发。
-4. `billable > 0`：照现在的方式调用 `post_transaction`，金额改为 `−billable`。
+3. `billable > 0`：先照现在的方式调用 `post_transaction`，金额改为 `−billable`。它按现有规则判失败（例如账本冲突）时，事件照旧判失败，额度不动。
+4. `covered > 0`：增加 `allowance_used`；首次达到 80% 时写 `warned_at` 与出站事件（账期此刻已结束的只写 `warned_at`，不发通知）；一笔就从 80% 以下直接用完时，`warned_at` 照写、不发 80% 通知；用完时写 `exhausted_at`，通知由 §2.4 的扫描发。
 5. 写事件快照。全部在现有的「一个事件一个事务」里，失败时额度与账本一起回滚。
 
 加锁顺序：事件 → 供应商 → 汇率 → 定价规则 → 钱包 → **账期** → 租户。订阅相关的事务用同一条次序：**订阅 → 钱包 → 账期 → 租户 → 项目**（§4）；用量处理不锁订阅行。
@@ -146,7 +146,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 - `billing_status` 仍只由钱包余额决定；`check_wallet_snapshot` 的核对规则不变。
 - 公式的其余调用处都要传入新参数：`integration_usage.py`、`status_delivery.py`、`project_integration.py`、`account_status.py`、`internal_billing.py`、`wallet.py`、`customer_wallet.py`、`ai_service_enabled`。入参不设默认值，漏改时类型检查报错。
 - **租户级的出站事件**（`wallet.py`、`account_status.py`、`internal_billing.py` 写的 `effective_status`）一律传 `allowance_available = False`，字段含义写明为「没有额度的项目的有效状态」。这些写入方因此不读订阅；现有代码没有任何地方消费这个字段，对外推送的状态由 `status_delivery.py` 逐项目重算。
-- 租户级的显示（没有具体项目）按「任一启用的项目有额度」计算，并在页面上逐项目列明。这个口径**只用于显示**，不用于决定要不要发通知（见 §2.6）。
+- 租户级的显示（没有具体项目）按「任一启用的项目有额度」计算，并在客户详情里列明：新键 `allowance_projects`，只含启用且已公布有额度的项目（`project_id`、`name`）。这个口径**只用于显示**，不用于决定要不要发通知（见 §2.6）。
 - 这新增一个 `bump_status_version` 的调用方，`docs/database-schema.md` 与 `test_status_version.py` 的清单同步更新。
 
 ### 2.5 接口
@@ -159,15 +159,20 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | `GET …/subscription` | 当前订阅与账期列表 |
 | `GET /api/v1/customer/subscriptions` | 客户看自己的月费、额度、已用、下次收费日 |
 
-错误码（均为 409）：`SUBSCRIPTION_ALREADY_OPEN`、`SUBSCRIPTION_INSUFFICIENT_BALANCE`（开通时钱不够，什么都不写）、`SUBSCRIPTION_NOT_ELIGIBLE`（内部计量、账户或项目未启用）、`SUBSCRIPTION_ENDED`、`SUBSCRIPTION_STATE_CONFLICT`（当前状态不允许这个动作，例如欠费时撤回取消）、`IDEMPOTENCY_CONFLICT`（同一个幂等键、内容不同；沿用现有代码）。
+错误码（均为 409）：`SUBSCRIPTION_ALREADY_OPEN`、`SUBSCRIPTION_INSUFFICIENT_BALANCE`（开通时钱不够，什么都不写）、`SUBSCRIPTION_NOT_ELIGIBLE`（内部计量、账户或项目未启用）、`SUBSCRIPTION_ENDED`、`SUBSCRIPTION_STATE_CONFLICT`（当前状态不允许这个动作，例如欠费时撤回取消）、`IDEMPOTENCY_CONFLICT`（同一个幂等键、内容不同；沿用现有代码）、`ACCOUNT_CLOSED`（已关户，沿用现有代码，先于 `SUBSCRIPTION_NOT_ELIGIBLE`）。
+
+- 首次开通返回 201；同键同内容重发返回 200 与该订阅**现在**的状态。改条款、取消、撤回返回 200 与现在的状态，没有变化时也一样。
+- **管理端返回的订阅字段**：`subscription_id`、`project_id`、`status`、`monthly_fee`、`allowance_amount`、`allowance_available`、`cancel_at_period_end`、`next_charge_at`、`current_ends_at`、`shortfall_at`、`past_due_at`、`ended_at`、`created_at`。不返回幂等键、指纹与内部 id。账期：`sequence`、`starts_at`、`ends_at`、`usable_from`、`fee`、`allowance_granted`、`allowance_used`、`warned_at`、`exhausted_at`。
+- **审计动作**：`SUBSCRIPTION_OPENED`、`SUBSCRIPTION_TERMS_CHANGED`、`SUBSCRIPTION_CANCEL_REQUESTED`、`SUBSCRIPTION_CANCEL_WITHDRAWN`、`SUBSCRIPTION_STATUS_CHANGED`（扫描改状态，或取消欠费的订阅）、`SUBSCRIPTION_ALLOWANCE_CHANGED`（公布值变化）。一个动作一行；取消欠费的订阅只写 `SUBSCRIPTION_STATUS_CHANGED`。
 
 - **动作作用于哪一份**：该项目未结束的那份。没有未结束的、但有过订阅：409 `SUBSCRIPTION_ENDED`。从没有过：404。
 - **管理端 GET**：返回未结束的那份；没有就返回最近一份（按 `id` 最大）；从没有过则为 null。账期列表只含这一份订阅的。
 - **客户接口的字段**，每个有过订阅的项目一份，选法同上：
   - 「本期」= `starts_at ≤ 现在 < ends_at` 的账期；没有就取序号最大的一期。
-  - 月费、额度、已用取本期的快照。另给「下一期月费、额度」：下一期已收费时取它的快照，否则取订阅行。
+  - 月费、额度、已用取本期的快照。另给「下一期月费、额度」：下一期已收费时取它的快照，否则取订阅行；不会再收费时（`ENDED`，或已申请取消且下一期没有收费）为 null。
   - 剩余 = 额度 − 已用；状态不是 `ACTIVE`，或本期已过结束时刻时为 0。
-  - 下次收费时刻：只有 `ACTIVE` 且没有申请取消才给，否则为 null。下一期已提前收费时另给它的起止与已用。
+  - 下次收费时刻：只有 `ACTIVE` 且没有申请取消才给，否则为 null；扫描停了或钱不够时它可能是过去的时刻，照实返回。下一期已提前收费时另给它的起止与已用。
+  - 键名：`project_id`、`project_name`、`status`、`cancel_at_period_end`、`monthly_fee`、`allowance`、`allowance_used`、`allowance_remaining`、`period_starts_at`、`period_ends_at`、`next_charge_at`、`next_monthly_fee`、`next_allowance`、`next_period`（null，或 `starts_at`、`ends_at`、`allowance_used`）。
   - 时刻一律 UTC，页面按马来西亚时间显示。
 
 ### 2.6 受影响的现有功能
@@ -186,15 +191,17 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 **对账单**
 
+- **只有当期订阅费或抵扣额不为 0 时才写版本 2，否则仍写版本 1**：没有订阅时生成的对账单，旧代码照样能读，可以回滚。
 - 快照版本 2 比版本 1 多两个顶层键：`total_subscription_fee`（账本金额之和，符号同 `total_ai_usage`，扣款为负）与 `allowance_covered_amount`（≥ 0）。按供应商、模型、项目的明细不加抵扣额。
 - 等式改为：期初 + 充值 + 用量 + 订阅费 + 调整 + 往期 = 期末。订阅费按账本行的 `created_at` 归月，与充值相同。
 - `allowance_covered_amount` 是「本期用量统计」所含事件的抵扣额之和。哪些事件算在内，规则不改：完全由额度抵扣的事件没有账本行，与现有零收费事件相同（发生在本月，且在截止时刻前处理完）。截止之后才处理的不进任何一期的用量统计，与现在一致；它不影响金额等式。
-- 接口仍原样返回快照：版本 1 没有这两个键，页面与 PDF 遇到版本 1 就不显示这两行。
+- 接口仍原样返回快照：版本 1 没有这两个键，页面与 PDF 遇到版本 1 就不显示这两行。版本 2 的校验要求订阅费 ≤ 0、抵扣额 ≥ 0。
+- PDF：订阅费排在 AI 用量之后、调整之前；抵扣额排在用量统计的收费合计之后。按原始值判断，为 0 的那一行不显示。文案照现有各行的语言写「订阅费 / Subscription fee」「由订阅额度抵扣 / Covered by subscription allowance」。
 
 **毛利报表**
 
-- 「额度抵扣额」加在每个分组与合计。「订阅费收入」**只在合计层**，与现有的手续费同一规则：按账本行的 `created_at` 落在所选期间计算；按项目、供应商、模型或功能筛选时为 null。
-- 两个合计毛利（按预估成本、按供应商对账成本）都加上订阅费收入，字段名不变；毛利率的分母改为「钱包用量收入 + 订阅费收入」。没有订阅时数字与现在相同。各分组的毛利不变，不含订阅费。
+- 「额度抵扣额」加在每个分组与合计的 `prepaid` 块，键名 `allowance_covered_amount`。「订阅费收入」键名 `subscription_fee_income`，**只在合计层**，与现有的手续费同一规则：按账本行的 `created_at` 落在所选期间计算；按项目、供应商、模型或功能筛选时为 null。
+- 两个合计毛利（`gross_profit`、`gross_profit_on_provider_cost`）都加上订阅费收入，字段名不变；毛利率的分母改为「钱包用量收入 + 订阅费收入」。没有订阅时数字与现在相同。各分组的毛利与 `prepaid` 块里的 `gross_margin*` 都不变，不含订阅费。用手工调账更正的月费不冲减订阅费收入，与现在手工调账不进毛利一致。
 
 **通知怎么判定**
 
@@ -214,7 +221,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 **通知的类型与存储**
 
-订阅相关的通知都由一种新的出站事件派生：`tenant.subscription_changed`（`aggregate_type` 为 `tenant`）。payload：`notice`（下表的类型，或 null）、`project_id`（项目的 public_id）、`allowance_available`、`balance`（钱包锁内的余额）、`status_version`、`changed_at`。`notice` 为 null 时照常结算，不出通知。每次额度公布值变化恰好写一行；不改公布值的通知（80%、续期钱不够）也用它，此时 `allowance_available` 与 `status_version` 都为 null：用量处理不读订阅行，拿不到这两个值。
+订阅相关的通知都由一种新的出站事件派生：`tenant.subscription_changed`（`aggregate_type` 为 `tenant`）。payload：`notice`（下表里除两个 `_PARTIAL` 以外的六种，或 null）、`project_id`（项目的 public_id）、`allowance_available`、`balance`（钱包锁内的余额）、`status_version`。通知的发生时刻沿用现有取法。`notice` 为 null 时照常结算，不出通知。每次额度公布值变化恰好写一行；不改公布值的通知（80%、续期钱不够）也用它，此时 `allowance_available` 与 `status_version` 都为 null：用量处理不读订阅行，拿不到这两个值。
 
 | 类型 | 谁写 | 含义 |
 | --- | --- | --- |
@@ -226,9 +233,9 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | `SUBSCRIPTION_ENDED` | 扫描、管理员取消欠费订阅 | 订阅已结束 |
 | `SUSPENDED_PARTIAL`、`REACTIVATED_PARTIAL` | 消费 `tenant.billing_status_changed` 时判定 | 没有额度的项目已停用、已恢复；没有单一项目，`project_id` 为空 |
 
-- 「之后从钱包扣」与「AI 已停」不分两种类型：看这一行的 `balance` 是否大于 0。适用于 `ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`。
+- 「之后从钱包扣」与「AI 已停」不分两种类型：看这一行的 `balance` 是否大于 0。适用于 `ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`。余额大于 0 时写成「账户与项目启用期间，之后的用量从钱包扣」，因为转欠费也可能是停用造成的。
 - 门户文案在前端，按类型取；邮件沿用现有通知邮件的流程，每种类型一个模板，链接与现有低余额邮件相同；除余额外不写金额与日期，请客户到页面上看。项目用名称显示：只放正文、不放标题，连续空白与换行压成一个空格。
-- **低余额邮件**现在写着「余额到 0 就停用 AI」。客户有任一项目已公布有额度时（结算这条事件时读），在正文加一句「有订阅额度的项目可继续使用，直到额度用完」；其他客户的邮件逐字不变。
+- **低余额邮件**现在写着「余额到 0 就停用 AI」。客户有任一**启用的**项目已公布有额度时（结算这条事件时读，邮件 payload 多一个可选键 `has_allowance: true`；没有这个键的照旧渲染），在正文加一句「有订阅额度的项目可继续使用，直到额度用完」；其他客户的邮件逐字不变。
 - **通知管理员**指并入告警（§5），不新增管理员通知渠道。
 
 ## 3. 不变量影响矩阵

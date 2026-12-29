@@ -17310,6 +17310,7 @@ tasks:
       - tests/backend/test_migrations.py
       - tests/backend/test_migration_rules.py
       - tests/backend/test_fx_auto_publish_migration.py
+      - tests/backend/test_model_columns.py
       - docs/database-schema.md
       - docs/data-governance.md
       - docs/design/ZERO-DOWNTIME-DEPLOY.md
@@ -17364,6 +17365,8 @@ tasks:
       - alembic/versions/20261230_0045_usage_allowance.py
       - app/models/usage.py
       - tests/backend/test_usage_allowance_migration.py
+      - tests/backend/test_model_columns.py
+      - tests/backend/test_usage_customer_index_migration.py
       - tests/backend/test_subscriptions_migration.py
       - tests/backend/test_migrations.py
       - docs/database-schema.md
@@ -17411,7 +17414,7 @@ tasks:
       - '新增 alembic/versions/20261230_0046_subscription_ledger.py，revision 0046_subscription_ledger，接在 0045_usage_allowance 之后。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
       - '账本：app/models/wallet.py 加 TransactionType.SUBSCRIPTION_FEE（借方）与 ReferenceType.SUBSCRIPTION_PERIOD，映射一对一；符号与来源两条 CHECK 由映射生成，迁移里是冻结的字面量，并由测试比对两边。原因与操作人两条 CHECK 不变'
       - '通知：NotificationType 加设计 §2.6 的八种；类型 CHECK 放宽；加可空的 project_id 与 (project_id, tenant_id) 复合外键；新 CHECK：三种旧类型与两个 PARTIAL 类型 project_id 为空，其余六种必填。threshold 的 CHECK 不变'
-      - '没有写入方会产生新类型，现有行为不变；按类型分支的现有代码若因枚举变多而在测试里报缺项，只在下列路径内补最小分支，否则停下说明'
+      - '没有写入方会产生新类型，现有行为不变；遍历全部类型的现有用例（test_wallet_repository.py 的类型计数、test_customer_notifications_api.py 的循环）同步，后者给需要项目的类型填上项目；按类型分支的现有代码若因枚举变多而在测试里报缺项，只在下列路径内补最小分支，否则停下说明'
       - '测试：新增 tests/backend/test_subscription_ledger_migration.py，覆盖新类型的符号与来源配对、错配被拒、旧通知行不受影响、新通知缺项目被拒、降级保护；后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/database-schema.md 更新账本类型表与通知表'
       - '只改本任务 allowed_change_paths 里的文件；不加写入方；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
@@ -17423,6 +17426,8 @@ tasks:
       - tests/backend/test_usage_allowance_migration.py
       - tests/backend/test_migrations.py
       - tests/backend/test_wallet_rules.py
+      - tests/backend/test_wallet_repository.py
+      - tests/backend/test_customer_notifications_api.py
       - tests/backend/test_notifications_migration.py
       - docs/database-schema.md
     allowed_commands:
@@ -17467,10 +17472,10 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「月对账单」一行与「对账单」细则，§7「对账单」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/statements.py 加「订阅费」一类，归属期按账本行的 created_at，与充值相同；期初 + 发生额 = 期末照旧自检。用量部分加「由额度抵扣」（allowance_covered_amount 之和），不参与期初期末的等式。完全由额度抵扣的事件没有账本行，按现有零收费事件的规则处理（发生在本月且在截止时刻前处理完）；哪些事件进用量统计的规则不改'
-      - '快照 schema_version 升到 2，多两个顶层键 total_subscription_fee（符号同 total_ai_usage）与 allowance_covered_amount，细则照 §2.6「对账单」；接口仍原样返回快照，版本 1 的行一字不改、没有这两个键；PDF 同时支持两个版本'
+      - '当期订阅费或抵扣额不为 0 时快照写 schema_version 2，否则仍写版本 1；版本 2 多两个顶层键 total_subscription_fee（符号同 total_ai_usage）与 allowance_covered_amount，细则照 §2.6「对账单」；接口仍原样返回快照，版本 1 的行一字不改、没有这两个键；PDF 同时支持两个版本'
       - 'app/services/statement_pdf.py 在版本 2 且金额非零时显示订阅费与额度抵扣两行；没有订阅的客户的 PDF 与现在逐字相同'
       - '测试：同一个月有月费、抵扣、超额、充值时等式成立；只有抵扣；没有订阅；版本 1 的旧快照仍能读与下载；月费在月末、月初的归属。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
-      - 'docs/api.md 更新对账单字段与快照版本'
+      - 'docs/api.md 与 docs/database-schema.md 更新对账单字段与快照版本；app/models/statements.py 只改过时的注释'
       - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
       - app/services/statements.py
@@ -17482,6 +17487,8 @@ tasks:
       - tests/backend/test_admin_statements_api.py
       - tests/backend/test_customer_statements_api.py
       - tests/backend/test_statements_task.py
+      - app/models/statements.py
+      - docs/database-schema.md
       - docs/api.md
     allowed_commands:
       - docs.check
@@ -17855,7 +17862,7 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.3 全节、§2.2 后两条、§2.6 的 ALLOWANCE_WARNING，§7 里正常路径、跨界、隔离、并发用量、中途失败、提前用下一期、晚到用量、一笔直接用完、关户后的晚到用量、不回归各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/usage_billing.py：PREPAID 且计价额大于 0 时先锁钱包，再按 ends_at 升序锁 usable_from <= occurred_at < ends_at 的账期，取第一个还有剩余的；一个事件只用一个账期。拆分用 AIH-TASK-311 的函数。扣款额为 0 时不写账本；大于 0 时照现在调用 post_transaction'
-      - 'C 大于 0 的事件在锁账期之后都锁租户行核对 CLOSED，再改额度；已关户按现有 ACCOUNT_CLOSED 处理，额度不动。事件快照写 subscription_period_id 与 allowance_covered_amount，billable_cost 写钱包实际扣款；账期更新 allowance_used、warned_at、exhausted_at；全部在现有的一个事务里'
+      - 'C 大于 0 的事件在锁账期之后都锁租户行核对 CLOSED，再改额度；已关户按现有 ACCOUNT_CLOSED 处理，额度不动；有钱包扣款时先入账、后改额度，账本冲突时额度也不动（要有用例）。事件快照写 subscription_period_id 与 allowance_covered_amount，billable_cost 写钱包实际扣款；账期更新 allowance_used、warned_at、exhausted_at；全部在现有的一个事务里'
       - '新增 app/services/subscription_events.py：写 tenant.subscription_changed 出站事件的唯一函数，payload 照 §2.6。本任务只用它写 ALLOWANCE_WARNING（两个公布值字段为 null；账期已结束时不写）；用完时不写事件，由扫描公布'
       - '不锁、不读、不改 project_subscriptions；内部计量与零计价事件的路径不变；加锁次序照 §2.3，锁账期的查询放进 app/repositories/subscriptions.py'
       - '测试：新增 tests/backend/test_usage_allowance.py 覆盖上述各行，含两个 0.80 抢 1.00 的 MySQL 并发、在每个写入点注入失败后重跑、收费前发生而收费后才处理的用量不动下一期。订阅与账期由测试直接写库，共用数据放在 tests/backend/subscription_world.py。表里依赖扫描、放行或通知的预期由 AIH-TASK-316、317、319 断言。现有计费用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
@@ -17916,10 +17923,10 @@ tasks:
       - '新增 app/services/subscriptions.py。开通照 §4 四步：READ COMMITTED，锁钱包、租户、项目，普通读查幂等键与未结束订阅，判定可收费，插入订阅与第 1 期，公布有额度，最后经 post_transaction 扣月费；月费为 0 不写账本。唯一约束冲突按重放或 409 处理'
       - '公布额度是一个共用函数：值没变什么都不写；变了就在租户锁内经 bump_status_version 推进版本、写 subscription_allowance_changes（版本号为推进后的值）、写审计与 tenant.subscription_changed'
       - '收费与建账期是另一个共用函数，开通、续期与恢复都用它，供 AIH-TASK-316 复用；错误码照 §2.5'
-      - '审计加开通与额度公布两种动作；app/services/audit_query.py 归类新的 entity_type；frontend/src/api/adminAudit.ts 的动作清单按后端次序同步，不改页面'
+      - '审计加开通与额度公布两种动作（名称照 §2.5）；app/services/audit_query.py 归类新的 entity_type；frontend/src/api/adminAudit.ts 的动作清单按后端次序同步，不改页面'
       - '测试：新增 tests/backend/test_subscription_service.py 与 test_subscription_concurrency.py 覆盖上述各行，含同键并发只有一份订阅一行账本、扣款后余额为 0 时停机事件的版本大于有额度的版本、在每个写入点注入失败全部回滚；test_status_version.py 的调用方清单加本模块。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/database-schema.md 写 status_version 的新调用方与三张表的写入方'
-      - '只改本任务 allowed_change_paths 里的文件；不加接口与定时任务；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
+      - '只改本任务 allowed_change_paths 里的文件；审计与后端动作清单必须同一次改，所以路径有 13 个；不加接口与定时任务；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
       - app/services/subscriptions.py
       - app/repositories/subscriptions.py
@@ -17930,6 +17937,7 @@ tasks:
       - tests/backend/test_subscription_service.py
       - tests/backend/test_subscription_concurrency.py
       - tests/backend/subscription_world.py
+      - tests/backend/conftest.py
       - tests/backend/test_status_version.py
       - tests/backend/test_admin_audit_api.py
       - docs/database-schema.md
@@ -17976,17 +17984,20 @@ tasks:
       - AIH-TASK-313
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.5 的「动作作用于哪一份」与错误码、§4 状态表里取消、撤回、改条款各行，§7 的「取消与撤回」与「改条款」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - '在 app/services/subscriptions.py 加三个动作，都沿订阅、钱包、账期、租户、项目的次序加锁；作用对象与 404、409 照 §2.5；与现状相同的请求不写库；原因必填'
+      - '在 app/services/subscriptions.py 加三个动作，隔离级别同开通，都沿订阅、钱包、账期、租户、项目的次序加锁；作用对象与 404、409 照 §2.5；与现状相同的请求不写库；原因必填'
       - '改条款只改订阅行的月费与额度，生效期照 §4；不改已有账期'
-      - '欠费时取消：转 ENDED、写 ended_at，经 AIH-TASK-313 的事件函数写 SUBSCRIPTION_ENDED；ACTIVE 时取消与撤回只改标记'
-      - '审计加改条款、取消、撤回、状态变化几种动作，记操作者、原因、改前改后；frontend/src/api/adminAudit.ts 的动作清单同步，不改页面'
+      - '欠费时取消：转 ENDED、写 ended_at，用 app/services/subscription_events.py 写 SUBSCRIPTION_ENDED；ACTIVE 时取消与撤回只改标记'
+      - '审计加改条款、取消、撤回、状态变化四种动作（名称与行数照 §2.5），记操作者、原因、改前改后；frontend/src/api/adminAudit.ts 的动作清单同步，不改页面；docs/database-schema.md 更新写入方'
       - '测试：新增 tests/backend/test_subscription_changes.py，两行里依赖扫描才能看到的结果由 AIH-TASK-316 断言。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - '只改本任务 allowed_change_paths 里的文件；不加接口与定时任务；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
       - app/services/subscriptions.py
       - app/repositories/subscriptions.py
+      - app/services/subscription_events.py
       - app/models/auth.py
       - frontend/src/api/adminAudit.ts
+      - docs/database-schema.md
+      - tests/backend/conftest.py
       - tests/backend/test_subscription_changes.py
       - tests/backend/subscription_world.py
       - tests/backend/test_admin_audit_api.py
@@ -18151,7 +18162,7 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §4「为什么不会读到旧值」与「为什么不会死锁」，§7 里并发续期、用量与续期并发、欠费恢复的并发、扫描与续期并发、扫描与用量并发各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 tests/backend/test_subscription_sweep_concurrency.py，逐行实现上述场景；用 performance_schema.data_lock_waits 确认对方确实在等锁，不靠睡眠'
-      - '200 轮并发无死锁；结束后 §5 的两条核对都成立、公布值等于实际值、历史表没有多余的行。单次运行控制在 CI 分片可接受的时间内，用时写进 PR'
+      - '200 轮并发无死锁；结束后 §5 的两条核对都成立、公布值等于实际值、历史表没有多余的行。核对由测试自己写查询（正式实现在 AIH-TASK-318）；其中一部分轮次同时有另一个客户的相邻项目；「没有停用通知」由 AIH-TASK-319 断言，本任务不查通知。单次运行控制在 CI 分片可接受的时间内，用时写进 PR'
       - '测试暴露产品代码缺陷时停下，在 PR 里写明现象与复现，不在本任务改 app/ 下的代码。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - '只改本任务 allowed_change_paths 里的文件；不改产品代码；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
@@ -18366,10 +18377,10 @@ tasks:
       - AIH-TASK-309
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4 的租户级显示；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - '客户列表与详情（app/schemas/customers.py）的 AI 状态：任一启用的项目已公布有额度即为可用；详情逐项目列出有没有额度。列表一次查询取完，不逐个客户查'
+      - '客户列表与详情（app/schemas/customers.py）的 AI 状态：任一启用的项目已公布有额度即为可用；详情加 allowance_projects。列表一次查询取完，不逐个客户查'
       - '客户钱包接口（app/schemas/customer_wallet.py）的 AI 状态同一口径，原因字段随之为空'
       - 'app/services/customers.py 与 internal_billing.py 里构造详情的地方都传真实值；这个口径只用于显示，不进出站事件与放行判定'
-      - '测试：余额为 0 时一个项目有额度、全部没有、有额度的项目已停用、账户停用；列表的语句数不随客户数增加；没有订阅时除新增的逐项目字段外响应不变。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
+      - '测试：余额为 0 时一个项目有额度、全部没有、有额度的项目已停用、账户停用；列表的语句数不随客户数增加；没有订阅时除 allowance_projects 为空列表外响应不变。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 更新字段含义'
       - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
@@ -18427,7 +18438,7 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.5「客户接口的字段」、§6，§7「租户越权」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/api/customer.py 加 GET /api/v1/customer/subscriptions：租户取自登录会话，不收租户参数；每个有过订阅的项目一份，选法、取值与 null 的条件逐条照 §2.5；字段白名单照 §6，不出成本、毛利、原因、内部编号'
-      - '客户通知接口（app/schemas/customer_notifications.py）加项目名称，没有项目的通知为 null，不出内部编号；一次查询取完'
+      - '客户通知接口（app/schemas/customer_notifications.py）加项目的现有名称 project_name，原样返回，没有项目的通知为 null，不出内部编号；一次查询取完'
       - '测试：新增 tests/backend/test_customer_subscriptions_api.py，覆盖没有订阅、多个项目、改过条款、已提前收费、已申请取消、欠费、已结束、同一项目先后两份；逐键比对白名单；客户 A 看不到客户 B 的任何内容；test_customer_api.py 的接口清单加这一条。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 写接口与字段'
       - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
