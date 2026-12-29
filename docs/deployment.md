@@ -32,6 +32,7 @@
 ## 2. 生产拓扑（§98、§99）
 
 spec §99 钉死了形态：**单 VPS + Docker Compose，七个服务，没有独立的 staging**。
+现在是八个：接口拆成了代码与镜像完全相同的 `api` 与 `api-b` 两个容器，部署时一次只换一个（设计闸门 #916，§9.10）。
 ADR-0002 钉死了隔离：**专用 MySQL 与 Redis 容器，不接 `vps_infra` 的共享实例**。
 
 所以拓扑本身没有可选项，要定的是**它怎么接到那台机器已有的东西上**：
@@ -45,8 +46,8 @@ infra_nginx（vps_infra，*.acuventech.com 通配符证书，已在跑）   ← 
   ▼
 billing nginx（本项目，现在监听 80）
   ├── /            → frontend
-  ├── /api/、/healthz → api
-  └── /readyz      → api（仅私有网段）
+  ├── /api/、/healthz → api / api-b（别名 billing_api，轮流接；部署时固定一个，§9.10）
+  └── /readyz      → api / api-b（仅私有网段）
         │
         ├── mysql（专用容器 + 专用卷）
         └── redis（专用容器 + 专用卷）
@@ -120,8 +121,8 @@ COMPOSE_PATH_SEPARATOR=:
 ⚠️ **A 的一个后果，已处理**：配置文件是从部署目录挂进 billing_nginx 的，而它的镜像与 compose
 定义很少变，`docker compose up -d` 不会重建它 —— **只改了 nginx 配置的部署，不 reload 就不会生效**。
 首次加安全响应头时生产上就是这样：部署成功、冒烟通过，外网一个头都没有。现在 `deploy.sh`
-每次部署都先 `nginx -t` 再 reload（无效算部署失败、走回滚），冒烟额外确认 `X-Frame-Options: DENY`
-—— 漏掉 reload 时这是唯一能发现的地方。本地演练四种情况都验证过（见 §9.2）。
+每次部署都在动手之前用一次性容器对新配置跑 `nginx -t`（不通过就拒绝部署、什么都没动），之后 reload 并确认生效
+（§9.10），冒烟额外确认 `X-Frame-Options: DENY` —— 漏掉 reload 时这是最后一道发现的地方。本地演练四种情况都验证过（见 §9.2）。
 
 ⚠️ **光 reload 还不够，第一版上线就被冒烟拦下回滚了**（run 34815465122）：`nginx -t` 与 reload
 都成功，外网仍然没有安全头。原因是配置**按单个文件**挂进容器，而单文件 bind mount 绑的是
@@ -1156,11 +1157,12 @@ runbook 链接**。⚠️ **17 项仍未齐** —— 那需要一套指标管道
 
 | 告警 | 判据 | 阈值 / 分级 | 通知 | 抑制 | runbook |
 | --- | --- | --- | --- | --- | --- |
-| 容器不健康（含 **celery-beat 停止调度**） | `docker compose ps` 的 `State` / `Health`，七个服务逐个查 | 非 `running` 或非 `healthy`；`mysql` / `api` / `billing_nginx` / `frontend` = **P1**，`redis` / `celery-worker` / `celery-beat` = **P2** | Telegram（检查 `ai_billing_hub services`） | 状态翻转才通知，红着的期间不重复 | [celery-beat 停止调度](runbook.md) |
-| **Celery 队列积压**（AIH-TASK-208，并进 services 检查） | 七个服务逐个查完之后，`timeout 10 docker compose exec -T redis redis-cli -n 0 LLEN celery`：broker 库号与 `docker-compose.yml` 的 `BILLING_REDIS_URL` 一致，`celery` 是未配置 `task_default_queue` 时的默认队列。输出不是非负整数（redis 没在跑、命令失败、超时、为空）时跳过、不报，只记 stderr —— redis 停了已由上一行报出 | 长度 ≥ **500** = **P2**，正文 `P2 celery queue backlog <N> (warn <阈值>)`（`BILLING_MONITOR_CELERY_QUEUE_WARN` 可调，不是非负整数时按 500 并记一行）。正常时队列接近 0；Redis 设了 `maxmemory` + `allkeys-lru`，积压过大时消息会被淘汰，这条要在那之前响 | Telegram（检查 `ai_billing_hub services`，不新增检查、不新增 `.env` 地址） | 同上；services 已红时积压不再单独通知 | [Celery 队列积压](runbook.md) |
+| 容器不健康（含 **celery-beat 停止调度**） | `docker compose ps` 的 `State` / `Health`，八个服务逐个查 | 非 `running` 或非 `healthy`；`mysql` / `api` / `api-b` / `billing_nginx` / `frontend` = **P1**，`redis` / `celery-worker` / `celery-beat` = **P2** | Telegram（检查 `ai_billing_hub services`） | 状态翻转才通知，红着的期间不重复 | [celery-beat 停止调度](runbook.md) |
+| **Celery 队列积压**（AIH-TASK-208，并进 services 检查） | 八个服务逐个查完之后，`timeout 10 docker compose exec -T redis redis-cli -n 0 LLEN celery`：broker 库号与 `docker-compose.yml` 的 `BILLING_REDIS_URL` 一致，`celery` 是未配置 `task_default_queue` 时的默认队列。输出不是非负整数（redis 没在跑、命令失败、超时、为空）时跳过、不报，只记 stderr —— redis 停了已由上一行报出 | 长度 ≥ **500** = **P2**，正文 `P2 celery queue backlog <N> (warn <阈值>)`（`BILLING_MONITOR_CELERY_QUEUE_WARN` 可调，不是非负整数时按 500 并记一行）。正常时队列接近 0；Redis 设了 `maxmemory` + `allkeys-lru`，积压过大时消息会被淘汰，这条要在那之前响 | Telegram（检查 `ai_billing_hub services`，不新增检查、不新增 `.env` 地址） | 同上；services 已红时积压不再单独通知 | [Celery 队列积压](runbook.md) |
+| **部署没做完，只剩一个接口在接流量**（设计闸门 #916 §5；AIH-TASK-293，并进 services 检查） | 队列积压之后，看部署固定流量用的临时文件 `deploy/nginx/runtime/api-target.inc`（相对部署目录，`BILLING_MONITOR_API_TARGET_FILE` 可改）：存在多久 = 现在减去它的修改时间（`date -r`）。文件不存在（正常状态）、修改时间读不到或在未来时跳过、不报，后两种只记 stderr。内容只认 `deploy/lib/edge.sh` 写出的两种（指向 `api` 或 `api-b`），认不出写 `unrecognized`、照样报 | 存在**超过 30 分钟**（按秒比）= **P2**，正文 `P2 deploy did not finish: <路径> has existed for <整分钟> min (limit <时限> min); the file pins traffic to: <api / api-b / unrecognized> (as written in the file; what nginx answers on /nginx-target is what counts); see docs/runbook.md section 部署中断或只剩一个接口`。`BILLING_MONITOR_API_TARGET_MAX_MINUTES` 可调，只收 1 至 5 位、不以 0 开头的正整数，其他一律按 30 并记一行。部署最坏约 27 分钟，30 分钟还在就不是部署在跑 | Telegram（检查 `ai_billing_hub services`，不新增检查、不新增 `.env` 地址） | 同上；services 已红时不再单独通知 | [部署中断或只剩一个接口](runbook.md) |
 | **`billing_readiness_degraded_redis`**；同一维度另有 **`billing_ai_readiness_failed`**（AIH-TASK-075） | 宿主机 `GET /readyz`，**读响应体**：`data.status != "ok"`；之后再 `GET /healthz/ai`（默认同一入口，`BILLING_MONITOR_AI_READY_URL` 可覆盖），**状态码与响应体都看**：非 2xx，或正文不含 `"status":"ok"`（前端兜底的 200 HTML 也算失败） | readyz：P2；非 2xx（数据库不通 / API 挂）= **P1**。AI 就绪失败 = **P1**，正文只带 URL 与是否 2xx，不带响应体 | Telegram（检查 `ai_billing_hub readyz`） | 同上 | [Redis / Celery broker 不可用](runbook.md)；[AI 就绪检查失败](runbook.md) |
 | 磁盘水位（§94 点名的那条）**与 binlog 总量预算**；同一维度另有 **TLS 证书到期**与**主机时钟同步**（AIH-TASK-150） | `df -P` 查根文件系统与部署目录（按设备去重）；另外进 mysql 容器量一次 binlog 占用。TLS：主机名取 `.env` 的 `BILLING_FRONTEND_BASE_URL`（只认 https；为空或不是 https 时跳过），`timeout 15 openssl s_client` 取对外证书的 `notAfter`。时钟：`timedatectl show -p NTPSynchronized --value`（命令不存在或输出为空时跳过） | 磁盘 ≥ **80%** = P2、≥ **90%** = P1；binlog ≥ **2 GB** = P2。证书剩余 < **21 天** = P2、< **7 天**或已过期 = P1（`BILLING_MONITOR_TLS_WARN_DAYS` / `BILLING_MONITOR_TLS_CRIT_DAYS`），读不到证书 = P2；时钟不是 `yes` = P2（五个阈值都可调；问题行不带主机名） | Telegram（检查 `ai_billing_hub disk`） | 同上 | §7（日志）、§5.2.2 末尾（binlog）；[TLS 证书即将到期或读不到](runbook.md)；[主机时钟未同步](runbook.md) |
-| **日志写入过快**（spec §95 log volume growth；AIH-TASK-252，并进 disk 检查） | 时钟之后，对七个服务逐个 `timeout 10 docker compose logs --no-color --no-log-prefix --since 1h <服务> \| head -c <告警线 + 1> \| wc -c`：读满告警线就停，刷屏时巡检自己不读几十 MB。告警线 = 每容器轮转容量（`.env` 的 `BILLING_LOG_MAX_SIZE` × `BILLING_LOG_MAX_FILES`，缺省同 `docker-compose.yml`：10m × 3）÷ **60 小时**，缺省 **524 288 B ≈ 512 KiB 每小时每服务**。60 = （外送每 24 小时一次 + logs 检查宽限 2 小时）× 2（json-file 在盘上给每行包一层 JSON 与时间字段，`compose logs` 读出的纯文本更少）再留余量。⚠️ 判据是「轮转容量撑多久」而不是「比平时多几倍」：平时的量只能从外送归档采样，而归档被轮转封顶，突增时反而漏报（#829 审查）。命令失败、超时、输出为空按 0、不报 —— 容器停了由 services 维度报 | 最近一小时 ≥ 告警线 = **P2**，每个服务一行，正文 `P2 log rate <服务> >= <告警线> B in the last hour (rotation <容量> B per container would not last <小时>h)`。`BILLING_MONITOR_LOG_RATE_HORIZON_HOURS` 可调（不是正整数时按 60 并记一行）；轮转配置不合规时按缺省值并记一行 | Telegram（检查 `ai_billing_hub disk`，不新增检查、不新增 `.env` 地址） | 同上；disk 已红时不再单独通知；disk 的 OK 摘要不变 | §7（日志）；[日志写入过快](runbook.md) |
+| **日志写入过快**（spec §95 log volume growth；AIH-TASK-252，并进 disk 检查） | 时钟之后，对八个服务逐个 `timeout 10 docker compose logs --no-color --no-log-prefix --since 1h <服务> \| head -c <告警线 + 1> \| wc -c`：读满告警线就停，刷屏时巡检自己不读几十 MB。告警线 = 每容器轮转容量（`.env` 的 `BILLING_LOG_MAX_SIZE` × `BILLING_LOG_MAX_FILES`，缺省同 `docker-compose.yml`：10m × 3）÷ **60 小时**，缺省 **524 288 B ≈ 512 KiB 每小时每服务**。60 = （外送每 24 小时一次 + logs 检查宽限 2 小时）× 2（json-file 在盘上给每行包一层 JSON 与时间字段，`compose logs` 读出的纯文本更少）再留余量。⚠️ 判据是「轮转容量撑多久」而不是「比平时多几倍」：平时的量只能从外送归档采样，而归档被轮转封顶，突增时反而漏报（#829 审查）。命令失败、超时、输出为空按 0、不报 —— 容器停了由 services 维度报 | 最近一小时 ≥ 告警线 = **P2**，每个服务一行，正文 `P2 log rate <服务> >= <告警线> B in the last hour (rotation <容量> B per container would not last <小时>h)`。`BILLING_MONITOR_LOG_RATE_HORIZON_HOURS` 可调（不是正整数时按 60 并记一行）；轮转配置不合规时按缺省值并记一行 | Telegram（检查 `ai_billing_hub disk`，不新增检查、不新增 `.env` 地址） | 同上；disk 已红时不再单独通知；disk 的 OK 摘要不变 | §7（日志）；[日志写入过快](runbook.md) |
 
 ⚠️ **AI 就绪为什么并进 readyz、而不是自己一个检查**：Healthchecks 免费档的 20 个检查按计划已经排满
 （8 个基础检查加 12 个告警维度，见「AI 模块部署前置与配置」末段；实际到 2026-11-03 才全部建出，见 §8.4「生产接通状态」），不新增检查，也不新增 `.env` 键，复用 `BILLING_HEALTHCHECK_READYZ_URL`。
@@ -1450,7 +1452,7 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
 | 文件 | 干什么 | 验证到什么程度 |
 | --- | --- | --- |
 | [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) | 构建镜像 → 推 ghcr → ssh 上去跑脚本 | ⚠️ **从未在真实 VPS 上执行过** |
-| [`deploy/deploy.sh`](../deploy/deploy.sh) | 等库 → 建号核对（运行账号）→ 迁移（迁移账号）→ 换版本 → 等健康 → 冒烟 → 失败回滚（账号两步见[「数据库账号」](#数据库账号)） | ✅ **本地栈上整套演练过**，成功与回滚两条路都跑通 |
+| [`deploy/deploy.sh`](../deploy/deploy.sh) | 动手前的检查 → 等库 → 建号核对（运行账号）→ 迁移（迁移账号）→ 固定流量 → 逐个换两个接口 → 换其余 → 冒烟 → 失败回滚（顺序见 §9.10；账号两步见[「数据库账号」](#数据库账号)） | ✅ **本地栈上整套演练过**，成功与回滚两条路都跑通 |
 
 ⚠️ **逻辑放脚本里不放 YAML 里，只有一个理由**：YAML 里的步骤没有任何办法在生产
 之外跑一遍，而迁移顺序、健康等待、回滚恰恰是最不该第一次就在生产上验的东西。
@@ -1619,8 +1621,8 @@ git checkout main
 | `deploy.sh` 的健康检查 + 冒烟 + 自动回滚 | 一次坏的合并最多换来一次红色的 CD 与自动回滚 |
 | `concurrency: deploy-production`（不取消进行中的） | 连着合两个 PR 时两次部署排队，不会互相踩 |
 
-⚠️ **合并的时刻就是部署的时刻。**会造成短暂停机的改动（例如改网络定义要整栈先停，§9.6；
-或重的迁移）要在 PR 正文里写明，由合并的人挑时间合。
+⚠️ **合并的时刻就是部署的时刻。**会中断 AI 的改动（MySQL、边缘 nginx、网络的定义变了）合并触发的部署会拒绝、什么都不动，
+要挑时间手动触发 Deploy（§9.10）；重的迁移仍要在 PR 正文里写明，由合并的人挑时间合。
 
 **只改文档的合并不部署**（Kelvin 2026-12-27）：全部改动都落在 `docs/**`、任意 `*.md` 或
 `.platform/tasks.yaml` 里时，`deploy.yml` 的 `paths-ignore` 不触发；混了别的文件就照常部署。因此生产报出的
@@ -1663,6 +1665,10 @@ tail -5 /opt/ai_billing_hub/.last-good-deploy-history
 
 ⚠️ **迁移不回滚**：`deploy.sh` 只换镜像。所以破坏性的迁移必须拆成两次部署
 （先加、双写、再删）—— 否则回滚之后，旧代码面对的是一个它不认识的表结构。
+
+⚠️ **手工回滚的两条限制**（设计闸门 #916 §5，步骤见 [runbook](runbook.md)「部署中断或只剩一个接口」一节「回滚的两条限制」）：
+回滚到本设计之前的版本（没有 `api-b` 的版本）会中断一次，并留下一个没人用的 `api-b` 要手动删掉；回滚到比 `.last-good-deploy`
+更早的版本之前，要列出两版之间写了 `SAFE_AFTER` 的迁移，目标版本不含那个提交就不能回滚，只能往前修。
 
 ### 9.6 ⚠️ 一次真实的部署事故：改网络定义把数据库停了（2026-09-16）
 
@@ -1723,7 +1729,15 @@ BILLING_IMAGE=ghcr.io/<owner>/<repo>:<SHA>
 BILLING_FRONTEND_IMAGE=ghcr.io/<owner>/<repo>-frontend:<SHA>
 ```
 
-之后手工的 `docker compose up -d` 用的就是线上那一版。几点：
+之后手工的 compose 命令（`exec`、`run`、按服务名的 `up`）用的就是线上那一版。
+
+⚠️ **改 `.env` 之后不再手工 `docker compose up -d`**（设计闸门 #916 §8）：接口拆成两个之后，不带服务名的 `up -d` 会同时重建
+`api` 与 `api-b`，两个都起来之前 AI 全断。改成手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA（与线上容器的标签不一致时
+先停下查上一次 Deploy），部署会逐个重建两个接口。也不直接在主机上跑 `deploy.sh`：少了镜像仓库的环境变量就成了演练模式；
+而且 `.env` 的改动可能改到 MySQL 或边缘 nginx 的定义，手动触发的 workflow 正好会放行。步骤与例外（运行账号的应急退回、灾难恢复）
+见 [runbook](runbook.md)「部署中断或只剩一个接口」。
+
+几点：
 
 - **为什么写 `.env`**：compose 自动读的 env 文件只有 `.env`。在 `.env` 里写 `COMPOSE_ENV_FILES`
   指向第二个文件**不生效**；另生成一个覆盖文件挂进 `COMPOSE_FILE` 倒是生效，但那个文件一旦缺失，
@@ -1732,7 +1746,7 @@ BILLING_FRONTEND_IMAGE=ghcr.io/<owner>/<repo>-frontend:<SHA>
 - **`.env` 装着口令**：只动这两个键，其余行逐字保留；先写临时文件再 `mv`，权限跟原文件一致
   （生产上是 `600`）。只在成功分支写，回滚分支不写 —— `.env` 里留着的恰好就是回滚回去的那一版
 - **写不下去只是警告**（与 `.last-good-deploy` 同理），但警告会说清后果：`.env` 里还是**上一次**的
-  镜像，手工起栈会悄悄退回去，那时要重跑 `deploy.sh`
+  镜像，手工起栈会悄悄退回去，那时要再手动触发一次 Deploy
 - **灾难恢复的新主机上没有这两行**，起应用仍然只走 `deploy/deploy.sh`（[runbook](runbook.md) 第 9 步）
 
 ### 9.8 部署后运维步骤：首条税务政策（只做一次；AIH-TASK-079，设计闸门 #332 v3 §8）
@@ -1823,7 +1837,113 @@ SSH 步骤（`appleboy/ssh-action`）另有自己的 `command_timeout`，默认 
 所以显式设为 21 分钟，落在 job 的 22 分钟之内。两处要一起改：只放宽 job 超时没有用。
 
 手动触发时 workflow 还会传 `BILLING_ALLOW_OUTAGE=1`，表示同意这次部署中断 AI；合并触发时是空的。
-现在的 `deploy.sh` 不读它，部署不中断接入（AIH-TASK-292）之后才起作用。
+`deploy.sh` 按它决定会中断 AI 的改动放不放行（§9.10）。
+
+### 9.10 部署时 AI 不中断：两个接口、固定流量与手动触发（设计闸门 #916 v11）
+
+设计全文见 [ZERO-DOWNTIME-DEPLOY.md](design/ZERO-DOWNTIME-DEPLOY.md)，这里只写运维要知道的。故障处置见
+[runbook](runbook.md)「部署中断或只剩一个接口」。
+
+#### 两个接口
+
+- 接口是两个容器：保留原来的服务名 `api`，新增 `api-b`。镜像、环境变量、密钥、tmpfs、停机宽限、健康检查、资源上限逐项相同
+  （`docker-compose.yml` 与生产覆盖文件共用同一个锚点）。迁移、恢复演练与 runbook 里按 `api` 找容器的命令照旧
+- 两个在本栈私有网络里共用别名 `billing_api`，边缘 nginx 平时用这个别名，两个轮流接。一个意外退出时，连接被拒或 2 秒连不上
+  就换另一个；POST 一旦发出就不再转给另一个，所以已发出的 AI 请求不会被做两遍
+- 内存多一个接口容器（上限 768 MB）；数据库连接从最多 25 条变成 50 条
+- 平时一个崩溃：它手上的请求失败，新请求走另一个，Docker 自动重启它；一个卡死：约一半请求超时，由巡检报出、人工重启那一个
+
+#### 部署顺序
+
+1. 取主机锁（§9.9），定下**回滚版本**（`.last-good-deploy` 记的那一版；没有就取 `api` 容器的镜像；都没有就是首次部署），拉新镜像
+2. 看上次有没有残留：`deploy/nginx/runtime/api-target.inc` 在就打一行 `WARNING … is left over`，只读不改
+3. **动手前的检查**，任一不通过就停、什么都没动：一次性容器对新配置跑 `nginx -t`；中断检查（下面「会被拒绝的改动」）；
+   迁移兼容检查（[§9.1.1](#911-迁移的写法设计闸门-916-v11-26aih-task-286) 的 `SAFE_AFTER`）
+4. Redis、MySQL、建号核对、迁移。运行中、健康、定义没变的 MySQL **不对它执行任何命令**
+5. **固定流量**：选状态更好的那个接口接流量（可用 > 勉强 > 没在跑；相同时选 nginx 现在指向的那个，两个都接时选 `api`），
+   写临时文件把流量固定到它，reload 边缘 nginx 并确认生效
+6. **逐个换两个接口**：先换没在接的那个 —— 等 reload 之前的 nginx 工作进程都退出（最多 85 秒）、强制重建、等健康（最多 60 秒）、
+   在容器内直接检查 `/healthz` 与 `/healthz/ai`；通过就把流量切给它，再同样换另一个；最后核对别名恰好解析到两个接口，删掉临时文件
+   （两个都接）。两个都没在跑时（整栈停过、新主机）没有流量可保护，两个一起起
+7. 换 worker、beat、前端，等健康
+8. 经边缘冒烟；成功后记录版本、清理旧镜像
+
+任何一步都不再执行不带服务名的 `up -d`。正常部署平时从约 45 秒变成 1～2 分钟。
+
+#### 固定流量
+
+- 临时文件 `deploy/nginx/runtime/api-target.inc` 只有两种内容（只走 `api`、只走 `api-b`），由脚本里的常量写出；没有这个文件就是
+  两个都接，所以正常状态不依赖任何残留。它在已挂载的目录里，被 `.gitignore` 挡着，`git checkout` 不动它
+- 从第一次 reload 起就固定指向其中一个，到两个都换好才取消；取消之前先在 nginx 容器里解析 `billing_api`，必须恰好得到两个接口
+  当前的地址，不是就保留固定、按部署失败处理
+- **流量现在指向谁，以 nginx 的回答为准**：只许回环访问的 `/nginx-target` 返回 `both`、`api`、`api-b` 之一
+  （`docker compose exec -T billing_nginx wget -q -T 2 -O - http://127.0.0.1/nginx-target`），磁盘上的文件可能与它不一致
+- 每次 reload 都要确认生效（旧工作进程都在退出、有新的在接活、`/nginx-target` 回答要的值，10 秒内）。没确认就把指向退回 reload 之前的回答；
+  退不回去就是「指向不明」：不再动任何接口，直接失败
+- 固定期间只有一个接口在接，它这时崩溃，AI 会断到 Docker 把它拉起来；窗口是每次部署的一两分钟。文件留了超过 30 分钟巡检报 P2（§8.1）
+
+#### 会被拒绝、要手动触发的改动
+
+合并触发的部署**从不停止、重建或重启正在运行的 MySQL 与边缘 nginx**：定义没变就不对它们执行命令，定义变了就在动手前拒绝。
+
+| 变了什么 | 合并触发 | 手动触发（`workflow_dispatch`，传 `BILLING_ALLOW_OUTAGE=1`） | 手动触发会断多久 |
+| --- | --- | --- | --- |
+| MySQL 或边缘 nginx 的定义（运行中容器的配置哈希与新的不同） | 拒绝，什么都没动 | 第 4 或第 5 步按新定义重建 | 断到它恢复健康（nginx 几秒；MySQL 取决于它的启动时间，鉴权要读库，AI 一起断） |
+| 网络的定义（任何字段；以 compose 的 `up -d --dry-run` 预演为准） | 拒绝，什么都没动 | 停掉整栈、删掉容器（不带 `-v`，具名卷不受影响），再逐个按新定义拉起，两个接口一起起 | 断到整栈重新起来、两个接口健康（几分钟） |
+| nginx 配置改了但 reload 不生效（例如给已有的 `limit_req_zone` 换了 key） | 第 5 步失败：迁移已跑完，没有接口被重建，旧接口照常用旧的 nginx 配置服务 | 强制重建 `billing_nginx` | 几秒 |
+
+- 例外：边缘 nginx 没在运行或两个接口都没在运行（AI 本来就断着）时，合并触发也按放行的做法换网络，否则上一次放行做到一半被切断后，
+  重新部署会被自己拦住。这个例外只管网络
+- Redis 自己的定义变了不用手动：重建它几秒，AI 照常
+- 手动触发就是选好了时间：挑低峰，提前告知用 AI 的产品
+
+#### 被拒绝时的三种提示
+
+| 日志（`ERROR:` 前一行是原因） | 怎么办 |
+| --- | --- |
+| `outage check: the definition of <mysql / billing_nginx> changed; deploying it recreates the running … and interrupts AI. Refusing to deploy, nothing has been changed. Pick a time and trigger the Deploy workflow manually`，随后 `ERROR: this change interrupts AI and was not released; nothing has been changed` | 线上没动。确认这次改动确实要改 MySQL 或边缘 nginx 的定义（不是误改）；挑低峰时间手动触发 Deploy、`ref` 填这次的 SHA，断的时长见上表 |
+| `network: replacing the project network stops and recreates every container of this stack and interrupts AI. Refusing to deploy …`，随后 `ERROR: the project network cannot be replaced by this deploy; nothing has been changed` | 线上没动。同上挑时间手动触发。⚠️ 网络上还挂着不属于本栈的容器时，手动触发也会拒绝（`network: refusing to replace … containers that are not services of this compose file`），先人工把它们移走再触发 |
+| `edge: … A merge deploy does not recreate billing_nginx; no api has been recreated. Pick a time and trigger the Deploy workflow manually`，随后 `ERROR: the edge proxy is not running the new configuration; no api has been recreated` | 迁移已跑完、接口没被重建，线上照常用旧的 nginx 配置。挑时间手动触发，会强制重建 `billing_nginx`、断几秒；重建后仍不生效就失败，回头查配置 |
+
+#### 迁移兼容检查拒绝之后
+
+日志是 `migration compatibility: <容器> runs '<版本>': …`（每个不满足的容器一行，写明缺哪个提交），随后
+`ERROR: a version on this host cannot take the migrations of <SHA>; nothing has been changed`。这时结构与容器都没变，线上版本不变。
+
+- 原因：这次要上线的删除迁移写了 `SAFE_AFTER = "<提交>"`，而线上某个接口、worker、beat 容器（停着的也算），或回滚版本，还不包含那个提交 ——
+  它在迁移之后会读写已经被删掉的结构
+- 处理：**先把包含那个提交、但不含这条删除迁移的版本完整部署成功**（`main` 上那次「不再用旧结构」的改动之后、删除迁移之前的提交），
+  再部署这一次。完整部署成功后两个接口、worker、beat 都是那一版，`.last-good-deploy` 也指向它，回滚版本随之满足
+- 标签不是完整 SHA、或 git 里找不到那个提交，同样按不满足处理：先查主机上的检出有没有完整历史
+
+#### 时间上限与超时被切断后怎么办
+
+最坏情况（设计 §5）：
+
+| 段 | 最坏 |
+| --- | --- |
+| 等主机锁 | 300 秒 |
+| 拉镜像、起库、迁移 | 约 90 秒 |
+| reload 确认，正常与回滚共约 6 次 | 60 秒 |
+| 换两个接口（各 85 + 60 + 直接检查 20） | 330 秒 |
+| 换 worker、beat、前端（beat 自己就要等 90 秒，沿用现有上限） | 180 秒 |
+| 冒烟（现有的重试全部用满） | 130 秒 |
+| 回滚两个接口 | 330 秒 |
+| 回滚其余 | 180 秒 |
+| 合计 | 约 1600 秒 |
+
+这超过了 SSH 的 21 分钟（1260 秒）上限（§9.9），是接受了的：要等锁等满、每一步都等满、又恰好在最后的冒烟失败才会到。不出问题的部署远低于上限。
+
+**被切断之后**：
+
+- 正常部署停在「一个容器在接」，AI 不断，留下临时文件。重新部署即可恢复到两个都接：重跑那次 Deploy，或手动触发、`ref` 填同一版或后面的版本
+- 手动放行的部署、整栈停过的部署被切断时 AI 可能是断的：同样重新部署，第 4～7 步把服务拉起来；网络还没换完时接着换
+- 超过 30 分钟还没重新部署，巡检报 P2（§8.1）
+
+#### 迁移更严
+
+新旧代码会同时跑几分钟，回滚后旧代码还要继续用新结构：不兼容旧代码的迁移必须拆成两次部署（[§9.1.1](#911-迁移的写法设计闸门-916-v11-26aih-task-286)），
+迁移连接的等锁上限是 3 秒。
 
 ## 10. 七件事的决定（Kelvin，2026-09-13）
 

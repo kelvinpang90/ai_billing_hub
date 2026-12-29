@@ -2,7 +2,7 @@
 
 > spec §136 要求 runbook 覆盖 18 个故障场景。**这份文件按场景逐个补，不预留空条目** ——
 > 空标题会让人以为「已经有预案了」。
-> 最后更新：2026-12-28
+> 最后更新：2026-12-30
 
 ---
 
@@ -88,12 +88,14 @@
 
    `api health=unhealthy` 或 `api is not running` = api 进程的问题，往下走；`api` 是 `healthy` 而 `P1 readyz is not answering 2xx`
    = 多半是数据库，转「MySQL 不可用」
-3. 看 api 日志：`docker compose logs --since 30m api | tail -200`
+3. 看接口日志，**两个接口都要看**（`api` 与 `api-b` 轮流接流量，出错的请求可能落在任何一个上）：
+   `docker compose logs --since 30m api api-b | tail -200`；`docker compose ps api api-b` 看是哪一个不健康
 4. **是不是刚部署过**：`cat .last-good-deploy`，对照 GitHub Actions 的 Deploy 运行记录。`deploy.sh` 健康检查或冒烟没过时会自动
    回滚并以非零退出；新版本已经上线而本身有问题时，按 [deployment.md](deployment.md) §9.5 手工回滚（Deploy workflow 的 `ref`
    填上一个好的 SHA）
-5. 不是版本问题、进程卡死或反复崩溃：`docker compose restart api`。影响面见「xlsx 导出失败」一节「恢复」第 2 条
-   （优雅排空最长 85 秒、暂存缓冲最后一次落库限时 5 秒）
+5. 不是版本问题、进程卡死或反复崩溃：只重启出问题的那一个，`docker compose restart <api 或 api-b>`。先读 `/nginx-target`
+   （见「部署中断或只剩一个接口」）：回答是 `both` 时另一个照常接流量；回答正好是要重启的那一个时，它是唯一在接的，
+   改按那一节处理。影响面见「xlsx 导出失败」一节「恢复」第 2 条（优雅排空最长 85 秒、暂存缓冲最后一次落库限时 5 秒）
 6. 修完手工跑一次：`BILLING_MONITOR_RECHECK_SECONDS=0 bash deploy/monitor.sh`
 
 ### 恢复
@@ -111,6 +113,169 @@
 - **不要用 `docker compose down` 代替 `restart`**：会删网络与容器，扩大影响，也丢掉了部署的回滚落脚点（[deployment.md](deployment.md) §9.6）
 - **不要在 VPS 上改代码或现场构建镜像来「先修好」**：版本有问题只走 §9.5 的回滚
 - **不要为了让巡检变绿去改 `BILLING_MONITOR_READYZ_URL`，或放宽 `/readyz` 的 nginx 名单**：它们与 `/internal/alerts` 同一份名单
+
+---
+
+## 部署中断或只剩一个接口
+
+**首次编写：2026-12-30（AIH-TASK-293）。依据：设计闸门 #916 v11（[ZERO-DOWNTIME-DEPLOY.md](design/ZERO-DOWNTIME-DEPLOY.md) §2.2、§2.4、§5、§8）；
+`deploy/monitor.sh` 的 `check_api_target`；`deploy/lib/edge.sh`；[deployment.md](deployment.md) §9.10。**
+
+接口是两个代码与镜像完全相同的容器 `api` 与 `api-b`，nginx 平时经共用的别名 `billing_api` 轮流派给它们。部署一次只换一个：
+从第一次 reload 起，`deploy/lib/edge.sh` 写临时文件 `deploy/nginx/runtime/api-target.inc`，把流量**固定**在其中一个上，
+两个都换好、别名核对无误才删掉它。平时没有这个文件；它留着，就说明上一次部署没做完，**只有一个接口在接流量，那个再坏 AI 就断**。
+
+⚠️ **流量现在指向谁，以 nginx 的回答为准，不以磁盘上的文件为准**：两者可能不一致（例如 reload 被主进程拒绝，或文件被手工改过）。
+下面所有判断都先读它：
+
+```bash
+cd <部署目录>
+# nginx 实际在用的指向：both（两个都接）、api、api-b 三者之一。只许回环访问，所以要进 nginx 容器读
+docker compose exec -T billing_nginx wget -q -T 2 -O - http://127.0.0.1/nginx-target
+# 临时文件：在不在、什么时候写的、写的是谁（只有两种内容，见 deploy/lib/edge.sh 开头）
+ls -l --time-style=full-iso deploy/nginx/runtime/api-target.inc
+cat deploy/nginx/runtime/api-target.inc
+# 两个接口的状态与镜像标签（标签就是提交 SHA），以及上一次成功部署的版本
+docker compose ps -a api api-b
+docker compose ps -a --format '{{.Service}} {{.Image}}' api api-b celery-worker celery-beat
+cat .last-good-deploy
+```
+
+读不到 `/nginx-target`（命令失败，或回的不是这三个值之一）说明 nginx 还在用没有它的旧配置，按两个都接看待。
+
+### 怎么发现
+
+| 信号 | 说明 |
+| --- | --- |
+| Telegram：`ai_billing_hub services` 变 DOWN，正文 `P2 deploy did not finish: deploy/nginx/runtime/api-target.inc has existed for <N> min (limit 30 min); the file pins traffic to: <api / api-b / unrecognized> (as written in the file; what nginx answers on /nginx-target is what counts); see docs/runbook.md section 部署中断或只剩一个接口` | **主信号**。巡检每 5 分钟看一次这个文件，存在超过 30 分钟（按秒比，正文按整分钟写）报 P2，与其他容器检查同一个维度（免费档已用满，不另建检查）。`pins traffic to` 后面是**文件里写的**，`unrecognized` 是内容认不出（照样报）；实际指向以 `/nginx-target` 为准。部署最坏约 27 分钟，30 分钟还在就不是部署在跑 |
+| 同一维度的 `P1 api …` / `P1 api-b …` | 换容器的十几秒里会不健康，45 秒复核滤掉大多数；一次慢的重建仍可能误报一轮。连续两轮都报，按「Billing API 不可用」处理那一个 |
+| GitHub Actions 的 Deploy 变红 | 日志末尾的 `ERROR:` 一行说明停在哪里，见下面「立刻做什么」第 2 步的表 |
+| 下一次部署开头的 `WARNING: deploy/nginx/runtime/api-target.inc is left over: the previous deploy did not finish and only one api may be serving` | 只是提示：那次部署照常按两个接口当时的状态选谁接流量，做完会删掉文件 |
+| `ai_billing_hub readyz` 同时 P1 | 不是「只剩一个」，而是 AI 已经断了（停过整栈的部署被切断、两个接口都没在跑）；按下面第 2 步的表与「Billing API 不可用」处理 |
+
+⚠️ 文件的修改时间读不到、或在未来时，巡检不报（stderr 记一行 `skipping the api target check`）：算不出存在多久。
+时限可用 `BILLING_MONITOR_API_TARGET_MAX_MINUTES` 改（只收 1 至 5 位、不以 0 开头的正整数，其他一律按 30 并记一行），
+路径可用 `BILLING_MONITOR_API_TARGET_FILE` 改。⚠️ services 维度已经红着时，这一条**不会再单独通知**：看
+`journalctl -t billing-monitor -p err` 里的每一行。
+
+### 影响什么
+
+| 仍然正常 | 受影响 |
+| --- | --- |
+| AI 调用、管理端、客户门户、Stripe 回调：都由在接的那个接口处理，请求照常成功 | **没有备份**：在接的那个崩溃或卡死时 AI 断，直到 Docker 把它拉起来；平时另一个会接住 |
+| 用量：每次成功调用仍恰好一条 | 两个接口可能是**两个版本**。都通过过部署的迁移兼容检查，都能用当前的表结构；下一次部署成功后都是新版本，失败后都是回滚版本 |
+| 下一次部署：照常进行，按两个接口的状态选谁接流量 | 下一次部署要是带删除迁移，可能被迁移兼容检查拒绝（见 [deployment.md](deployment.md) §9.10「迁移兼容检查拒绝之后」） |
+
+### 立刻做什么
+
+1. 跑上面那组只读命令，记下 `/nginx-target` 的回答、文件内容与时间、两个接口的状态与标签、`.last-good-deploy` 的 SHA。
+2. 在 GitHub Actions 里找到写下这个文件的那次 Deploy（时间对得上文件的修改时间），看日志最后几行：
+
+   | 日志最后是 | 怎么办 |
+   | --- | --- |
+   | 没有 `ERROR:`，突然断了（SSH 断开、job 超时被切断） | 正常部署停在「一个容器在接」，AI 不断。重新部署即可：重跑那次 Deploy（Re-run failed jobs），或手动触发 Deploy、`ref` 填同一个 SHA 或更新的版本；它会从当时的状态接着换完、删掉文件。停过整栈的部署（日志里有 `stopping the whole stack`）被切断时 AI 是断的，同样重新部署，网络还没换完的会接着换 |
+   | `ERROR: the rollback did not finish …` 或回滚版本也没起来 | 剩下那个在接，人工处理：看没在接的那个为什么起不来（`docker compose logs --since 30m <它>`），修好后再部署 |
+   | `ERROR: it is unknown where the edge proxy sends traffic …` | reload 没生效、指向也退不回去。两个接口都没被动过，AI 不断。文件留着的是通过过检查的那个。挑时间手动触发 Deploy（手动触发会放行重建 `billing_nginx`，断几秒） |
+   | `ERROR: the edge proxy is not running the new configuration; no api has been recreated` | nginx 配置改了但不能 reload（[deployment.md](deployment.md) §9.10「被拒绝时的三种提示」第 3 种）。挑时间手动触发 Deploy |
+   | `ERROR: rolled back to <版本>; the deploy of <SHA> failed` | 回滚做完时文件应已删掉、两个都接；文件还在就是回滚途中又被切断，按第一行处理 |
+
+3. 在接的那个（`/nginx-target` 的回答）必须健康：`docker compose ps api api-b` 里它是 `healthy`。它不健康而另一个健康时，不要等，
+   直接重新部署：部署会按状态把流量固定到健康的那个，先换坏的。
+4. 文件内容与 `/nginx-target` 不一致：照 `/nginx-target` 判断谁在接，部署也是这样判断的；不要改文件让两边「对上」。
+
+### 恢复
+
+1. `/nginx-target` 回答 `both`；`deploy/nginx/runtime/api-target.inc` 不存在
+2. `docker compose ps api api-b` 两个都是 `healthy`，镜像标签与 `.last-good-deploy` 的 SHA 相同
+3. 那次 Deploy 是绿的；下一轮巡检 `ai_billing_hub services` 回到 up（前提是同一维度没有别的行）
+
+### 绝不能做什么
+
+- **不要不带服务名 `docker compose up -d`**：它同时重建两个接口，AI 在两个都起来之前全断，等于退回单容器时的部署
+- **不要重建或重启正在接流量的那个**（`/nginx-target` 指向它时）：另一个可能没通过检查，或还没有别名
+- **不要手工删临时文件再 reload 来「恢复两个都接」**：部署取消固定之前要核对别名恰好解析到两个接口的当前地址，手工删跳过了这一步。
+  唯一的例外是「数据库账号」一节的应急退回，按下面「按服务名逐个手动换」的步骤做
+- **不要直接在主机上跑 `deploy/deploy.sh`**（灾难恢复第 9 步除外）：少了镜像仓库的两个环境变量就落进演练模式（不拉镜像、跳过迁移兼容检查）；
+  而且是否放行中断由 workflow 决定（手动触发才传 `BILLING_ALLOW_OUTAGE=1`）
+- **不要为了让告警安静调大 `BILLING_MONITOR_API_TARGET_MAX_MINUTES`** 或改它的路径：只剩一个接口是真实的风险
+- **不要 `docker compose down`**：会删网络与容器，扩大影响（[deployment.md](deployment.md) §9.6）
+
+### 改了 `.env` 或 secret 文件之后怎么让它生效
+
+本文件各节里「改 `.env`（或换了 secret 文件）之后重建容器」的步骤，都按这里做，**不再手工 `docker compose up -d`**：
+
+1. **定 `ref`**：`cat .last-good-deploy` 里的 SHA。先和线上容器的镜像标签比一下（上面那组命令的第二条 `ps`）：`api`、`api-b`、
+   `celery-worker`、`celery-beat` 的标签都应是这个 SHA。**有任何一个不一致就先停下**：上一次 Deploy 可能没做完、失败回滚了，
+   或有人手工动过。先在 GitHub Actions 里查上一次 Deploy 的结果，弄清线上跑的是哪一版，再决定 `ref`
+2. **手动触发**：GitHub Actions → Deploy → Run workflow，`ref` 填上面的 SHA。同一个版本不换镜像，但部署会逐个强制重建两个接口
+   （它们因此读到新的 `.env` 与 secret 文件），再按新配置换 worker、beat 与前端，AI 不中断
+3. 部署绿了之后，按原来那一节的「确认生效」核对
+
+⚠️ **手动触发等于放行中断**：`.env` 的改动要是改到了 MySQL 或边缘 nginx 的定义（例如 `BILLING_HTTP_PORT`，或 mysql 那一段引用的键），
+这次部署会重建它们，AI 断到它们恢复健康。改之前对照 `docker-compose.yml` 看那个键被哪些服务引用；涉及这两个服务时挑低峰时间。
+
+⚠️ **为什么不直接在主机上跑 `deploy/deploy.sh`**：`deploy.sh` 只从 shell 环境读 `BILLING_IMAGE_REPO` / `BILLING_FRONTEND_IMAGE_REPO`，
+平时由 workflow 传；少了它们就成了演练模式，去找本地构建的镜像，并跳过迁移兼容检查。而且 `.env` 的改动可能改到 MySQL 或边缘 nginx 的定义，
+手动触发的 workflow 正好会放行，主机上手跑则要自己决定放不放行。
+
+⚠️ **为什么不再 `docker compose up -d`**：不带服务名的 `up -d` 会同时重建 `api` 与 `api-b`，两个都起来之前 AI 全断（502，标准接口是 424）。
+
+### 按服务名逐个手动换（只用于「数据库账号」的应急退回）
+
+应急退回时 `deploy.sh` 会因为运行账号名等于迁移账号名而拒绝部署，所以只能手动换。**一次只换一个，换之前先看流量在谁那里**：
+
+1. 读指向：`docker compose exec -T billing_nginx wget -q -T 2 -O - http://127.0.0.1/nginx-target`
+2. 定先换哪个：回答是 `both`（或读不到）时先换 `api-b`；回答是 `api` 时先换 `api-b`；回答是 `api-b` 时先换 `api`。
+   **不是 both 时，先换的必须是没在接流量的那个**
+3. 换它，等它健康：
+
+   ```bash
+   docker compose up -d --no-build --no-deps <先换的那个>
+   docker compose ps <先换的那个>      # 等到 healthy
+   ```
+
+4. **回答不是 `both` 时**（部署留下了固定），先取消固定，再换另一个：
+
+   ```bash
+   rm deploy/nginx/runtime/api-target.inc
+   docker compose exec -T billing_nginx nginx -t && docker compose exec -T billing_nginx nginx -s reload
+   docker compose exec -T billing_nginx wget -q -T 2 -O - http://127.0.0.1/nginx-target   # 必须读到 both
+   ```
+
+   `nginx -t` 不通过、或几秒后仍读不到 `both`：停下，不要换另一个，按本节「立刻做什么」处理
+5. 换另一个，等它健康：`docker compose up -d --no-build --no-deps <另一个>`，`docker compose ps <另一个>`
+6. 最后换 worker 与 beat：`docker compose up -d --no-build --no-deps celery-worker celery-beat`，等它们健康
+7. 再读一次 `/nginx-target`，应是 `both`
+
+### 回滚的两条限制
+
+回滚就是手动触发 Deploy、`ref` 填要回到的那个 SHA（[deployment.md](deployment.md) §9.5）。下面两种回滚要先看这里：
+
+1. **回滚到本设计之前的版本**（那一版的 `docker-compose.yml` 里没有 `api-b`）：那一版的 `deploy.sh` 只认识 `api`，按旧做法不带服务名
+   `up -d`，**会中断一次**，按手动触发挑时间做。它不管 `api-b`，会留下一个没人用的 `api-b` 容器（旧的 nginx 配置不派流量给它），
+   **要手动删掉**：
+
+   ```bash
+   docker ps -a --filter label=com.docker.compose.service=api-b --format '{{.ID}} {{.Names}} {{.Image}}'   # 先看清是哪一个
+   docker rm -f <上一行的 ID>
+   ```
+
+   临时文件 `deploy/nginx/runtime/api-target.inc` 若还在，也一并删掉（旧配置不读它，留着只会让以后的巡检与部署误判）。
+   之后再往前部署本设计之后的版本，按「旧布局」处理，不用停机
+
+2. **回滚到比 `.last-good-deploy` 更早的版本**：表结构可能已经删掉了它要用的东西。部署的迁移兼容检查只管往前部署，管不到这种回滚。
+   回滚之前先列出两版之间写了 `SAFE_AFTER` 的迁移：
+
+   ```bash
+   # <目标> 是要回到的 SHA，<上次成功> 是 .last-good-deploy 里的 SHA；两者都必须是完整 SHA、本地 git 里找得到
+   git diff --name-only --diff-filter=A <目标> <上次成功> -- alembic/versions/ \
+     | while read -r f; do git show "<上次成功>:$f" | grep -H --label="$f" '^SAFE_AFTER = '; done
+   # 对上面列出的每一个 SAFE_AFTER 的 SHA：
+   git merge-base --is-ancestor <SAFE_AFTER 的 SHA> <目标> && echo contains || echo MISSING
+   ```
+
+   有任何一个 `MISSING`：**不能回滚到这个版本**，只能往前修（修好后部署新版本），或者改回滚到一个包含那个提交的版本。
+   这条限制在本设计之前就存在
 
 ---
 
@@ -257,9 +422,11 @@ curl -sS -w '\n%{http_code}\n' http://127.0.0.1:<端口>/healthz/ai
 
 1. **key 文件**：宿主机 `secrets/anthropic.key` 是否存在、非空、属主 `10001`、权限 `0400`（与其它 secret 同一条，ADR-0004）；
    容器里 `BILLING_AI_ANTHROPIC_KEY_FILE`（默认 `/run/secrets/billing_anthropic_key`）是否指向它。
-   ⚠️ 只看 `ls -l` 与 `sha256sum secrets/anthropic.key | cut -c1-8`，**不要打印内容**。修好文件后要重建 api 容器
+   ⚠️ 只看 `ls -l` 与 `sha256sum secrets/anthropic.key | cut -c1-8`，**不要打印内容**。修好文件后要重建两个接口容器：手动触发 Deploy、
+   `ref` 填 `.last-good-deploy` 里的 SHA，做法见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」
    （secret 走 bind mount，Docker Desktop 下缺文件会被建成目录 —— 见「主密钥」一节）
-2. **AI 专用库连接**：看 API 日志 `AI readiness database probe failed`（带脱敏异常栈）；`mysql` 容器与 `readyz` 的
+2. **AI 专用库连接**：看接口日志 `AI readiness database probe failed`（带脱敏异常栈），`api` 与 `api-b` 两个都看
+   （`docker compose logs --since 30m api api-b`）；`mysql` 容器与 `readyz` 的
    `database` 若都正常，问题在 AI 专用的连接池与线程：核对 `BILLING_AI_DB_*` 超时与并发（`BILLING_AI_DB_THREADS` /
    `BILLING_AI_DB_QUEUE_MAX`）—— 池子被慢查询占满、排队超限时也报 `AI_STORE_UNAVAILABLE`
 3. 其余按 [deployment.md](deployment.md)「AI 模块部署前置与配置」与本文件「AI 模块用量 outbox」一节排查
@@ -309,8 +476,10 @@ curl -sS -w '\n%{http_code}\n' http://127.0.0.1:<端口>/healthz/ai
 ⚠️ 巡检（`deploy/monitor.sh`）不读应用日志的内容，下面的 CRITICAL **不会自己推送通知**。要主动查：每次部署之后、每月供应商成本核对时、
 产品反馈「AI 报错」时，各查一次。
 
+两个接口容器 `api` 与 `api-b` 各有各的日志，**两个都要查**（下面一条命令同时读两个）：
+
 ```bash
-docker compose logs --no-log-prefix --since 24h api \
+docker compose logs --no-log-prefix --since 24h api api-b \
   | grep -E '"level": ?"CRITICAL"' \
   | grep -E 'AI provider result unknown|AI provider response audit failed|AI usage not persisted'
 ```
@@ -369,7 +538,7 @@ nginx 一侧：`docker compose logs --no-log-prefix --since 1h billing_nginx | g
 **424**
 
 1. 看 `upstream_status`：`502` 是连不上或连接被断（api 没在跑、在重启、被杀）；`504` 是 api 90 秒没回（进程卡住）。
-2. `docker compose ps api`；`docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' $(docker compose ps -q api)`。
+2. 两个接口都看：`docker compose ps api api-b`；`docker inspect --format '{{.Name}} {{.State.OOMKilled}} {{.RestartCount}}' $(docker compose ps -q api api-b)`。
    `OOMKilled` 为 `true` 时是大请求把内存撑爆了，按 `AI_BUSY` 第 2 步收紧名额与上限。
 3. 其余按「Billing API 不可用」一节处理；424 与那一节的信号同时出现时，以那一节为准。
 
@@ -760,7 +929,7 @@ Let's Encrypt 正常在剩 30 天时续期，所以剩 21 天还没换 = **续�
 ### 怎么发现
 
 ```text
-条件：宿主机每 5 分钟对七个服务逐个读最近一小时的日志字节数
+条件：宿主机每 5 分钟对八个服务逐个读最近一小时的日志字节数
      （timeout 10 docker compose logs --no-color --no-log-prefix --since 1h <服务>，读满告警线就停）
 告警线：每容器轮转容量（BILLING_LOG_MAX_SIZE × BILLING_LOG_MAX_FILES）÷ BILLING_MONITOR_LOG_RATE_HORIZON_HOURS（默认 60）
      缺省 31457280 ÷ 60 = 524288 B ≈ 512 KiB 每小时每服务
@@ -963,8 +1132,10 @@ Let's Encrypt 正常在剩 30 天时续期，所以剩 21 天还没换 = **续�
    BILLING_FRONTEND_IMAGE_REPO=ghcr.io/<owner>/<repo>-frontend \
      deploy/deploy.sh <第 4 步那个 SHA>
    ```
-   它会按那个 commit 拉两个不可变镜像、跑迁移、等七个服务 healthy、跑冒烟，把这一次记进 `.last-good-deploy`，
-   并把两个镜像钉进 `.env`（[deployment.md](deployment.md) §9.7）。
+   它会按那个 commit 拉两个不可变镜像、跑迁移、等八个服务 healthy、跑冒烟，把这一次记进 `.last-good-deploy`，
+   并把两个镜像钉进 `.env`（[deployment.md](deployment.md) §9.7）。新主机上一个接口都没在跑，部署按「都没在跑」走：
+   两个接口一起起，不需要固定流量。
+   ⚠️ 这是「不要直接在主机上跑 `deploy.sh`」（「部署中断或只剩一个接口」一节）唯一的例外：新主机还没接到 workflow 上。
    ⚠️ **两个 `*_REPO` 必须在命令行上给**：`deploy.sh` 只从 shell 环境读它们、不读 `.env`（平时是 CD workflow 传的）。
    漏了它不会报错，而是**落进演练模式**：不拉镜像、去找本地构建的 `acuven-billing-hub:local`，新主机上没有，栈起不来
    （2026-09-18 查实）。两个包是公开的，不需要 `docker login`。
@@ -1028,7 +1199,7 @@ BILLING_IMAGE=ghcr.io/<owner>/<repo>:<第 4 步那个 SHA> deploy/restore_verify
 「恢复后对账」只有季度演练验得到（[deployment.md](deployment.md) §5.2、§6）。演练按上面第 1–9 步走、每步计时，
 但演练主机**不是**生产，下面几条与真出事时不同：
 
-- ⚠️ **不起 worker 与 beat，也不跑 `deploy/deploy.sh`**（它会起七个服务）：恢复库里的待投递事件、项目的状态 webhook 地址、
+- ⚠️ **不起 worker 与 beat，也不跑 `deploy/deploy.sh`**（它会起八个服务）：恢复库里的待投递事件、项目的状态 webhook 地址、
   待发的邮件都是真的，worker 一起就会向真实客户和外部服务发出去，没有任何开关拦得住。第 9 步只起 `redis` 与 `api`。
   ⚠️ 不跑 `deploy.sh` 就没有东西建运行账号，api 会连不上库，所以起 api 之前先建号：按[「数据库账号」](#数据库账号)从 `.env` 读出 root 口令并 export，
   再跑 `BILLING_IMAGE=ghcr.io/<owner>/<repo>:<SHA> docker compose run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account`，
@@ -1090,7 +1261,12 @@ BILLING_IMAGE=ghcr.io/<owner>/<repo>:<第 4 步那个 SHA> deploy/restore_verify
    ```bash
    sha256sum secrets/master.key | cut -c1-8      # 与 Bitwarden 里记的前缀比对
    ```
-4. 起栈：`docker compose up -d`，等七个服务 healthy。
+4. 起栈：
+   - **整栈本来就停着**（`docker compose ps` 什么都列不出）：`docker compose up -d`，等八个服务 healthy。没有流量可保护，
+     两个接口一起起没有关系
+   - **还有容器在跑**（例如只是换回文件）：不要 `up -d`，它会同时重建两个接口。手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA，
+     做法见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」
+
    ⚠️ 这只在**这台主机部署过**时成立：`deploy.sh` 部署成功后把两个镜像钉在 `.env` 里
    （[deployment.md](deployment.md) §9.7）。**灾难恢复的新主机上没有那两行** —— 在那里
    不要在这一步起栈，等灾难恢复第 9 步的 `deploy/deploy.sh`
@@ -1324,11 +1500,9 @@ TOTP 密文、生成的验证码与验证器 App 一致、错误的密钥被拒�
 
 ### 停用自动发布，或长期固定一个手工汇率
 
-来源给出错误报价时：在部署目录的 `.env` 写 `BILLING_FX_AUTO_PUBLISH=false`，再重建 worker：
-
-```bash
-docker compose up -d --no-deps celery-worker
-```
+来源给出错误报价时：在部署目录的 `.env` 写 `BILLING_FX_AUTO_PUBLISH=false`，再让它生效：手动触发 Deploy、`ref` 填
+`.last-good-deploy` 里的 SHA（做法见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」）。
+部署会按新配置重建 worker，两个接口也一起逐个换上同一份配置，AI 不中断。
 
 ⚠️ 关着的期间，每条比现行汇率新的报价都会让 `fx_stale` 这一行一直红着；这一行已经红着时，拉取失败或汇率过期
 **不会再单独通知**。所以要么每个工作日丢弃当天的草稿，要么接受这段时间要自己去看正文。用完记得改回 `true`。
@@ -2199,7 +2373,7 @@ docker compose exec mysql sh -c 'mysql -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYS
 | 类别 | 多半是 | 怎么处理 |
 | --- | --- | --- |
 | `signing error`，`last_error_code = SECRET_DECRYPT_FAILED` | 这个项目的 `ACTIVE` 密文解不开（损坏，或 AAD 对不上） | **签发并启用新密钥**：`POST …/webhook-secrets`（`{}`，响应里的 `secret` 只出现这一次，当场交给集成方）→ 集成方配置成新旧版本都接受 → `POST …/webhook-secrets/{key_version}/activate`（`{}`）。启用时旧 `ACTIVE` 同一事务退役，并把这个项目的投递重排到「立即」，下一轮（≤ 15 秒）就发。已有 `PENDING` 时签发会 409：集成方已拿到它就直接启用，拿不到就先退役它再签发 |
-| `signing error`，`last_error_code = ENCRYPTION_NOT_CONFIGURED` | worker 读不到主密钥：`master.key` 文件缺失、挂成了目录，或 `BILLING_MASTER_KEY_FILE` 没配 | **补主密钥文件后重启**：按上面「主密钥（`master.key`）丢失或要在新主机上重建」放回文件、核对指纹（**不要生成新的**），然后重启后端容器：只是文件内容的事用 `docker compose restart celery-worker`；改了 `.env` 里的键则要 `docker compose up -d` 重建（理由见「配置项」）。不用逐个项目处理：每行在自己的退避到期时（上限 1 小时）自动重发 |
+| `signing error`，`last_error_code = ENCRYPTION_NOT_CONFIGURED` | worker 读不到主密钥：`master.key` 文件缺失、挂成了目录，或 `BILLING_MASTER_KEY_FILE` 没配 | **补主密钥文件后重启**：按上面「主密钥（`master.key`）丢失或要在新主机上重建」放回文件、核对指纹（**不要生成新的**），然后重启后端容器：只是文件内容的事用 `docker compose restart celery-worker`；改了 `.env` 里的键则要重建：手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA（理由见「配置项」，做法见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」）。不用逐个项目处理：每行在自己的退避到期时（上限 1 小时）自动重发 |
 | `missing secret` | 项目设了地址，但从未启用过密钥，或 `ACTIVE` 被退役了（例如泄露时）而没有启用新的 | 同第一行：**签发并启用**一把密钥。启用后下一轮就发 |
 | `failing`，`last_error_code = TIMEOUT` / `CONNECTION_ERROR` | 集成方接收端不可达：宕机、DNS、证书、防火墙 | **检查集成方地址与它的应答**：`GET …/status-webhook` 看地址（只在终端里看，不要贴进工单、聊天或截图），请集成方确认接收端在跑、能从公网以 https:443 访问 |
 | `failing`，`HTTP_STATUS` 且 `last_http_status` 是 3xx | 地址变了，对方在做重定向；平台**不跟随重定向** | 向集成方要最终地址，`PUT …/status-webhook` 改成它（新地址会收到一次当前状态） |
@@ -2789,12 +2963,12 @@ AI 模块现在用的 Anthropic 密钥是多个项目共用的，供应商侧分
 
 1. **在 Console 建专用 workspace 与密钥**：Kelvin 在 Console 里为本平台建一个专用 workspace，在其中生成一把新的 API 密钥。
    只要普通 API 密钥：**不生成、不保存供应商 Admin 密钥**（本平台不接供应商的成本 API）
-2. **替换宿主机上 AI 模块读取的 secret 文件，重建 api 容器**：就是「AI 就绪检查失败」一节第 1 步那个 key 文件（属主 `10001`、
+2. **替换宿主机上 AI 模块读取的 secret 文件，重建两个接口容器**：就是「AI 就绪检查失败」一节第 1 步那个 key 文件（属主 `10001`、
    权限 `0400`，ADR-0004）。只把新密钥写进文件，**不打印内容**，用 `ls -l` 与 `sha256sum` 前 8 位确认文件已换、权限没变；secret
-   走 bind mount，换完重建 api 容器：
+   走 bind mount，换完要重建 `api` 与 `api-b`：手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA（做法见「部署中断或只剩一个接口」
+   一节「改了 `.env` 或 secret 文件之后怎么让它生效」；只重建一个的话，另一个还拿着旧密钥）。部署绿了之后：
    ```bash
    cd <部署目录>
-   docker compose up -d --force-recreate api
    curl -sS -w '\n%{http_code}\n' http://127.0.0.1:<端口>/healthz/ai
    ```
    期望 200 且 `data.status` 为 `ok`。503 `AI_PROVIDER_NOT_CONFIGURED` 按「AI 就绪检查失败」一节第 1 步排查；确认 AI 调用正常后，
@@ -2913,13 +3087,15 @@ AI 模块现在用的 Anthropic 密钥是多个项目共用的，供应商侧分
 §5（含「各导出的失败日志」）、§8「监控」、§10。**接口契约见 [api.md「客户导出」](api.md#客户导出)与其中的「xlsx 格式」小节。
 
 客户门户的四个导出（用量、钱包流水、月度汇总、会话）与管理端毛利分析导出带 `format=xlsx` 时返回 `.xlsx`。openpyxl
-生成时总是先把工作表写进 `api` 容器的 `/tmp`，那里挂的是内存文件系统（tmpfs，上限 128 MiB，计入 `api` 的
+生成时总是先把工作表写进接口容器的 `/tmp`，那里挂的是内存文件系统（tmpfs，上限 128 MiB，计入该容器的
 `mem_limit`）；成功或失败后 `write_xlsx` 都会删掉这次的临时文件。CSV、JSON 接口与 AI 模块都不写 `/tmp`。
+⚠️ 接口是 `api` 与 `api-b` 两个容器，各有自己的 `/tmp` 与日志，导出落在哪一个由 nginx 轮流决定：下面查日志、查 `/tmp` 的步骤
+**两个都要做**。
 
 ### 怎么发现
 
 ⚠️ **没有告警维度**（设计 §8：无新告警），**只在 ERROR 日志**；通常是客户或管理员反馈「导出 Excel 失败」（对外是 500
-`INTERNAL_ERROR`，固定文案）后，按请求时刻与 `request_id` 去 api 的日志里找。各导出的失败日志不同（设计 §5「各导出的失败日志」）：
+`INTERNAL_ERROR`，固定文案）后，按请求时刻与 `request_id` 去两个接口的日志里找（`docker compose logs --since 1h api api-b`）。各导出的失败日志不同（设计 §5「各导出的失败日志」）：
 
 | 导出 | ERROR 日志（消息） | 怎么认 |
 | --- | --- | --- |
@@ -2938,7 +3114,7 @@ AI 模块现在用的 Anthropic 密钥是多个项目共用的，供应商侧分
 | --- | --- |
 | 一次生成出错（openpyxl 异常、`MemoryError`、超长文本等） | 只影响那一次 xlsx 导出；同样参数的 CSV、其他接口与 AI 模块不受影响；只读，没有业务状态要修 |
 | tmpfs 写满（栈里是 `OSError: No space left on device`） | **所有** xlsx 导出都 500，直到处置完；CSV、JSON 接口与 AI 模块照常 |
-| 按下面第三步重启 `api` | 影响扩大到**整个 api 进程**：计费、门户、管理端与 AI 模块一起中断（见「恢复」） |
+| 按下面第三步重启写满的那个接口 | 影响扩大到**那个容器的整个进程**：它手上的计费、门户、管理端与 AI 请求一起中断；另一个接口照常接新请求（见「恢复」） |
 
 ### 立刻做什么
 
@@ -2947,36 +3123,41 @@ AI 模块现在用的 Anthropic 密钥是多个项目共用的，供应商侧分
    （临时文件已由 `write_xlsx` 删掉，不需要人清理）；急用时请客户先用 CSV（同一查询、同一列）。
 3. 栈里**是** `No space left on device`：照设计 §2「tmpfs 写满时怎么判断、怎么处置」三步走。正常路径写不满 128 MiB
    （单个导出的工作表 ≤ 96 MiB、大导出由租约串行），所以「满」是异常，先查证再动手：
-   1. **确认是否真的满**（只读）：
+   1. **确认是否真的满**（只读），两个接口都看：
 
       ```bash
-      docker compose exec api df -h /tmp
-      docker compose exec api ls -la --time-style=full-iso /tmp
+      for svc in api api-b; do
+          echo "== $svc"
+          docker compose exec "$svc" df -h /tmp
+          docker compose exec "$svc" ls -la --time-style=full-iso /tmp
+      done
       ```
 
-      看 `Use%`，以及是什么文件、多大、多旧。**没满就不是这个原因**，回到失败日志的栈。
-   2. **不重启的处置**：残留的是 `openpyxl.` 开头、修改时间早于 10 分钟的文件时，只删它们：
+      看 `Use%`，以及是什么文件、多大、多旧。**两个都没满就不是这个原因**，回到失败日志的栈。
+   2. **不重启的处置**：在满的那个（或两个）里，残留的是 `openpyxl.` 开头、修改时间早于 10 分钟的文件时，只删它们：
 
       ```bash
-      docker compose exec api find /tmp -maxdepth 1 -name 'openpyxl.*' -mmin +10 -delete
-      docker compose exec api df -h /tmp
+      docker compose exec <api 或 api-b> find /tmp -maxdepth 1 -name 'openpyxl.*' -mmin +10 -delete
+      docker compose exec <api 或 api-b> df -h /tmp
       ```
 
       10 分钟远长于任何一次生成加发送，不会删到正在写的文件；这一步不影响任何请求。删后已不满，就到「恢复」第 1 条。
-   3. **第二步之后仍满**（占满的不是 openpyxl 的文件）**才重启 `api`**，做法与影响面见「恢复」第 2 条。
+   3. **第二步之后仍满**（占满的不是 openpyxl 的文件）**才重启满的那个接口**，做法与影响面见「恢复」第 2 条。
 
 ### 恢复
 
 1. 请客户（或管理员自己）**重新导出**；处置期间急用的先用 CSV。
-2. 需要重启 `api` 时：`docker compose restart api`。影响面（以代码为准）：
+2. 需要重启时：只重启 `/tmp` 满的那一个，`docker compose restart <api 或 api-b>`。先读 `/nginx-target`（见「部署中断或只剩一个接口」）：
+   回答是 `both` 时新请求由另一个接；回答正好是要重启的那一个时，它是唯一在接的，重启就是 AI 中断，改按那一节先恢复两个都接。
+   两个都满时一次只重启一个，等它 `healthy` 再重启另一个。影响面（以代码为准）：
    - uvicorn 优雅排空最长 85 秒（`Dockerfile` 的 `--timeout-graceful-shutdown 85`）、容器宽限 100 秒
-     （`docker-compose.yml` 的 `stop_grace_period: 100s`），**期间新请求失败**，进行中的 AI 调用在排空窗口内尽量完成；
-     计费、门户、管理端与 AI 模块在同一进程，**一起中断**
+     （`docker-compose.yml` 的 `stop_grace_period: 100s`），**期间这个容器不接新请求**（nginx 连不上就换另一个），进行中的 AI 调用在排空窗口内尽量完成；
+     计费、门户、管理端与 AI 模块在同一进程，这个容器手上的**一起中断**
    - 停机时 AI 模块内存里的暂存缓冲（`HeldBuffer`）做最后一次落库，**限时 5 秒**（`app/main.py` 的停机钩子）；落不完的条目
      只留日志 —— 按本文件「AI 模块用量 outbox」一节的「积压与从日志补录」，从消息为 `AI usage not persisted` 的日志行用
      `python -m app.cli ai-usage-held import --from-log-line '<完整 JSON 行>' --reason '<事故编号>'` 补录
    - **时机选低峰**；不紧急时（只影响 xlsx 导出，CSV 可替代）先告诉客户改用 CSV，等低峰再重启
-   - 重启后 tmpfs 清空，再 `docker compose exec api df -h /tmp` 复核，然后请客户重新导出
+   - 重启后 tmpfs 清空，再 `docker compose exec <api 或 api-b> df -h /tmp` 复核，然后请客户重新导出
 
 **客户问「Excel 里金额求和为 0」**：这不是故障。金额（以及 `quantity`、比率）是**文本单元格**，字符与 CSV、JSON 接口逐字相同，
 为的是不让 Excel 的双精度丢掉 8 位小数的精度，所以 Excel 标「以文本形式存储的数字」、直接 `SUM` 得 0。答复客户：求和写法见
@@ -3349,7 +3530,7 @@ Beat 条目 `retention-purge`（`app/core/celery_app.py:234-238`）每天 20:17 
 
 合并即部署，七项缺省 `off`，部署后什么都不发生（设计 #833 §8、设计 #862 §8）。之后由管理员在 VPS 上按顺序做，**每一步做完、看过结果再做下一步**。
 R1 三项已按这些步骤上线的，R2、R5 的四项照同样的步骤再走一遍，只改那四行。**四个新开关的转发已在 `docker-compose.yml:111-116`**
-（`x-backend.environment`，缺省 `off`），不用再改 compose；改 `.env` 后照第 2 步重建 worker 与 beat 才生效。
+（`x-backend.environment`，缺省 `off`），不用再改 compose；改 `.env` 后照第 2 步手动触发 Deploy 重建后端容器才生效。
 
 1. **改为 `count`**：在部署目录的 `.env` 里加（或改）对应的行：
 
@@ -3365,14 +3546,9 @@ R1 三项已按这些步骤上线的，R2、R5 的四项照同样的步骤再走
    ```
 
 2. **重建后端容器**，只改 `.env` 不生效（理由见下面「配置项」一节「改完怎么生效」；compose 的转发在 `docker-compose.yml:105-116`）：
-
-   ```bash
-   cd <部署目录>
-   docker compose up -d     # 只重建配置变了的服务：api / celery-worker / celery-beat
-   ```
-
-   这条命令照 [deployment.md](deployment.md) §9.7 的写法，只在这台主机部署过时成立。七项开关都在 `x-backend` 里，api 也会一起重建
-   （api 不跑清理）。
+   手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA，做法见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」。
+   不再手工 `docker compose up -d`：它会同时重建两个接口，AI 中断。七项开关都在 `x-backend` 里，两个接口也会逐个换上同一份配置
+   （接口不跑清理）。
 
 3. **等一轮**（下一个 20:17 UTC 之后），看 worker 日志里每项一行 `retention_purge_item`：
 
@@ -3390,12 +3566,12 @@ R1 三项已按这些步骤上线的，R2、R5 的四项照同样的步骤再走
      `count` 与 `delete` 走同样的条件）；
    - 每个不是 `off` 的项都有一行、没有 `retention_purge_failed`。少了某一项的行，按「怎么发现」里「某项开了却一轮没有 `retention_purge_item`」查。
 
-4. **改为 `delete`**：`.env` 里把核对过的项改为 `delete`，再 `docker compose up -d`。可以逐项改：没核对的那项留在 `count`。
+4. **改为 `delete`**：`.env` 里把核对过的项改为 `delete`，再照第 2 步手动触发 Deploy。可以逐项改：没核对的那项留在 `count`。
    钱包核对的发现与运行两项一起切换（同一轮里发现先删、运行后删，见 [deployment.md「数据留存清理配置」](deployment.md#数据留存清理配置设计闸门-833-v7aih-task-264)）。
 5. **再等一轮**，确认每项一行 `retention_purge_item`、`mode` 为 `delete`；`rows` 是本轮实际删除的行数。再用下面「怎么发现」的
    审计查询核对：当天各项审计的 `deleted` 之和等于日志里的 `rows`。
 
-**回滚**：把对应项改回 `off`（或 `count`），`docker compose up -d`。已经删掉的行无法恢复（备份里有，按 K15 / K16 到期），这是政策本身的效果。
+**回滚**：把对应项改回 `off`（或 `count`），照第 2 步手动触发 Deploy。已经删掉的行无法恢复（备份里有，按 K15 / K16 到期），这是政策本身的效果。
 
 ### 怎么发现
 
@@ -3424,7 +3600,7 @@ celery-worker 的日志与审计里（日志每行一个 JSON，事件名在 `me
    docker compose exec -T celery-beat env | grep '^BILLING_RETENTION_'
    ```
 
-   - 这一项的键根本不在输出里，或值仍是 `off`：`.env` 改了却没重建容器（照「上线步骤」第 2 步 `docker compose up -d`），或者 `.env` 里的键名拼错了——
+   - 这一项的键根本不在输出里，或值仍是 `off`：`.env` 改了却没重建容器（照「上线步骤」第 2 步手动触发 Deploy），或者 `.env` 里的键名拼错了——
      `Settings` 忽略认不出的环境变量（`extra="ignore"`），拼错的键不会报错，只是不生效；键名以开头的表与 `docker-compose.yml:105-116` 为准。
    - 值写错（不是 `off` / `count` / `delete`）不会走到这里：启动时配置校验失败，worker 与 beat 起不来。
 3. **Beat 有没有派发**：一项都没有日志时，按「celery-beat 停止调度」排查。
@@ -3488,7 +3664,7 @@ SQL
    先看数据库本身：
    - `mysql` 不健康、`readyz` 同时报 P1：按「MySQL 不可用」处理；清理不用单独做什么，下一轮自动重做。
    - 数据库正常、只是偶发一次：多半是锁等待超时或死锁，撞上了上面「影响什么」里的两条业务路径。不用处理，下一轮按同样的条件重做。
-   - 连续几天同一项都失败：用上面的审计查询确认从哪天起没有新审计；把那一项改回 `count`（`docker compose up -d`）止住重复失败，
+   - 连续几天同一项都失败：用上面的审计查询确认从哪天起没有新审计；把那一项改回 `count`（照「上线步骤」第 2 步手动触发 Deploy）止住重复失败，
      开缺陷任务，附 `item`、`error_type` 与日期。⚠️ 不把日志里别的字段或行内容贴进工单。
    - 删除被外键或触发器拒绝：设计 #833 §5 与设计 #862 §5 判定不应发生——七张表都没有触发器；唯一的入向外键是发现指向运行的
      `fk_wallet_reconciliation_findings_run`（`RESTRICT`），而运行一项的条件要求没有发现指向它。真出现了是缺陷，同上开任务，不要换写法重试。
@@ -3497,7 +3673,7 @@ SQL
 4. **INFO `retention_purge_already_running` 每天都出现**：确认 `docker compose ps celery-beat` 只有一个、`celery-worker` 只有一组；
    两个 beat 的处置见「celery-beat 停止调度」「Celery 队列积压」。
 5. **`rows` 每天都等于每轮上限**：积压比每轮上限多，下一轮会继续删；只有在积压长期不降时，才考虑调大
-   `BILLING_RETENTION_MAX_ROWS_PER_ITEM`（1000–1000000，`app/core/config.py:495`），调完 `docker compose up -d`。
+   `BILLING_RETENTION_MAX_ROWS_PER_ITEM`（1000–1000000，`app/core/config.py:495`），调完照「上线步骤」第 2 步手动触发 Deploy。
 6. **一天一行日志都没有、而开关不是全 `off`**：按「celery-beat 停止调度」排查。漏跑一天不用补，下一轮按同样条件继续（INV-14）。
 7. **只是某一项开了却没有日志**：按「怎么发现」里「某项开了却一轮没有 `retention_purge_item`」查，多半是改了 `.env` 没重建容器或键名拼错。
 
@@ -3831,7 +4007,7 @@ SQL
 1. 先备份 `.env`，再把 `BILLING_MYSQL_RUNTIME_USER` 换成一个新名字（例如带年月后缀），`BILLING_MYSQL_RUNTIME_PASSWORD` 换成新口令
    （只允许字母数字、至少 24 位）。口令不一致时口令可以沿用 `.env` 里已有的那个，只换名字。用编辑器改，不 echo、不贴出来
 2. 照手工部署当前生产 SHA 的做法重跑 `deploy.sh`：GitHub Actions 的 Deploy（`workflow_dispatch`），`ref` 填 `.last-good-deploy` 里的 SHA
-   （[deployment.md](deployment.md) §9.5）。`db-runtime-account` 建出新账号并核对，常驻服务换成新账号；切换前旧容器继续用旧账号，旧账号一直有效，没有断连窗口
+   （[deployment.md](deployment.md) §9.5；与线上容器的标签不一致时先停下，见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」）。`db-runtime-account` 建出新账号并核对，常驻服务换成新账号；切换前旧容器继续用旧账号，旧账号一直有效，没有断连窗口
 3. 部署健康后，用只读核对里的 `SELECT user, COUNT(*) FROM information_schema.processlist GROUP BY user` 确认旧账号已没有连接，再由 root 删掉旧账号：
 
    ```bash
@@ -3842,8 +4018,15 @@ SQL
    ```
 
 **应急退回**（新版本因运行账号权限而出问题、来不及等回退 PR 时；临时手段）：先备份 `.env`，把 `BILLING_MYSQL_RUNTIME_USER` /
-`BILLING_MYSQL_RUNTIME_PASSWORD` 临时改成迁移账号（`BILLING_MYSQL_USER` / `BILLING_MYSQL_PASSWORD`）的值，再 `docker compose up -d`，
-常驻服务立刻退回旧的单账号行为。⚠️ 之后的每一次部署都会停在 `deploy.sh` 的「运行账号名等于迁移账号名」检查（早于建号核对与迁移），
+`BILLING_MYSQL_RUNTIME_PASSWORD` 临时改成迁移账号（`BILLING_MYSQL_USER` / `BILLING_MYSQL_PASSWORD`）的值，再**按服务名逐个手动换**
+常驻服务，换完它们就退回旧的单账号行为。这是「改了 `.env` 就手动触发 Deploy」的唯一例外：`deploy.sh` 会因为两个账号相同而拒绝部署。
+也不要不带服务名 `docker compose up -d`：它会同时重建两个接口，AI 中断。步骤见「部署中断或只剩一个接口」一节「按服务名逐个手动换」，概括是：
+
+1. 先读 `/nginx-target`；不是 `both` 时先换**没在接流量**的那个，是 `both` 时先换 `api-b`：`docker compose up -d --no-build --no-deps <它>`，等它健康
+2. 之前不是 `both` 的：删掉 `deploy/nginx/runtime/api-target.inc`，`nginx -t` 通过后 reload，读到 `both` 再往下
+3. 换另一个接口，等它健康；最后 `docker compose up -d --no-build --no-deps celery-worker celery-beat`
+
+⚠️ 之后的每一次部署都会停在 `deploy.sh` 的「运行账号名等于迁移账号名」检查（早于建号核对与迁移），
 直到回退 AIH-TASK-272 的 PR，或者修好问题、把这两个键改回运行账号的值再部署。
 
 ### 恢复
@@ -3950,14 +4133,12 @@ BILLING_CREDENTIAL_ROTATION_OVERLAP_SECONDS=3600
 2. 进程里配置只解析一次：`get_settings()` 带 `lru_cache`，`create_app` 启动时把它放进 `app.state.settings`，
    轮换接口读的就是这一份。运行中的进程不会重读 `.env` 或环境变量
 
-所以改完 `.env` 之后：
+所以改完 `.env` 之后：手动触发 Deploy、`ref` 填 `.last-good-deploy` 里的 SHA（与线上容器的标签不一致时先停下查上一次 Deploy），
+做法与理由见「部署中断或只剩一个接口」一节「改了 `.env` 或 secret 文件之后怎么让它生效」。部署会逐个重建 `api` 与 `api-b`，
+再重建 celery-worker 与 celery-beat，AI 不中断。
 
-```bash
-docker compose up -d     # 只重建配置变了的服务：这里是 api / celery-worker / celery-beat
-```
-
-⚠️ 这条命令只在**这台主机部署过**时成立：部署成功后两个镜像钉在 `.env` 里（[deployment.md](deployment.md) §9.7）。
-灾难恢复的新主机上还没有那两行，不要在那里手工 `up -d`（理由见上面「整台 VPS 没了」第 9 步）。
+⚠️ **不要再手工 `docker compose up -d`**：不带服务名时它会同时重建两个接口，AI 在两个都起来之前全断。也不要直接在主机上跑
+`deploy/deploy.sh`：少了镜像仓库的环境变量就成了演练模式。
 
 **确认生效**（只读，不需要真的轮换一次）：
 
@@ -3966,8 +4147,9 @@ docker compose exec api python -c \
   'from app.core.config import get_settings; print(get_settings().credential_rotation_overlap_seconds)'
 ```
 
-打印的是新值才算生效。⚠️ 这条命令起的是一个**新的** Python 进程，它证明的是「容器环境里的值对了」；
-API 进程本身是随容器重建的，所以两者一致 —— 前提是你用的是 `up -d` 重建，而不是 `restart`。
+打印的是新值才算生效；`api-b` 同样核对一次（把命令里的 `api` 换成 `api-b`）。⚠️ 这条命令起的是一个**新的** Python 进程，
+它证明的是「容器环境里的值对了」；API 进程本身是随容器重建的，所以两者一致 —— 前提是容器被重建过（手动触发的 Deploy 会重建），
+而不是 `restart`。
 
 #### 对已轮换凭据的影响
 
