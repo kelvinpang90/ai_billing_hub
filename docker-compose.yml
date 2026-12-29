@@ -262,6 +262,12 @@ services:
       - billing_smtp_password
       - billing_monitor_token
       - billing_anthropic_key
+    # 两个接口容器将来共用的名字（设计闸门 #916）。nginx 现在仍按服务名 api 转发；先让这个名字
+    # 能解析，nginx 配置换成它之后，nginx 什么时候重启都不会找不到上游。
+    networks:
+      default:
+        aliases:
+          - billing_api
     stop_grace_period: 100s
     healthcheck:
       # ⚠️ 探的必须是 /healthz，**绝不能是 /readyz**。/readyz 在数据库不可用时

@@ -1699,6 +1699,11 @@ compose 为了按新定义重建网络，**先停掉它要起的那个容器**�
 连带回滚落脚点）→ 重试 `up -d mysql`。别的失败照样失败，不在真正的原因上面盖噪声。
 迁移仍然排在应用容器之前，顺序没变。
 
+**升级生产的 compose 之前先改 CI**：compose 遇到网络定义改动时怎么反应，各版本不同（设计闸门 #916 §2.5），
+`tests/backend/test_deploy_network.py` 用真实 compose 验证部署脚本的判断与换法。CI 装的是与生产相同的版本，
+版本号与校验和只写在 `.github/workflows/ci.yml` 的「Install the Docker Compose version production runs」一步。
+生产要升级 compose 时，先把那两个值改成新版本、开 PR 让测试重跑一遍，通过后再升级生产；没通过就先别升级。
+
 **这次真正值钱的地方**：这是新上线的巡检**第一次逮到真事故** ——
 00:25 报出 `P1 mysql is not running` 与 `P1 readyz is not answering 2xx`
 （都先复核 45 秒才发），Telegram 收到两条 DOWN。在这之前，这种「应用还在跑、
@@ -1811,12 +1816,14 @@ ERROR: the host deploy lock was not free within 300s; nothing has been changed (
 3. ⚠️ **不要手工删锁文件**：锁是内核挂在打开的文件上的，删掉文件不会让持锁方放手，只会让之后的部署锁在一个新文件上，
    和它并行跑 —— 正是这把锁要防的情况。持锁方确实卡死了，就按它自己项目的处置办法结束那个部署进程，锁随之释放
 
-⚠️ **workflow 超时**：build job 12 分钟、deploy job 17 分钟（合计不超过 30 分钟）。deploy job 的 17 分钟按最坏情况算：
-等锁 5 分钟 + 本项目等库、迁移、等健康、冒烟、回滚后再等健康约 10 分钟。job 超时会在部署进行到一半时切断 SSH，
-所以不能比这更短。
+⚠️ **workflow 超时**：build job 8 分钟、deploy job 22 分钟（合计不超过 30 分钟，设计闸门 #916）。deploy job 的 22 分钟含
+等锁 5 分钟，其余是本项目起库、迁移、换接口、冒烟与失败后的回滚。job 超时会在部署进行到一半时切断 SSH，所以不能比这更短。
 
 SSH 步骤（`appleboy/ssh-action`）另有自己的 `command_timeout`，默认 10 分钟，会比 job 超时先到，
-所以显式设为 16 分钟，落在 job 的 17 分钟之内（Kelvin 2026-11-14 批准）。两处要一起改：只放宽 job 超时没有用。
+所以显式设为 21 分钟，落在 job 的 22 分钟之内。两处要一起改：只放宽 job 超时没有用。
+
+手动触发时 workflow 还会传 `BILLING_ALLOW_OUTAGE=1`，表示同意这次部署中断 AI；合并触发时是空的。
+现在的 `deploy.sh` 不读它，部署不中断接入（AIH-TASK-292）之后才起作用。
 
 ## 10. 七件事的决定（Kelvin，2026-09-13）
 
