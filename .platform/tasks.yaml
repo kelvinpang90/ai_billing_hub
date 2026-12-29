@@ -16413,7 +16413,7 @@ tasks:
     title: 迁移规则：等锁最多三秒，关键表只许在线改表，删除类迁移必须声明前提
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） §2.6 的写法规则：让迁移不会锁住 AI 请求路径，并让删除旧结构的迁移写明从哪个提交起不再使用它。只加规则与测试，没有新迁移。
-    status: ready
+    status: done
     depends_on: []
     acceptance_criteria:
       - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §2.6 里「等锁上限」「AI 请求路径用到的表」「SAFE_AFTER 声明」三条，与 §7「删除迁移必须声明」「迁移锁」「迁移写法」三行；部署时的兼容检查由 AIH-TASK-287 做；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
