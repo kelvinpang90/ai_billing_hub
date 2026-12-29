@@ -6,7 +6,8 @@
 # ⚠️ 本文件**只定义函数**，被 source 时什么都不做；不调用 exit，失败时打印原因并返回非零。
 # 沿用 deploy.sh 的 `$COMPOSE` 与 `log`（调用方先定义 log），并且要求调用方先 source 同目录的
 # edge.sh：切流量、等旧工作进程、核对别名与取消固定一律调用它的 edge_set_target、
-# edge_current_target、edge_wait_old_workers、edge_check_alias、edge_unpin。容器状态、镜像 ID 与
+# edge_current_target、edge_wait_old_workers、edge_check_alias、edge_unpin；重建前与取消固定前要分清
+# 「读不到」与「两个都接」，所以那两处经 edge.sh 的 _edge_read_target 读指向。容器状态、镜像 ID 与
 # 别名经 `docker ps`、`docker inspect`、`docker image inspect` 只读地查，按 compose 的项目与服务
 # 标签找（同 edge.sh、infra.sh），不算 compose run 的一次性容器。
 #
@@ -51,7 +52,8 @@
 #   rollout_recreate <api|api-b|both> [outage]
 #       脚本里唯一会重建接口的函数（§4「只有一个函数能重建接口容器」）。
 #       api 或 api-b：它在运行（running、paused）时，nginx 的 /nginx-target 必须回答另一个，否则拒绝；
-#       没在运行的不受这条限制。然后 edge_wait_old_workers（§2.3 第 2 步），再
+#       读不到回答就是指向不明。没在运行的不受这条限制。然后 edge_wait_old_workers（§2.3 第 2 步：
+#       等到旧工作进程都退出，或到上限记警告）；它返回非零就不重建。再
 #       `up -d --no-build --no-deps --force-recreate <它>`。
 #       both：两个一起 `up -d --no-build --no-deps --force-recreate api api-b`，不等旧工作进程（没有流量
 #       可保护）。两个都没在运行才执行；第二个参数是 outage 时，再放开给 §4 的第一个例外：只要两个都
@@ -60,7 +62,10 @@
 #       通过的记进 ROLLOUT_PASSED。
 #       返回 0  都等到健康且通过直接检查
 #       返回 1  执行了 up，但 up 失败或有没通过的（ROLLOUT_PASSED 写明通过的）
-#       返回 2  拒绝执行，没有执行 up：参数不对、查不了容器、流量没确认指向另一个、例外条件不成立
+#       返回 2  指向不明，没有执行 up：它在运行而 nginx 的指向读不到，或 edge_wait_old_workers 返回 2；
+#               调用方停手，不再动任何接口
+#       返回 3  拒绝执行，没有执行 up：参数不对、查不了容器、nginx 回答的不是另一个、例外条件不成立、
+#               edge_wait_old_workers 返回 2 以外的非零
 #
 #   rollout_apis <deploy|rollback> <from_down 0|1> [serving]
 #       换两个接口（§2.4 第 6 步）与回滚（§5）共用的入口。目标镜像经 BILLING_IMAGE 传给 compose。
@@ -78,7 +83,8 @@
 #         两个一起强制重建（§4 第一个例外），之后只有一个通过就固定指向它，都没通过就不固定，都返回 1；
 #         其余先固定指向重新选出的那个（两个都不可用时由勉强的那个接，§4 第二个例外），再按部署的
 #         步骤换。
-#       任何时候 edge 返回指向不明（2）都立即停手，不再动任何接口。
+#       任何时候 edge 返回指向不明（2），或重建前、取消固定前读不到 nginx 的指向（rollout_recreate
+#       返回 2），都立即停手，不再动任何接口。
 #       返回 0  两个接口都通过（回滚时都是回滚版本）且两个都接
 #       返回 1  失败：部署时调用方进入回滚；回滚时回滚没做完或没有回滚版本。流量留在通过过检查的那个
 #               （两个都没通过时不固定）
@@ -298,31 +304,43 @@ rollout_choose() {
     printf '%s\n' "$serving"
 }
 
+# 输出 nginx 现在实际指向谁（both、api、api-b）。读不到就是指向不明：什么都不输出，返回 2。
+# ⚠️ 不用 edge_current_target：它把读不到当成 both，这里要分开。
+_rollout_target() {
+    local answer
+    if answer="$(_edge_read_target)"; then
+        printf '%s\n' "$answer"
+        return 0
+    fi
+    log "ERROR: rollout: could not read where nginx sends traffic; the traffic target of nginx is unknown" >&2
+    return 2
+}
+
 rollout_recreate() {
     local which="${1:-}" outage="${2:-}" compose project services service info id status health
     local old="" running="" other current state timeout interval deadline pending left fresh
-    local passed="" failed=""
+    local passed="" failed="" rc=0
     ROLLOUT_PASSED=""
     case "$which" in
         api|api-b) services="$which" ;;
         both) services="api api-b" ;;
         *)
             log "recreate: unknown api '$which' (want api, api-b or both); nothing has been recreated"
-            return 2
+            return 3
             ;;
     esac
     if [ -n "$outage" ] && { [ "$which" != "both" ] || [ "$outage" != "outage" ]; }; then
         log "recreate: '$outage' is only allowed as 'outage' together with both; nothing has been recreated"
-        return 2
+        return 3
     fi
     if ! project="$(_rollout_project)"; then
         log "recreate: could not read the compose project name; nothing has been recreated"
-        return 2
+        return 3
     fi
     for service in $services; do
         if ! info="$(_rollout_container "$project" "$service")"; then
             log "recreate: could not inspect $service; nothing has been recreated"
-            return 2
+            return 3
         fi
         read -r id status _ <<< "$info"
         old+=" $service=$id"
@@ -335,27 +353,38 @@ rollout_recreate() {
     if [ "$which" != "both" ]; then
         other="$(_rollout_other "$which")"
         if [ -n "$running" ]; then
-            current="$(edge_current_target)"
+            current="$(_rollout_target)" || rc=$?
+            if [ "$rc" != "0" ]; then
+                log "ERROR: recreate: not recreating $which: it is running and the traffic target of nginx is unknown"
+                return 2
+            fi
             if [ "$current" != "$other" ]; then
                 log "ERROR: recreate: refusing to recreate $which: it is running and nginx sends traffic to $current, not only to $other"
-                return 2
+                return 3
             fi
             log "recreate: nginx sends traffic only to $other, so $which can be recreated"
         fi
-        edge_wait_old_workers
+        edge_wait_old_workers || rc=$?
+        if [ "$rc" != "0" ]; then
+            log "ERROR: recreate: waiting for the old nginx workers failed ($rc); not recreating $which"
+            if [ "$rc" = "2" ]; then
+                return 2
+            fi
+            return 3
+        fi
     elif [ -n "$running" ]; then
         if [ "$outage" != "outage" ]; then
             log "ERROR: recreate: refusing to recreate api and api-b together: $running is running"
-            return 2
+            return 3
         fi
         for service in api api-b; do
             if ! state="$(rollout_state "$service")"; then
                 log "ERROR: recreate: could not tell whether $service is usable; nothing has been recreated"
-                return 2
+                return 3
             fi
             if [ "$state" = "usable" ]; then
                 log "ERROR: recreate: refusing to recreate api and api-b together: $service is usable"
-                return 2
+                return 3
             fi
         done
         log "WARNING: recreate: recreating api and api-b together although $running is running:" \
@@ -447,7 +476,11 @@ _rollout_current() {
 # 两个都通过之后：核对别名，让两个都接。
 _rollout_both_serve() {
     local current rc=0
-    current="$(edge_current_target)"
+    current="$(_rollout_target)" || rc=$?
+    if [ "$rc" != "0" ]; then
+        log "rollout: the traffic target of nginx is unknown; stopping"
+        return 2
+    fi
     if [ "$current" = "both" ]; then
         if edge_check_alias; then
             log "rollout: api and api-b both passed and both serve"
@@ -476,10 +509,13 @@ _rollout_both_serve() {
 _rollout_together() {
     local mode="$1" outage="$2" rc=0 passed
     rollout_recreate both "$outage" || rc=$?
-    if [ "$rc" = "2" ]; then
-        log "$mode: api and api-b were not recreated"
-        return 1
-    fi
+    case "$rc" in
+        2) return 2 ;;
+        3)
+            log "$mode: api and api-b were not recreated"
+            return 1
+            ;;
+    esac
     passed="$ROLLOUT_PASSED"
     case "$passed" in
         "api api-b")
@@ -514,10 +550,14 @@ _rollout_swap() {
         :
     else
         rollout_recreate "$other" || rc=$?
-        if [ "$rc" != "0" ]; then
-            log "$mode: $other failed or was not recreated; traffic stays on $serving"
-            return 1
-        fi
+        case "$rc" in
+            0) ;;
+            2) return 2 ;;
+            *)
+                log "$mode: $other failed or was not recreated; traffic stays on $serving"
+                return 1
+                ;;
+        esac
     fi
 
     if [ "$mode" = "rollback" ] && _rollout_current "$serving" "$want"; then
@@ -543,10 +583,14 @@ _rollout_swap() {
         esac
         rc=0
         rollout_recreate "$serving" || rc=$?
-        if [ "$rc" != "0" ]; then
-            log "$mode: $serving failed or was not recreated; traffic stays on $other"
-            return 1
-        fi
+        case "$rc" in
+            0) ;;
+            2) return 2 ;;
+            *)
+                log "$mode: $serving failed or was not recreated; traffic stays on $other"
+                return 1
+                ;;
+        esac
         pinned="$other"
     else
         pinned="$serving"

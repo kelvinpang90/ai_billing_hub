@@ -549,7 +549,20 @@ def run_env(extra: dict[str, str] | None) -> dict[str, str]:
     return env
 
 
-def run(tmp_path: Path, stack: Stack, *commands: str, env: dict[str, str] | None = None) -> Outcome:
+BOTH_REBUILT_WHILE_RUNNING = ("api live=both", "api-b live=both")
+
+
+def run(
+    tmp_path: Path,
+    stack: Stack,
+    *commands: str,
+    env: dict[str, str] | None = None,
+    violations: tuple[str, ...] = (),
+) -> Outcome:
+    """执行脚本并断言重建正在接流量的接口的只有 violations 这些。
+
+    除 §4 的第一个例外（两个都不可用时一起强制重建）外，一律为空。
+    """
     state = setup(tmp_path, stack)
     write(state / "steps.sh", lines(commands))
     runner = write(state / "run.sh", RUNNER)
@@ -563,7 +576,9 @@ def run(tmp_path: Path, stack: Stack, *commands: str, env: dict[str, str] | None
     assert done.returncode == 0 and "FINISHED" in done.stdout, output
     assert "unexpected" not in done.stderr, done.stderr
     calls = (state / "calls").read_text(encoding="utf-8").splitlines()
-    return Outcome(output, calls, state)
+    out = Outcome(output, calls, state)
+    assert out.violations() == list(violations), output
+    return out
 
 
 def assert_both_serve(out: Outcome, image: str) -> None:
@@ -764,27 +779,27 @@ def test_choosing_who_serves(tmp_path: Path, stack: Stack, serving: str) -> None
 @pytest.mark.parametrize(
     ("stack", "command", "rc"),
     [
-        (Stack(live="both"), "rollout_recreate api", 2),
-        (Stack(live="api", disk=pinned("api")), "rollout_recreate api", 2),
+        (Stack(live="both"), "rollout_recreate api", 3),
+        (Stack(live="api", disk=pinned("api")), "rollout_recreate api", 3),
         (Stack(live=None), "rollout_recreate api-b", 2),
-        (Stack(api=PAUSED, live="api"), "rollout_recreate api", 2),
+        (Stack(api=PAUSED, live="api"), "rollout_recreate api", 3),
         (Stack(live="api-b", disk=pinned("api-b")), "rollout_recreate api", 0),
         (Stack(api=EXITED, live="both"), "rollout_recreate api", 0),
         (Stack(api_b=None, live="both"), "rollout_recreate api-b", 0),
         (Stack(api=RESTARTING, live="both"), "rollout_recreate api", 0),
-        (Stack(api=EXITED, live="both"), "rollout_recreate both", 2),
+        (Stack(api=EXITED, live="both"), "rollout_recreate both", 3),
         (Stack(api=EXITED, api_b=RESTARTING), "rollout_recreate both", 0),
-        (Stack(api=NO_AI, api_b=UNHEALTHY), "rollout_recreate both", 2),
+        (Stack(api=NO_AI, api_b=UNHEALTHY), "rollout_recreate both", 3),
         (Stack(api=NO_AI, api_b=UNHEALTHY), "rollout_recreate both outage", 0),
-        (Stack(api=NO_AI, api_b=usable()), "rollout_recreate both outage", 2),
-        (Stack(api=EXITED, live="both"), "rollout_recreate api outage", 2),
-        (Stack(), "rollout_recreate billing_nginx", 2),
-        (Stack(), "rollout_recreate", 2),
+        (Stack(api=NO_AI, api_b=usable()), "rollout_recreate both outage", 3),
+        (Stack(api=EXITED, live="both"), "rollout_recreate api outage", 3),
+        (Stack(), "rollout_recreate billing_nginx", 3),
+        (Stack(), "rollout_recreate", 3),
     ],
     ids=[
         "serving-both",
         "serving-alone",
-        "old-config-counts-as-both",
+        "old-config-is-unknown",
         "paused-still-serves",
         "pinned-to-the-other",
         "stopped",
@@ -801,19 +816,69 @@ def test_choosing_who_serves(tmp_path: Path, stack: Stack, serving: str) -> None
     ],
 )
 def test_the_recreate_guard(tmp_path: Path, stack: Stack, command: str, rc: int) -> None:
-    out = run(tmp_path, stack, f'rc=0; {command} || rc=$?; echo "RC=$rc P=$ROLLOUT_PASSED"')
+    # §4 第一个例外：两个都不可用，虽然在跑也一起重建。
+    exception = command.endswith("both outage") and rc == 0
+    out = run(
+        tmp_path,
+        stack,
+        f'rc=0; {command} || rc=$?; echo "RC=$rc P=$ROLLOUT_PASSED"',
+        violations=BOTH_REBUILT_WHILE_RUNNING if exception else (),
+    )
     assert out.rc == rc, out.stdout
-    if rc == 2:
+    if rc in (2, 3):
         assert out.ups() == []
         assert "P=\n" in out.stdout
     else:
         assert len(out.ups()) == 1
         assert "P=api" in out.stdout
-    if command.endswith("both outage") and rc == 0:
-        # §4 第一个例外：两个都不可用，虽然在跑也一起重建。
-        assert out.violations() == ["api live=both", "api-b live=both"]
-    else:
-        assert out.violations() == []
+    if rc == 2:
+        assert "the traffic target of nginx is unknown" in out.stdout
+
+
+def test_an_unknown_target_in_the_recreate_guard_stops_the_deploy(tmp_path: Path) -> None:
+    """重建 api-b 前读 nginx 的指向时读不到：指向不明，rollout_apis 返回 2，没有 up。"""
+    out = run(tmp_path, Stack(), *DEPLOY[:-1], "rm -f live", DEPLOY[-1])
+    assert "STEP5=0\n" in out.stdout
+    assert out.rc == 2, out.stdout
+    assert out.ups() == []
+    assert "not recreating api-b: it is running and the traffic target of nginx is unknown" in (
+        out.stdout
+    )
+
+
+def test_an_unknown_target_before_recreating_the_second_stops_the_deploy(tmp_path: Path) -> None:
+    """api-b 换好、切过去之后，重建 api 前 nginx 停了、读不到指向：返回 2，api 不重建。"""
+    stop_nginx = (
+        'awk \'$2 == "billing_nginx" { $3 = "exited" } { print }\' containers > c.new'
+        " && mv c.new containers"
+    )
+    edge_set_target = 'eval "orig_$(declare -f edge_set_target)"'
+    hook = (
+        'edge_set_target() { local rc=0; orig_edge_set_target "$@" || rc=$?; '
+        f'[ "$1" = api-b ] && {{ {stop_nginx}; }}; return "$rc"; }}'
+    )
+    out = run(tmp_path, Stack(), *DEPLOY[:-1], edge_set_target, hook, DEPLOY[-1])
+    assert out.rc == 2, out.stdout
+    assert out.ups() == ["api-b"]
+    assert "not recreating api: it is running and the traffic target of nginx is unknown" in (
+        out.stdout
+    )
+
+
+@pytest.mark.parametrize(("wait_rc", "rc"), [(2, 2), (1, 3)])
+def test_a_failed_wait_for_the_old_workers_recreates_nothing(
+    tmp_path: Path, wait_rc: int, rc: int
+) -> None:
+    """§2.3 第 2 步没等完（edge_wait_old_workers 非零）就不执行 up。"""
+    out = run(
+        tmp_path,
+        Stack(live="api", disk=pinned("api")),
+        f"edge_wait_old_workers() {{ return {wait_rc}; }}",
+        'rc=0; rollout_recreate api-b || rc=$?; echo "RC=$rc P=$ROLLOUT_PASSED"',
+    )
+    assert out.rc == rc, out.stdout
+    assert out.ups() == []
+    assert "waiting for the old nginx workers failed" in out.stdout
 
 
 def test_recreating_waits_for_the_old_workers_then_health_then_checks(tmp_path: Path) -> None:
@@ -1219,6 +1284,26 @@ def test_rolling_back_with_neither_usable_keeps_the_degraded_one(tmp_path: Path)
     assert_both_serve(out, OLD_ID)
 
 
+def test_rolling_back_with_both_degraded_keeps_the_one_nginx_sends_to(tmp_path: Path) -> None:
+    """回滚时两个都勉强：相同时选 nginx 现在指向的那个接，先换另一个。"""
+    out = run(
+        tmp_path,
+        Stack(
+            api=Api(image=NEW_ID, ai=False),
+            api_b=Api(status="paused", image=NEW_ID),
+            live="api-b",
+            disk=pinned("api-b"),
+        ),
+        f"export BILLING_IMAGE={OLD}",
+        'rc=0; rollout_apis rollback 0 || rc=$?; echo "RC=$rc"',
+    )
+    assert out.rc == 0, out.stdout
+    assert "the degraded api-b keeps serving" in out.stdout
+    assert out.ups() == ["api", "api-b"]
+    assert out.targets() == ["api-b", "api", "both"]
+    assert_both_serve(out, OLD_ID)
+
+
 # --------------------------------------------------------------------------
 # §7「整栈停过后回滚」与 §4 第一个例外
 # --------------------------------------------------------------------------
@@ -1231,12 +1316,11 @@ def test_rolling_back_after_the_whole_stack_was_stopped(tmp_path: Path) -> None:
     只有这一次重建会记进 violations。
     """
     stack = Stack(api=None, api_b=None, outcomes={"api": ("noai",), "api-b": ("unhealthy",)})
-    out = run(tmp_path, stack, *DEPLOY, *ROLLBACK)
+    out = run(tmp_path, stack, *DEPLOY, *ROLLBACK, violations=BOTH_REBUILT_WHILE_RUNNING)
     assert out.rcs == [1, 0], out.stdout
     assert out.ups() == ["api api-b", "api api-b"]
     assert out.rebuilds() == [f"api {NEW}", f"api-b {NEW}", f"api {OLD}", f"api-b {OLD}"]
     assert "(§4 exception)" in out.phase("rollback")
-    assert out.violations() == ["api live=both", "api-b live=both"]
     assert_both_serve(out, OLD_ID)
 
 
@@ -1255,7 +1339,13 @@ def test_the_forced_rollback_pins_the_one_that_passes(
     """之后只有一个通过就固定指向它，都没通过就不固定，两种都返回非零。"""
     # 部署时两个都没通过（只有一个通过时会固定指向它，就不是这个例外了）。
     outcomes = {s: ("noai", *rollback.get(s, ())) for s in ("api", "api-b")}
-    out = run(tmp_path, Stack(api=None, api_b=None, outcomes=outcomes), *DEPLOY, *ROLLBACK)
+    out = run(
+        tmp_path,
+        Stack(api=None, api_b=None, outcomes=outcomes),
+        *DEPLOY,
+        *ROLLBACK,
+        violations=BOTH_REBUILT_WHILE_RUNNING,
+    )
     assert out.rcs == [1, 1], out.stdout
     assert out.ups() == ["api api-b", "api api-b"]
     if left is None:
