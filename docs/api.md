@@ -5173,6 +5173,8 @@ AIH-TASK-191（接口）。
 
 ## 标准 AI 接口
 
+产品怎么接（配置、示例、出错处理、上线检查表）见 [ai-integration.md](ai-integration.md)；本节是完整契约。
+
 设计依据：设计闸门 #911 `APPROVED: design v7`，全文见 [design/AI-STANDARD-INTERFACE.md](design/AI-STANDARD-INTERFACE.md) §2.0–§2.7。
 这是 Acuven 所有产品调用 AI 的标准接口：`POST /anthropic/v1/messages`，请求与成功应答的格式与 Anthropic 官方的 Messages 接口
 相同，产品直接用官方 SDK，把 `base_url` 设为 `https://<Hub>/anthropic`（SDK 自己拼上 `/v1/messages`）、`api_key` 设为项目的 AI 密钥。
