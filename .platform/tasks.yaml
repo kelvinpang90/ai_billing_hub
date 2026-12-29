@@ -16564,7 +16564,7 @@ tasks:
     title: 切换流量指向：只写固定内容，确认真的生效，不生效就退回
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） §2.2 里部署时指定流量走哪个接口的部分，做成独立的脚本函数与测试，先不接进部署脚本。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-288
     acceptance_criteria:
