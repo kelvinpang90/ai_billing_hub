@@ -16724,7 +16724,7 @@ tasks:
     title: 接入两个接口容器：部署改为逐个更换，会中断的改动等手动触发
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） 把前几项接进 compose、nginx、部署脚本与工作流，合并即上线。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-290
       - AIH-TASK-291
