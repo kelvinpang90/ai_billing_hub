@@ -18943,7 +18943,7 @@ tasks:
       - AIH-TASK-328
     acceptance_criteria:
       - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.4、§4「两个项目同时充值」、§7 充值全程、跨项目不复用、建单上限三行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - 'app/services/payments.py 的 create_topup 加可选的项目参数：给了就写 payments.project_id，并从该项目的 billing_return_url 拼成功与取消的返回地址（形式照设计 §2.4）；没设地址 409 BILLING_RETURN_URL_MISSING，判定次序照设计，先于任何写库与 Stripe 调用；不给项目时行为与现在逐字相同，仍要求 frontend_base_url；给了项目就不要求它'
+      - 'app/services/payments.py 的 create_topup 加可选的项目参数：给了就写 payments.project_id，并从该项目的 billing_return_url 拼成功与取消的返回地址（形式照设计 §2.4）；没设地址 409 BILLING_RETURN_URL_MISSING，判定次序照设计，先于任何写库与 Stripe 调用；不给项目（门户）时返回地址仍用 frontend_base_url，其余照现状，但下面的复用条件与每小时上限同样适用；给了项目就不要求它'
       - '60 秒内同金额复用（锁外预查与锁内重查两处）都加上项目条件，项目为空用 IS NULL 比较：门户与项目之间、两个项目之间都不互相复用'
       - '同一客户一小时内新建满 20 笔时 429 TOPUP_RATE_LIMITED：在现有租户锁内按 payments.created_at 计数，门户与各项目合计；复用不计数，也不受限；给了项目时，在同一把锁内、现有恢复额与税务校验之后、插入之前先重读自助开关再判笔数；锁内复用没有网关编号的那一笔也算直接复用。429 的 retryable 为 true，Retry-After 为最早那笔满一小时的剩余秒数，至少 1、至多 3600，多于 20 笔时同样按最早那笔。返回地址只在开头读一次、整次使用'
       - '入账、回调、对账与人工复核代码不改'
