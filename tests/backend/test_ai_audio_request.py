@@ -330,6 +330,8 @@ def test_body_with_another_boundary_is_rejected() -> None:
         pytest.param(request_body(OPUS) + b"epilogue", id="data-after-closing"),
         pytest.param(b"", id="empty-body"),
         pytest.param(b"garbage" + request_body(OPUS), id="preamble"),
+        pytest.param(b"\r\n" + request_body(OPUS), id="leading-crlf"),
+        pytest.param(b"garbage\r\n" + request_body(OPUS), id="preamble-line"),
     ],
 )
 def test_incomplete_or_malformed_body_is_rejected(body: bytes) -> None:

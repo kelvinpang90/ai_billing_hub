@@ -214,6 +214,9 @@ def _parse_form(body: bytes, content_type: str | None) -> _Form:
     boundary = _boundary(content_type)
     if boundary is None:
         raise AudioRequestError(VALIDATION_ERROR, None)
+    # The parser skips any preamble, including a whole part not preceded by CRLF; none is allowed.
+    if not body.startswith(b"--" + boundary + b"\r\n"):
+        raise AudioRequestError(VALIDATION_ERROR, None)
     form = _Form()
     rejected = False
     param: str | None = None
