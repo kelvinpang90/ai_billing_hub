@@ -131,6 +131,56 @@ def test_the_slot_wait_does_not_raise_the_ai_deadline_lower_bound() -> None:
     )
 
 
+AI_TRANSCRIPTION_LIMITS = (
+    "ai_transcription_max_request_bytes",
+    "ai_transcription_max_audio_seconds",
+)
+
+
+def test_the_ai_transcription_settings_default_to_the_approved_design_values() -> None:
+    settings = Settings()
+
+    # 空串 = 未配置（设计闸门 #927 v3 §2.8）。
+    assert settings.ai_openai_key_file == ""
+    assert settings.ai_transcription_max_request_bytes == 17_825_792
+    assert settings.ai_transcription_max_audio_seconds == 300
+
+
+def test_the_ai_transcription_limits_must_be_positive() -> None:
+    for field in AI_TRANSCRIPTION_LIMITS:
+        assert getattr(Settings(**{field: 1}), field) == 1
+        for bad in (0, -1):
+            with pytest.raises(ValidationError):
+                Settings(**{field: bad})
+
+
+def test_the_ai_transcription_limits_have_upper_bounds() -> None:
+    assert (
+        Settings(ai_transcription_max_request_bytes=17_825_792).ai_transcription_max_request_bytes
+        == 17_825_792
+    )
+    with pytest.raises(ValidationError):
+        Settings(ai_transcription_max_request_bytes=17_825_793)
+
+    assert (
+        Settings(ai_transcription_max_audio_seconds=1_500).ai_transcription_max_audio_seconds
+        == 1_500
+    )
+    with pytest.raises(ValidationError):
+        Settings(ai_transcription_max_audio_seconds=1_501)
+
+
+def test_the_ai_transcription_settings_come_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("BILLING_AI_OPENAI_KEY_FILE", "/run/secrets/billing_openai_key")
+    monkeypatch.setenv("BILLING_AI_TRANSCRIPTION_MAX_REQUEST_BYTES", "1000000")
+    monkeypatch.setenv("BILLING_AI_TRANSCRIPTION_MAX_AUDIO_SECONDS", "600")
+
+    settings = Settings()
+    assert settings.ai_openai_key_file == "/run/secrets/billing_openai_key"
+    assert settings.ai_transcription_max_request_bytes == 1_000_000
+    assert settings.ai_transcription_max_audio_seconds == 600
+
+
 def test_the_ai_pending_alert_threshold_comes_from_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("BILLING_AI_PENDING_ALERT_SECONDS", "123")
 

@@ -432,6 +432,16 @@ class Settings(BaseSettings):
     ai_standard_large_request_slots: int = Field(default=2, gt=0)
     ai_standard_large_request_wait_seconds: float = Field(default=5.0, gt=0, le=5.0)
 
+    # --- AI 语音转写（AIH-TASK-296，设计闸门 #927 v3 §2.7、§2.8） ---------------------------
+
+    # OpenAI key 只由 api 使用，走 Docker secret 文件而非环境变量。空串 = 未配置：转写返回
+    # `AI_PROVIDER_NOT_CONFIGURED`，不影响文字调用。compose 在 AIH-TASK-300 才接。
+    ai_openai_key_file: str = ""
+    # 请求体上限，默认与上限都是 17 MB（§2.7：WhatsApp 音频最大 16 MB，加上表单本身）。
+    ai_transcription_max_request_bytes: int = Field(default=17_825_792, gt=0, le=17_825_792)
+    # 单条语音的时长上限（秒），只用 Hub 粗量的长度判断（§2.3；Kelvin 2026-12-27 定 5 分钟）。
+    ai_transcription_max_audio_seconds: int = Field(default=300, gt=0, le=1_500)
+
     # --- 异步计费（AIH-TASK-032，设计闸门 #181 v2 §2「认领、租约与防护令牌」） -----------
 
     # 认领的租约（秒）：认领时写 `lease_expires_at = 认领时刻 + 它`，过期仍是 PROCESSING 的
