@@ -17009,7 +17009,7 @@ tasks:
     title: 把标准接口路由里各供应商通用的部分抽成一个模块，文字调用行为不变
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.1、§2.6、§2.7 要求语音地址与 Anthropic 地址用同样的顺序、时限、名额与落库规则：先把这些从 Anthropic 路由抽出来，供下一个任务复用。只搬代码，没有新接口。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-285
     acceptance_criteria:
