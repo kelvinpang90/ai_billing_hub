@@ -16752,6 +16752,8 @@ tasks:
       - tests/backend/test_deploy_infra.py
       - tests/backend/test_deploy_edge.py
       - tests/backend/test_deploy_rollout.py
+      - tests/backend/test_deploy_flow.py
+      - tests/backend/test_ai_edge_gateway.py
     allowed_commands:
       - docs.check
       - policy.check
