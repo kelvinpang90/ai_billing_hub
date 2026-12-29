@@ -16665,7 +16665,7 @@ tasks:
     title: 接入前的准备：接口别名、部署时间上限，并用真实容器验证网络改动的发现与更换
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） 部署方案靠 compose 的预演发现网络改动，靠停整栈并删容器来换网络，接入之前先用真实 compose 验证；同时把接入要用、但单独合并也无害的两处配置先上线。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-285
       - AIH-TASK-288
