@@ -17295,7 +17295,7 @@ tasks:
       - AIH-TASK-301
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.1 前三张表、§4「数据库约束」、§8 前三条，§7「数据库约束」「迁移规则」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - '新增 alembic/versions/20261230_0044_subscriptions.py，revision 0044_subscriptions，down_revision 0043_fx_auto_publish；建 project_subscriptions、subscription_periods、subscription_allowance_changes，列、可空性、唯一约束、复合外键、CHECK、生成列 open_slot 与索引逐个照设计 §2.1；外键都 RESTRICT；历史表的 (subscription_id, tenant_id, project_id) 外键指向订阅。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
+      - '新增 alembic/versions/20261230_0044_subscriptions.py，revision 0044_subscriptions，down_revision 0043_fx_auto_publish；建 project_subscriptions、subscription_periods、subscription_allowance_changes，列、可空性、唯一约束、复合外键、CHECK、生成列 open_slot 与索引逐个照设计 §2.1；idempotency_key 为 VARCHAR(128)、排序规则 utf8mb4_0900_bin（自助接口的键带项目编号前缀），created_by 可空；外键都 RESTRICT；历史表的 (subscription_id, tenant_id, project_id) 外键指向订阅。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
       - 'MySQL 触发器：subscription_periods 拒绝 DELETE，UPDATE 只许改 allowance_used（只增不减）、warned_at、exhausted_at（后两列只许由空变为非空）；subscription_allowance_changes 拒绝 UPDATE 与 DELETE。project_subscriptions 不建触发器'
       - '新增 app/models/subscriptions.py：三个模型与 SubscriptionStatus（ACTIVE、PAST_DUE、ENDED），约束与迁移同名同序；alembic/env.py 登记'
       - 'tests/backend/test_migration_rules.py 的 AI_PATH_TABLES 与 docs/design/ZERO-DOWNTIME-DEPLOY.md §2.6、docs/deployment.md 的同一份清单都加 project_subscriptions（scripts/review_checklist.md 由 AIH-TASK-303 同步）；加一条用例：对它写不带在线算法的 ALTER 会被判失败'
@@ -18266,11 +18266,11 @@ tasks:
       - AIH-TASK-317
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.6「通知怎么判定」与「通知的类型与存储」（邮件模板除外），§7 多项目通知、两种并发次序、结束后的停机通知、重复消费、通知类型、月费为 0 的恢复、额度用完且余额为 0 各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - 'app/services/notifications.py：规则函数保持纯函数。tenant.subscription_changed 按 notice 出通知，null 不出，未知值或缺字段判无效；tenant.billing_status_changed 多收一个入参「全部、部分、没有项目有额度」，依次为不出、PARTIAL 类型、与现在相同'
+      - 'app/services/notifications.py：规则函数保持纯函数。tenant.subscription_changed 按 notice 出通知，null 不出，未知值或缺键判无效；allowance_available 与 status_version 同时有值或同时为 null 都有效，只有一个为 null 才无效；tenant.billing_status_changed 多收一个入参「全部、部分、没有项目有额度」，依次为不出、PARTIAL 类型、与现在相同'
       - 'app/tasks/outbox.py：结算停机与复机事件时，在结算事务里按 §2.6 取每个启用的项目在版本小于 v 的最后一行额度历史，算出上面的入参；payload 没有 status_version 的旧行按没有额度处理。tenant.subscription_changed 登记进处理清单，走现有的结算、去重、重试与死信'
       - '通知行按 §2.1 写 project_id。本任务不改客户接口'
       - '本任务只对三种旧类型写邮件行，新类型只写门户通知；由 AIH-TASK-320 加上模板并放开；§7「通知类型」一行的邮件部分同样由它断言'
-      - '测试：新增 tests/backend/test_subscription_notifications.py 覆盖上述各行；没有订阅的客户，现有通知用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
+      - '测试：新增 tests/backend/test_subscription_notifications.py 覆盖上述各行，以及那两个键同时有值、同时为 null（欠费后结束）、只有一个为 null 三种；没有订阅的客户，现有通知用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 更新通知类型'
       - '只改本任务 allowed_change_paths 里的文件；不加邮件模板，不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
