@@ -74,6 +74,9 @@ dev = [
     # （设计闸门 #911 v7 §7），应用代码不导入它。1.x 默认发 anthropic-version 2023-06-01，
     # 且与本仓库一样用 httpx2；2.x 默认发更新的 API 版本，首版接口不接受（§2.2），所以上界是 2。
     "anthropic>=1.17,<2",
+    # 只给 tests/backend/test_ai_openai_sdk.py 用：真实的官方 OpenAI SDK 对着本机起的转写地址跑
+    # （设计闸门 #927 v3 §7「SDK 兼容」），应用代码不导入它。3.x 与本仓库一样用 httpx2，所以上界是 4。
+    "openai>=3.76,<4",
 ]
 
 # 必须用自动发现：显式写 packages = ["app"] 只会把根包打进 wheel，

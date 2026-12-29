@@ -15,7 +15,10 @@ from ai_mysql_world import (
     ai_billing_hub,  # noqa: F401  (registers the shared fixture)
     mysql_world,  # noqa: F401  (registers the shared fixture)
 )
-from ai_sdk_server import ai_sdk_server  # noqa: F401  (registers the shared fixture)
+from ai_sdk_server import (
+    ai_openai_sdk_server,  # noqa: F401  (registers the shared fixture)
+    ai_sdk_server,  # noqa: F401  (registers the shared fixture)
+)
 from alembic.script import ScriptDirectory
 from argon2 import PasswordHasher
 from ci_selection import long_running_first, split_sqlite_twins
