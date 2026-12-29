@@ -1178,7 +1178,9 @@ def test_the_two_apis_are_identical_except_for_their_names(
     ⚠️ 只看基础文件不够：生产覆盖漏掉 api-b 时，一半的会话 cookie 不带 Secure。
     """
     for services in (compose["services"], merged_services(compose, prod_override)):
-        assert services["api"] == services["api-b"]
+        second = dict(services["api-b"])
+        assert second.pop("container_name") == "${COMPOSE_PROJECT_NAME}-api-2"
+        assert services["api"] == second
 
 
 def test_only_the_apis_answer_to_the_shared_name(compose: dict, prod_override: dict) -> None:
