@@ -16789,7 +16789,7 @@ tasks:
     title: 部署没做完要报警，并更新部署文档与运维手册
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） 巡检发现只剩一个接口在接流量时报警；把新的部署流程、手动放行与回滚限制写进文档。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-292
     acceptance_criteria:
