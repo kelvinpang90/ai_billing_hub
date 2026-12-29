@@ -17922,7 +17922,7 @@ tasks:
       - AIH-TASK-312
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.4「谁来改它」、§2.5 里开通的错误码、§4 的开通步骤与加锁次序，§7 开通幂等、开通余额不足、开通与停用项目并发、月费为 0 且有欠款时开通各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - '新增 app/services/subscriptions.py。开通照 §4 四步：READ COMMITTED，锁钱包、租户、项目，普通读查幂等键与未结束订阅，判定可收费，插入订阅与第 1 期，公布有额度，最后经 post_transaction 扣月费；月费为 0 不写账本。唯一约束冲突按重放或 409 处理'
+      - '新增 app/services/subscriptions.py。开通照 §4 四步：READ COMMITTED，锁钱包、租户、项目，普通读查幂等键与未结束订阅，判定可收费，插入订阅与第 1 期，公布有额度，最后经 post_transaction 扣月费；月费为 0 不写账本。管理员开通时 created_by 必填，服务层缺了就拒绝（数据库允许为空，是给自助接口留的）。唯一约束冲突按重放或 409 处理'
       - '公布额度是一个共用函数：值没变什么都不写；变了就在租户锁内（由无变有且停机时 notice 为 ALLOWANCE_RESTORED）经 bump_status_version 推进版本、写 subscription_allowance_changes（版本号为推进后的值）、写审计与 tenant.subscription_changed'
       - '收费与建账期是另一个共用函数，开通、续期与恢复都用它，供 AIH-TASK-316 复用；错误码照 §2.5'
       - '审计加开通与额度公布两种动作（名称照 §2.5）；app/services/audit_query.py 归类新的 entity_type；frontend/src/api/adminAudit.ts 的动作清单按后端次序同步，不改页面'
@@ -18444,7 +18444,7 @@ tasks:
       - AIH-TASK-321
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.5 的四个管理接口与错误码、§6，§7「余额为 0 仍可用」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - '新增 app/api/admin_subscriptions.py 与 app/schemas/subscriptions.py，在 app/main.py 挂上：路径与动作照 §2.5。写接口只限 ADMIN；GET 的角色范围与客户详情相同。金额收十进制字符串，月费 >= 0、额度 > 0、至多 12 位整数与 8 位小数；开通必带幂等键；原因必填'
+      - '新增 app/api/admin_subscriptions.py 与 app/schemas/subscriptions.py，在 app/main.py 挂上：路径与动作照 §2.5。写接口只限 ADMIN；GET 的角色范围与客户详情相同。金额收十进制字符串，月费 >= 0、额度 > 0、至多 12 位整数与 8 位小数；开通必带幂等键，格式为小写 UUID（自助接口的键另有前缀，不经这里）；原因必填'
       - 'GET 照 §2.5「管理端 GET」，账期新到旧，分页写法照现有接口。客户或项目不存在、项目不属于该客户都是 404'
       - '测试：新增 tests/backend/test_admin_subscriptions_api.py，覆盖每个动作的成功、重放、各错误码、权限、越权；余额恰好等于月费时开通后，经标准接口调用 AI 得到 200 且没有停机通知；test_admin_customers_api.py 的管理接口清单加这些路由。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 写接口、错误码与字段；docs/runbook.md 写开通步骤，并写明顾客能在接入的项目里看到余额与额度之前不给真实客户开通，首个订阅先用自己控制的测试客户（设计 §8）'
@@ -18467,6 +18467,1122 @@ tasks:
       - format.apply
       - lint.check
       - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-323
+    title: 自助接口的规格与决策记录：顾客不登录 Billing，在接入的项目里操作
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P1：先改规格与决策记录。只改文档。
+    status: ready
+    depends_on:
+      - AIH-TASK-322
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 P1、§1、§2.1、§6、§9、§10；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'docs/Acuven_Central_AI_Billing_Platform_Spec.md 升一个小版本并在版本表加一行：§37 写明自助写接口的业务层幂等是开通的幂等键、其余写操作的订阅编号加修订号，并在防重放不可用时拒绝；§38 列出自助接口；§52 与 §67–§71 写明顾客经接入的项目操作，现有门户保留到满足设计 §8 的关闭条件为止'
+      - '新增 docs/adr/ADR-0025-integration-self-service.md，照 docs/adr/README.md 的六节：决定是顾客不登录 Billing、由接入项目的后端代调、按项目默认关闭、价格由 Billing 的套餐掌握；写明取代了哪些「用计费平台自己的客户门户」的旧决定；后果写明每个项目要自己做页面、自己判断操作人权限；索引加一行'
+      - 'docs/REQUIREMENTS.md 与 docs/ARCHITECTURE.md 只在引用的规格版本或条文因此过时的地方同步，不加新的硬性要求'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - docs/Acuven_Central_AI_Billing_Platform_Spec.md
+      - docs/adr/ADR-0025-integration-self-service.md
+      - docs/adr/README.md
+      - docs/REQUIREMENTS.md
+      - docs/ARCHITECTURE.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-324
+    title: 自助第一层：新建订阅套餐表，价格建好后不可改
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P2a：迁移 0047 与模型，没有写入方。
+    status: ready
+    depends_on:
+      - AIH-TASK-323
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3 的 subscription_plans 表与其后第一条、§7「套餐不可改」「套餐约束」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 alembic/versions/20261230_0047_subscription_plans.py，revision 0047_subscription_plans，接在 0046_subscription_ledger 之后；列与 CHECK 照设计 §2.3：月费与额度 DECIMAL(20,8) 且都大于 0，status 为 ACTIVE 或 ARCHIVED，archived_at 非空当且仅当 ARCHIVED，public_id 唯一，按产品代码与状态查列表的索引；product_code 为 VARCHAR(32)、排序规则 utf8mb4_0900_bin，created_by 必填。照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行或新列有非默认值时拒绝'
+      - 'MySQL 触发器：拒绝 DELETE；UPDATE 只许改 name、sort_order，以及 status 由 ACTIVE 变 ARCHIVED 时连同 archived_at；其他列一变就拒'
+      - '新增 app/models/subscription_plans.py，约束与迁移同名同序；alembic/env.py 登记'
+      - '测试：新增 tests/backend/test_subscription_plans_migration.py，覆盖结构比对、每条 CHECK、触发器每一种允许与拒绝（MySQL）、升降级；迁移 head 变化只在 test_migrations.py 与前一个迁移的测试里做最小修改。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 加这张表与触发器；docs/data-governance.md 登记留存：与订阅相同'
+      - '只改本任务 allowed_change_paths 里的文件；不加写入方、服务与接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - alembic/versions/20261230_0047_subscription_plans.py
+      - app/models/subscription_plans.py
+      - alembic/env.py
+      - tests/backend/test_subscription_plans_migration.py
+      - tests/backend/test_subscription_ledger_migration.py
+      - tests/backend/test_migrations.py
+      - tests/backend/test_model_columns.py
+      - docs/database-schema.md
+      - docs/data-governance.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-325
+    title: 自助第二层：项目表加产品代码、返回地址和自助开关
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P2b：迁移 0048，projects 加三列，没有写入方。
+    status: ready
+    depends_on:
+      - AIH-TASK-324
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.1「默认关闭」、§2.3 的 product_code、§2.4 的 billing_return_url、§8 第一条；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 alembic/versions/20261230_0048_project_self_service.py，revision 0048_project_self_service，接在 0047_subscription_plans 之后；projects 在 AI 请求路径上，只许一条在线 ALTER 加三列：product_code（VARCHAR(32)，可空，与套餐表同一排序规则）、billing_return_url（VARCHAR(2048)，可空）、self_service_enabled（布尔，非空，库默认 0）。不加 CHECK（加 CHECK 要整表复制）。照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行或新列有非默认值时拒绝'
+      - 'app/models/tenancy.py 的 Project 加同名列；已有项目全部是关闭、没有产品代码与地址，现有行为不变'
+      - '测试：新增 tests/backend/test_project_self_service_migration.py，覆盖结构比对、已有行的默认值、只发一条在线 ALTER、升降级；test_migrations.py 的 projects 期望列加三列；迁移 head 变化只在 test_migrations.py 与前一个迁移的测试里做最小修改。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 写三列的含义与谁写；写明地址的路径不进日志、审计与异常消息'
+      - '只改本任务 allowed_change_paths 里的文件；不加写入方与接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - alembic/versions/20261230_0048_project_self_service.py
+      - app/models/tenancy.py
+      - tests/backend/test_project_self_service_migration.py
+      - tests/backend/test_subscription_plans_migration.py
+      - tests/backend/test_migrations.py
+      - tests/backend/test_model_columns.py
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-326
+    title: 自助第三层：订阅和账期记下来自哪个套餐，订阅加修订号
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P2c 的前一半：迁移 0049、0050，没有写入方。
+    status: ready
+    depends_on:
+      - AIH-TASK-325
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3 的 plan_public_id 与 revision、§8 第一条；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 alembic/versions/20261230_0049_subscription_plan_ref.py（revision 0049_subscription_plan_ref）：project_subscriptions 在 AI 请求路径上，一条在线 ALTER 加 plan_public_id（CHAR(36)，可空）与 revision（INT，非空，库默认 1），不建外键与 CHECK。照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行或新列有非默认值时拒绝'
+      - '新增 alembic/versions/20261230_0050_period_plan_ref.py（revision 0050_period_plan_ref）：subscription_periods 加可空的 plan_public_id，并重建该表的 UPDATE 触发器，让新列与其他列一样建好后不可改；允许改的仍只有 AIH-TASK-302 定的三列。文件头写明重建触发器期间的失败窗口：先建好新触发器再删旧的，任何时刻至少有一个在'
+      - 'app/models/subscriptions.py 加同名列'
+      - '测试：新增 tests/backend/test_subscription_plan_ref_migration.py，覆盖两张表的结构比对、已有行的默认值、账期新列改不动（MySQL）、原来允许的三列仍可改（MySQL）、升降级；迁移 head 变化只在 test_migrations.py 与前一个迁移的测试里做最小修改。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 写两列与修订号的含义和谁写'
+      - '只改本任务 allowed_change_paths 里的文件；不加写入方；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - alembic/versions/20261230_0049_subscription_plan_ref.py
+      - alembic/versions/20261230_0050_period_plan_ref.py
+      - app/models/subscriptions.py
+      - tests/backend/test_subscription_plan_ref_migration.py
+      - tests/backend/test_project_self_service_migration.py
+      - tests/backend/test_subscriptions_migration.py
+      - tests/backend/test_migrations.py
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-327
+    title: 自助第四层：付款记录记下是从哪个项目发起的
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P2c 的后一半：迁移 0051，没有写入方。
+    status: ready
+    depends_on:
+      - AIH-TASK-326
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.4 的 payments.project_id、§8 第二条；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 alembic/versions/20261230_0051_payment_project.py，revision 0051_payment_project，接在 0050_period_plan_ref 之后；payments 加可空的 project_id 与 (project_id, tenant_id) 复合外键指向 projects，RESTRICT，并建支撑外键的索引。照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行或新列有非默认值时拒绝'
+      - '文件头写明加外键时 payments 会锁多久、对父表 projects 只取短暂的元数据锁，以及上线前按生产行数实测的步骤；已有付款与门户发起的付款这一列为空'
+      - 'app/models/payments.py 加同名列与约束，不改其他列'
+      - '测试：新增 tests/backend/test_payment_project_migration.py，覆盖结构比对、已有行为空、挂到别的客户的项目被拒（MySQL）、升降级；test_payments_migration.py 等比对模型与旧迁移的用例只做最小修改；迁移 head 变化只在 test_migrations.py 与前一个迁移的测试里做最小修改。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 写这一列'
+      - '只改本任务 allowed_change_paths 里的文件；不加写入方；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - alembic/versions/20261230_0051_payment_project.py
+      - app/models/payments.py
+      - tests/backend/test_payment_project_migration.py
+      - tests/backend/test_subscription_plan_ref_migration.py
+      - tests/backend/test_payments_migration.py
+      - tests/backend/test_payment_review_migration.py
+      - tests/backend/test_migrations.py
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-328
+    title: 自助接口的共用认证：签名、项目开关，写操作在防重放失效时拒绝
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P3：只做认证与共用校验，不挂业务接口。
+    status: ready
+    depends_on:
+      - AIH-TASK-325
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.1、§2.2 的 actor_ref、§5 的第一行、第二行与「防重放键已占用」一行、§7 认证、默认关闭、防重放不可用、actor_ref 各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/services/usage_ingest.py 的 authenticate 加一个默认不变的参数：防重放存储不可用时放行（现状，用量与状态接口照旧）或抛 ServiceUnavailable；其他判定与顺序不变'
+      - '新增 app/api/integration_billing_auth.py：读原始请求体（上限 16 KiB，GET 必须为空）、验签、取凭据的租户与项目、开关没打开时 403 SELF_SERVICE_DISABLED；读与写两个入口，写入口用严格防重放；返回一个只含内部租户 id、项目 id、凭据 id 的对象，成功后照现有接口在后台记录凭据使用时间。写入口另返回验过签的原始字节，由各接口用自己的请求模型解析，多余字段 422，错误不回显值。SELF_SERVICE_DISABLED 的错误类与「锁内重读开关」函数放在 app/services/integration_auth.py，供 331、336 复用'
+      - '写请求共用的基类请求模型：禁止多余字段，带 actor_ref，必填，格式 [A-Za-z0-9_-]{1,64}；不进日志'
+      - '把 app/api/integration_usage.py 里读请求体与取路径的两个函数挪到共用处或直接引用，不复制第二份；它的行为与响应逐字不变'
+      - '测试：新增 tests/backend/test_integration_billing_auth.py，用测试专用路由覆盖上述各行：AI 密钥、管理员会话、顾客会话、过期签名、重放都是 401；Redis 不可用时写 503、读 200；现有摄取与状态接口在 Redis 不可用时仍放行。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写这组接口的认证、开关与防重放规则'
+      - '只改本任务 allowed_change_paths 里的文件；不加业务接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/usage_ingest.py
+      - app/api/integration_billing_auth.py
+      - app/api/integration_usage.py
+      - app/services/integration_auth.py
+      - tests/backend/test_integration_billing_auth.py
+      - tests/backend/test_usage_ingest_api.py
+      - tests/backend/conftest.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-329
+    title: 套餐与项目自助设置的服务：新建、下架套餐，设置产品代码和返回地址
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P4 的前一半：只有服务函数。
+    status: ready
+    depends_on:
+      - AIH-TASK-325
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3 的套餐规则、§2.4 的返回地址、§2.6、§4 前三行、§7「跳转安全」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/services/subscription_plans.py：新建、改名称与次序、下架、分页列表、按产品代码列出可选套餐（按 sort_order 再按 id）。月费与额度的上限同订阅；重复下架、改成相同的值都不写库不写审计；改已下架的先判状态，值相同也是 409 SUBSCRIPTION_PLAN_ARCHIVED；名称、次序、产品代码的格式照 §2.6；下架时用 FOR UPDATE 锁套餐这一行，不锁别的'
+      - '新增 app/services/project_self_service.py：一次设置产品代码、返回地址、自助开关三项，加锁次序照 app/services/project_integration.py（租户、项目）；与现状相同不写库；客户已关户时打开自助或把两项改成别的非空值 409；关闭、清空、原样重发放行。租户与项目行都用 FOR UPDATE。套餐名称先去首尾空白再量长度，含控制字符拒绝。产品代码与返回地址给 None 表示清空，空字符串拒绝'
+      - '返回地址只许 https，复用 normalize_status_webhook_url 的校验并额外拒绝查询串，含末尾只有一个问号的；不改那个函数对现有接口的行为。日志、审计、异常消息不带地址，审计只记主机名'
+      - '审计动作 SUBSCRIPTION_PLAN_CREATED、SUBSCRIPTION_PLAN_UPDATED、SUBSCRIPTION_PLAN_ARCHIVED、PROJECT_SELF_SERVICE_SET，记操作人与原因；套餐的 entity_type 为 subscription_plan，归类进 app/services/audit_query.py；frontend/src/api/adminAudit.ts 的动作清单按后端次序同步，不改页面'
+      - '测试：新增 tests/backend/test_subscription_plan_service.py 与 test_project_self_service.py，含地址为 http、带账号、带查询串、带片段都被拒。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 更新两处的写入方'
+      - '只改本任务 allowed_change_paths 里的文件；不加接口，不改页面；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/subscription_plans.py
+      - app/services/project_self_service.py
+      - app/models/auth.py
+      - app/services/audit_query.py
+      - frontend/src/api/adminAudit.ts
+      - tests/backend/test_subscription_plan_service.py
+      - tests/backend/test_project_self_service.py
+      - tests/backend/test_admin_audit_api.py
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+      - frontend.typecheck
+      - frontend.lint
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-330
+    title: 管理端接口：管理套餐，以及每个项目的自助设置
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P4 的后一半：接口。
+    status: ready
+    depends_on:
+      - AIH-TASK-329
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.6、§7「套餐约束」里接口 422 的部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/api/admin_subscription_plans.py 与 app/schemas/subscription_plans.py：GET 与 POST /api/v1/admin/subscription-plans，PATCH …/{plan_id}（名称、次序，至少给一个），POST …/{plan_id}/archive；GET 与 PUT /api/v1/admin/customers/{customer_id}/projects/{project_id}/self-service，PUT 三项都要给、null 表示清空，GET 与 PUT 都返回这三项。在 app/main.py 挂上'
+      - '只限 ADMIN；写操作原因必填；金额收发十进制字符串；套餐列表新到旧、用现有的 Page 结构，可按产品代码与状态筛选；套餐不存在 404 SUBSCRIPTION_PLAN_NOT_FOUND，已下架再改（值相同也算）409 SUBSCRIPTION_PLAN_ARCHIVED，重复下架 200；项目不属于该客户 404'
+      - '返回地址的完整值只出现在 self-service 的 GET 与 PUT 响应里，项目对象不加字段'
+      - '测试：新增 tests/backend/test_admin_subscription_plans_api.py，覆盖每个动作的成功、重复下架 200 不写库、改已下架的 409、各错误码、权限、越权；test_admin_customers_api.py 的管理接口清单加这些路由。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写接口与错误码；docs/runbook.md 写打开自助的步骤，并写明关闭某个项目的自助前先处理它未结束的订阅'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/api/admin_subscription_plans.py
+      - app/schemas/subscription_plans.py
+      - app/main.py
+      - tests/backend/test_admin_subscription_plans_api.py
+      - tests/backend/test_admin_customers_api.py
+      - docs/api.md
+      - docs/runbook.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-331
+    title: 充值建单按项目区分：付完回到发起的项目，并限制每小时笔数
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P5：只改建单服务，不加接口。
+    status: ready
+    depends_on:
+      - AIH-TASK-327
+      - AIH-TASK-328
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.4、§4「两个项目同时充值」、§7 充值全程、跨项目不复用、建单上限三行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/services/payments.py 的 create_topup 加可选的项目参数：给了就写 payments.project_id，并从该项目的 billing_return_url 拼成功与取消的返回地址（形式照设计 §2.4）；没设地址 409 BILLING_RETURN_URL_MISSING，判定次序照设计，先于任何写库与 Stripe 调用；不给项目时行为与现在逐字相同，仍要求 frontend_base_url；给了项目就不要求它'
+      - '60 秒内同金额复用（锁外预查与锁内重查两处）都加上项目条件，项目为空用 IS NULL 比较：门户与项目之间、两个项目之间都不互相复用'
+      - '同一客户一小时内新建满 20 笔时 429 TOPUP_RATE_LIMITED：在现有租户锁内按 payments.created_at 计数，门户与各项目合计；复用不计数，也不受限；给了项目时，在同一把锁内、现有恢复额与税务校验之后、插入之前先重读自助开关再判笔数；锁内复用没有网关编号的那一笔也算直接复用。429 的 retryable 为 true，Retry-After 为最早那笔满一小时的剩余秒数，至少 1、至多 3600，多于 20 笔时同样按最早那笔。返回地址只在开头读一次、整次使用'
+      - '入账、回调、对账与人工复核代码不改'
+      - '测试：新增 tests/backend/test_payment_create_project.py，覆盖没设地址、两个项目同金额、门户与项目同金额、第 20 与第 21 笔、复用不计数、并发建单不超上限（MySQL）、建单后重复回调只入账一次、预查之后自助开关被关掉则锁内拒绝且不写库；test_payment_create.py 不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/payment-flow.md 写按项目建单、返回地址与上限；docs/api.md 在现有客户充值接口的错误码里加 TOPUP_RATE_LIMITED'
+      - '只改本任务 allowed_change_paths 里的文件；不加接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/payments.py
+      - tests/backend/test_payment_create_project.py
+      - tests/backend/test_payment_create.py
+      - tests/backend/payment_world.py
+      - docs/payment-flow.md
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-332
+    title: 自助查询：余额、AI 是否可用和本项目的订阅
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P6 的第一部分。
+    status: ready
+    depends_on:
+      - AIH-TASK-326
+      - AIH-TASK-328
+      - AIH-TASK-329
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.2 的 GET /summary 与订阅字段、§7 summary 各分支一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/services/integration_billing.py 的概要查询与 app/schemas/integration_billing.py：顶层三块加 allowed_actions：wallet（字段与 GET /api/v1/customer/wallet 相同）、ai（available 与 reason，取值沿用 effective-status）、subscription（没有则 null）；本项目能否用 AI 用项目自己的集成状态与已公布额度算，公式只调用现有的有效状态函数；订阅字段逐键照设计 §2.2，用同一个函数生成，供 AIH-TASK-338 的写接口复用'
+      - '「此刻可做的动作」为 allowed_actions：open、change、cancel、resume、topup 五个布尔，条件逐项照设计 §2.2，只供显示；可选套餐复用 AIH-TASK-329 的函数；支付设置缺失时 topup 为假、概要照常返回；next_monthly_fee 与 next_allowance 一律取订阅行'
+      - '新增 app/api/integration_billing.py，挂 GET /api/v1/integration/billing/summary，认证用 AIH-TASK-328 的读入口；在 app/main.py 挂上'
+      - '测试：新增 tests/backend/test_integration_billing_summary_api.py，覆盖没有订阅、有本期、无本期、本期已过、已取消、下一期已收费、欠费、已结束、手工谈价，以及停用表的每一行；同一客户两个项目各看各的订阅；test_internal_cost_visibility.py 断言扫描到新前缀。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写接口与每个字段'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/integration_billing.py
+      - app/schemas/integration_billing.py
+      - app/api/integration_billing.py
+      - app/repositories/subscriptions.py
+      - app/main.py
+      - tests/backend/test_integration_billing_summary_api.py
+      - tests/backend/test_internal_cost_visibility.py
+      - tests/backend/subscription_world.py
+      - tests/backend/conftest.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-333
+    title: 自助查询：钱包流水、付款、收据和月对账单
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P6 的第二部分。
+    status: ready
+    depends_on:
+      - AIH-TASK-327
+      - AIH-TASK-332
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.2 的 transactions、payments、receipts、statements 与「钱包流水用单独的响应模型」、§7 越权、流水隔离两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/api/integration_billing.py 加 GET /transactions、/payments、/payments/{id}、/receipts、/receipts/{id}/download、/statements、/statements/{id}、/statements/{id}/download；除流水外都调用现有客户接口用的同一个查询函数与响应模型，参数、分页与错误码相同；现有客户接口的行为不变'
+      - '流水：查询另取每行所属项目：用量行取事件的项目，月费行取账期的项目，充值行取 payments.project_id，其他来源没有项目。event_id 只在本项目的用量行给出；from_this_project 在说得出项目时为真或假，说不出时为 null。不返回别的项目的编号或名称'
+      - '越权：别的客户的编号一律 404；同一客户的付款、收据、对账单从任一项目都能看'
+      - '测试：新增 tests/backend/test_integration_billing_ledger_api.py，覆盖上述各条、同一客户两个项目的流水余额连续、每种来源的 from_this_project、门户发起的充值为 null。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写这些接口，流水写明与客户接口的差别'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/api/integration_billing.py
+      - app/schemas/integration_billing.py
+      - app/repositories/wallet.py
+      - app/api/customer.py
+      - app/api/customer_payments.py
+      - tests/backend/test_integration_billing_ledger_api.py
+      - tests/backend/test_customer_wallet_api.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-334
+    title: 自助查询：本项目的用量汇总、用量明细和通知
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P6 的第三部分。
+    status: ready
+    depends_on:
+      - AIH-TASK-332
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.2 的 usage-summary、usage-events、notifications、§7 项目隔离、通知范围两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/api/integration_billing.py 加 GET /usage-summary、/usage-events、/notifications；参数、分页与错误码同现有客户接口；用量两个各用现有同名客户接口的响应模型，通知用设计 §2.2 的单独模型；请求带 project_id 参数时三个接口都 422 VALIDATION_ERROR'
+      - 'app/repositories/usage_events.py 的汇总查询加可选的项目条件，默认不变；明细复用已有的项目条件；两处都总是带租户条件'
+      - 'app/repositories/notifications.py 的列表加可选的项目条件（notifications.project_id 由 AIH-TASK-304 的迁移加好，本任务不加列）：本项目的与 project_id 为空的；游标查找用同一条件。只读，不标已读，响应没有 read_at 与 unread_count，另有 from_this_project（没有项目的通知为 false）'
+      - '测试：新增 tests/backend/test_integration_billing_usage_api.py，同一客户两个项目与另一个客户各有数据，断言汇总、明细、按 event_id 与会话筛选、通知都只见本项目的（通知另含没有项目的）；现有客户接口用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写这三个接口'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/api/integration_billing.py
+      - app/schemas/integration_billing.py
+      - app/repositories/usage_events.py
+      - app/repositories/notifications.py
+      - tests/backend/test_integration_billing_usage_api.py
+      - tests/backend/test_customer_usage_summary_api.py
+      - tests/backend/test_customer_notifications_api.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-335
+    title: 订阅每次变化都推进修订号，公司改价后清空套餐
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P7a：改 #952 的现有服务，不加自助入口。
+    status: ready
+    depends_on:
+      - AIH-TASK-326
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3 的「订阅行的 plan_public_id 由谁写」、revision 与改条款函数的「套餐」参数、§4 管理员改条款一行、§7 手工改价、修订号不漏加两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/services/subscriptions.py 的改条款、取消、撤回与 app/services/subscription_sweep.py 的状态变化：月费、额度、套餐、取消标记、状态任一真的变化时，同一事务 revision 加 1；没有变化不加。额度公布、shortfall 列、续期而状态不变都不算'
+      - '改条款函数多收一个套餐参数，变化按月费、额度、套餐三项判断；管理员传空，真的改了月费或额度时把 plan_public_id 置空，都没变时保留；清空时审计的前后状态各多记 plan_public_id，没清空时审计内容与现在相同。新开的订阅修订号为 1。开通函数多收一个可空的套餐参数，管理员开通为空'
+      - '收费与建账期的共用函数把订阅行当时的 plan_public_id 抄进新账期'
+      - '加锁次序、收费判定、错误码与管理端接口的响应都不变'
+      - '测试：新增 tests/backend/test_subscription_revision.py，四处写入有变化与没变化各一次、恢复与转欠费各加一次、管理员改价清空与不变保留、账期抄到套餐；现有订阅测试不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/database-schema.md 更新两列的写入方'
+      - '只改本任务 allowed_change_paths 里的文件；不加接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/subscriptions.py
+      - app/services/subscription_sweep.py
+      - app/repositories/subscriptions.py
+      - tests/backend/test_subscription_revision.py
+      - tests/backend/subscription_world.py
+      - docs/database-schema.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-336
+    title: 顾客自助开通订阅的服务
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P7 服务部分的前一半：只做开通。按预审意见与换、取消、撤回分开。
+    status: ready
+    depends_on:
+      - AIH-TASK-328
+      - AIH-TASK-329
+      - AIH-TASK-335
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3「自助操作与 #952 的关系」与「开通的幂等」、§4、§5 中开通各行，§7 套餐范围、开通幂等、下架后重试、旧键重试、开通与下架并发、自助开通的操作人、失败注入各行与「关闭自助并发」的开通部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 app/services/subscription_self_service.py 的开通：调用 app/services/subscriptions.py 的同一组函数，不另写收费。锁次序与判定次序逐步照 §2.3：先锁套餐、再走原有的锁，先查幂等键、后判套餐；自助开关在租户锁与项目锁之后重读'
+      - 'app/services/subscriptions.py 按设计 §2.3 加参数或拆出共用的内部函数，管理端入口的行为、锁次序与响应不变，现有订阅测试不改断言即通过'
+      - '幂等键加项目编号前缀、指纹、created_by 为空都照设计；旧键重试返回当初那份订阅。这次请求直接写的每一行审计：原因 SELF_SERVICE、actor_role INTEGRATION、after_state 带 actor_ref；记账函数自己写的 SYSTEM 停机审计不变'
+      - '账户停用或已关户一律由 lock_tenant_for_customer_write 拒绝，403 ACCOUNT_READ_ONLY；项目停用 409 SUBSCRIPTION_NOT_ELIGIBLE'
+      - '测试：新增 tests/backend/test_subscription_self_open.py 与 test_subscription_self_open_concurrency.py 覆盖上述各行；并发用例在 MySQL 上两种先后各跑一次，断言无死锁、只收一次费；每个写入点注入失败全部回滚。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - '只改本任务 allowed_change_paths 里的文件；不加接口；不做换、取消、撤回；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/subscription_self_service.py
+      - app/services/subscriptions.py
+      - app/repositories/subscriptions.py
+      - app/services/subscription_plans.py
+      - tests/backend/test_subscription_self_open.py
+      - tests/backend/test_subscription_self_open_concurrency.py
+      - tests/backend/subscription_world.py
+      - tests/backend/conftest.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-337
+    title: 顾客自助换套餐、取消和撤回取消的服务
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P7 服务部分的后一半。
+    status: ready
+    depends_on:
+      - AIH-TASK-336
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.3「换、取消、撤回的幂等」「换套餐的步骤」、§4、§5 中换取消撤回一行，§7 换与下架并发、换套餐、连续换套餐、手工改价、迟到的重试、迟到请求跨订阅、停用期间取消、取消与撤回、账户与项目状态各行与「关闭自助并发」的换套餐部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/services/subscription_self_service.py 加三个动作，都调用 #952 的同一组函数。锁住本项目未结束的订阅后同时比对订阅编号与 expected_revision，不符或没有未结束的订阅一律 409 SUBSCRIPTION_CHANGED、不写库；目标与现状相同不写库'
+      - '欠费时撤回照 #952 §4 返回 409 SUBSCRIPTION_STATE_CONFLICT；设计 §2.3「没申请却撤回是 200」只适用于 #952 允许撤回的 ACTIVE 状态'
+      - '停用时能做什么逐格照 §4 的表：取消在账户或项目停用时都放行，用不判账户状态的租户锁；换与撤回在账户停用或已关户时 403 ACCOUNT_READ_ONLY；关户后取消因为没有未结束的订阅，是 409 SUBSCRIPTION_CHANGED'
+      - '这次请求直接写的每一行审计，含取消欠费订阅时的状态与额度变化：原因 SELF_SERVICE、actor_role INTEGRATION、after_state 带 actor_ref；扫描写的不变'
+      - '测试：新增 tests/backend/test_subscription_self_change.py 与 test_subscription_self_change_concurrency.py 覆盖上述各行；并发用例在 MySQL 上两种先后各跑一次，断言无死锁；管理端入口的现有测试不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - '只改本任务 allowed_change_paths 里的文件；不加接口；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/services/subscription_self_service.py
+      - app/services/subscriptions.py
+      - app/repositories/subscriptions.py
+      - tests/backend/test_subscription_self_change.py
+      - tests/backend/test_subscription_self_change_concurrency.py
+      - tests/backend/subscription_world.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-338
+    title: 自助接口：看套餐、开通、换套餐、取消和撤回
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P7 的接口部分。
+    status: ready
+    depends_on:
+      - AIH-TASK-332
+      - AIH-TASK-337
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.2 里 plans 与 subscription 各接口、错误码，§7 默认关闭、越权、账户与项目状态各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/api/integration_billing.py 加 GET /plans 与 POST /subscription、/subscription/change、/subscription/cancel、/subscription/resume，认证用 AIH-TASK-328 的读、写入口；请求字段与错误码照 §2.2'
+      - 'GET /plans 返回 items，每项为 plan_id、name、monthly_fee、allowance，金额为十进制字符串，不分页；项目没有产品代码时为空列表'
+      - 'plan_id、subscription_id 须为小写 UUID，expected_revision 为不小于 1 的整数，格式不对 422；四个写接口都返回 AIH-TASK-332 的同一组订阅字段；首次开通 201，其余 200；旧键重试返回当初那份订阅的状态'
+      - '新错误码逐个有用例；三种「套餐不可用」的响应逐字相同；日志只记项目编号、动作与错误码'
+      - '测试：新增 tests/backend/test_integration_billing_subscription_api.py，含停用表除充值外每一格的状态码与错误码（充值由 AIH-TASK-339 测）、别的项目与别的客户的订阅编号得到 409、余额不够 409 且不写库、幂等键与 actor_ref 的格式 422。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 写接口、字段、错误码，以及超时后怎么重试'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；自助开关默认关闭，合并后没有项目受影响；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/api/integration_billing.py
+      - app/schemas/integration_billing.py
+      - tests/backend/test_integration_billing_subscription_api.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-339
+    title: 自助接口：充值选项和充值建单
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P8。
+    status: ready
+    depends_on:
+      - AIH-TASK-331
+      - AIH-TASK-332
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.2 的 topup-options、topups，§2.4，§7「充值全程」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/api/integration_billing.py 加 GET /topup-options（调用现有函数，响应模型相同）与 POST /topups（amount、actor_ref）；建单调用 AIH-TASK-331 的服务并传凭据的项目；201，响应与客户建单接口相同。请求里出现跳转地址等多余字段一律 422'
+      - '两个路由总是注册；支付总开关关闭时 topup-options 照现有接口返回 200 与原因，topups 返回 503 PAYMENTS_MISCONFIGURED；账户停用拒绝，项目停用照常'
+      - '新建一笔时写审计 TOPUP_REQUESTED，含义与时机照设计 §2.4：entity_type 沿用 payments、entity_id 为付款的 public_id，actor_role INTEGRATION，after_state 只含 actor_ref 与 project_id（项目的 public_id），不含金额与地址，ip 与 user agent 为空，原因 SELF_SERVICE。与插入付款同一事务；复用不写'
+      - '测试：新增 tests/backend/test_integration_billing_topup_api.py，从建单、网关回调两次到付款为 PAID（直接查库）走完全程，断言只入账一次、返回地址是该项目的；没设地址 409、超过上限 429、网关不可用 503 各一条；支付总开关关闭时 200 与 503 各一条；网关不可用时审计保留一行，复用不写。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md 与 docs/payment-flow.md 写这两个接口，并写明跳回不代表到账'
+      - '只改本任务 allowed_change_paths 里的文件；不改页面；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/api/integration_billing.py
+      - app/schemas/integration_billing.py
+      - app/services/payments.py
+      - app/models/auth.py
+      - frontend/src/api/adminAudit.ts
+      - tests/backend/test_integration_billing_topup_api.py
+      - tests/backend/test_admin_audit_api.py
+      - docs/api.md
+      - docs/payment-flow.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+      - frontend.typecheck
+      - frontend.lint
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-340
+    title: 通知与收据邮件的链接改为指向顾客在用的项目
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P9。
+    status: ready
+    depends_on:
+      - AIH-TASK-325
+      - AIH-TASK-327
+      - AIH-TASK-320
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.5 除「门户关闭后」一句、§7「邮件链接」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '写邮件行时取好链接放进 payload 的可选键 links：1 至 5 项的列表，每项只有 name 与 url 两个非空字符串键，多键、少键、空列表、超过 5 项都算形状不对；渲染时不再校验地址格式。取哪些项目、退回到哪一行、排序与上限逐条照 §2.5 的表与说明；链接就是返回地址本身，不加参数。没有可用的项目就不写这个键'
+      - '渲染：没有 links 键的行（含上线前写的）与现在逐字相同，仍用门户链接；有的逐行写项目名称与链接。键的形状不对按现有的坏 payload 处理，日志不带地址'
+      - '项目名称压空白的规则同 AIH-TASK-320；地址只来自数据库，不来自事件'
+      - 'app/core/email_templates.py 的相关模板支持一个或多个链接，标题不变；有项目链接时把原来指向客户门户的那句换成 You can view the details here: 加各行「项目名称: 地址」，其余文字不变'
+      - '测试：新增 tests/backend/test_notification_links.py，覆盖 §2.5 每一行、超过 5 个、名称相同、项目停用或自助关闭、写完再改地址不影响；没有可用的项目时现有邮件用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md、docs/runbook.md 与 docs/payment-flow.md 更新邮件链接的来源'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - app/tasks/outbox.py
+      - app/services/receipts.py
+      - app/core/email_templates.py
+      - app/repositories/tenancy.py
+      - tests/backend/test_notification_links.py
+      - tests/backend/test_notification_email.py
+      - tests/backend/test_receipt_email.py
+      - docs/payment-flow.md
+      - docs/api.md
+      - docs/runbook.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-341
+    title: 边缘给自助接口单独限流，按密钥计数
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P10 的前一半。
+    status: ready
+    depends_on:
+      - AIH-TASK-338
+      - AIH-TASK-339
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §6 最后一条、§7「限流」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'deploy/nginx/billing.conf 加 /api/v1/integration/billing/ 单独一块：按请求头 X-Acuven-Api-Key 每分钟 120 次、按来源地址每分钟 1200 次两个计数区同时生效，突发分别为 60 与 240，不排队；请求体上限 16k；413 与 429 返回与应用相同的 JSON 信封，429 的错误码为 RATE_LIMITED，retryable 分别为 false 与 true。请求头为空时前一个计数区不计数，由后一个兜底'
+      - '原来的 /api/v1/integration/ 一块不变，用量上报与状态查询不受限'
+      - '计数区的键是新名字，不改已有计数区；文件注释写明 reload 的注意事项照现有写法'
+      - '测试：tests/backend/test_compose.py 断言两个计数区、两块互不影响、前缀与应用一致、错误正文可解析'
+      - 'docs/deployment.md 与 docs/runbook.md 写新的限流值与怎么调'
+      - '只改本任务 allowed_change_paths 里的文件；不碰生产服务器；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - deploy/nginx/billing.conf
+      - tests/backend/test_compose.py
+      - tests/backend/test_deploy_edge.py
+      - docs/deployment.md
+      - docs/runbook.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-342
+    title: 自助接口的接入文档：各项目怎么接、谁能操作、出错怎么办
+    purpose: >-
+      按 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5），P10 的后一半。只改文档。
+    status: ready
+    depends_on:
+      - AIH-TASK-333
+      - AIH-TASK-334
+      - AIH-TASK-340
+      - AIH-TASK-341
+    acceptance_criteria:
+      - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2、§5、§6、§8 的上线顺序、§10 的两条假设；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '新增 docs/integration-self-service.md：接入前要满足的条件（一个项目只对应一个客户，项目能分辨老板或管理员）、签名怎么算（引用 docs/api.md，不重复规则）、每个页面该调哪些接口、写操作前先让顾客确认金额'
+      - '写明凭据只放项目后端；actor_ref 只放内部编号；谁能操作由项目判断；跳回付款页不代表到账，要查付款状态；返回地址的页面在没有付款编号时也要能正常打开，邮件会直接链到它'
+      - '写明每个错误码该给顾客看什么、超时后怎么重试：开通用原来的幂等键，换、取消、撤回先重读概要，充值不自动重发；Billing 不可用时账单页显示暂时不可用，不影响 AI'
+      - '写明上线步骤与用测试客户走一遍的清单：充值、开通、用量、续期、取消；示例只用占位值，不写真实地址、密钥与客户资料'
+      - 'docs/ai-integration.md 加一行指向它'
+      - '只改本任务 allowed_change_paths 里的文件；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #966'
+    allowed_change_paths:
+      - docs/integration-self-service.md
+      - docs/ai-integration.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
     execution: sequential
     stop_on_first_failure: true
     max_attempts: 1
