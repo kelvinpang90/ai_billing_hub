@@ -16615,7 +16615,7 @@ tasks:
     title: 两个接口容器逐个更换与回滚：正在接流量的从不被重建
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） §2.3、§2.4 第 6 步与 §4 里换接口、回滚的规则，做成独立的脚本函数与测试，先不接进部署脚本。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-289
     acceptance_criteria:
