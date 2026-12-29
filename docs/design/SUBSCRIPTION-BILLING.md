@@ -115,10 +115,10 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 仅对 `PREPAID` 且计价结果 C > 0 的事件：
 
-1. **先锁钱包**（这类事件本来就要锁，只是提前到读账期之前），再查该项目 `usable_from ≤ occurred_at < ends_at` 的账期（最多两期），按 `ends_at` 升序 `FOR UPDATE`，取第一个还有剩余额度的；都没有就全部从钱包扣。用加锁读，不会读到旧快照。随后锁租户行并核对没有关户（`CLOSED` 按现有的 `ACCOUNT_CLOSED` 处理，额度不动）：完全由额度抵扣的事件不经过 `post_transaction`，不能漏掉这一步。**一个事件只用一个账期**，不够的部分从钱包扣，不拆到第二期。
+1. **先锁钱包**（这类事件本来就要锁，只是提前到读账期之前），再查该项目 `usable_from ≤ occurred_at < ends_at` 的账期（最多两期），按 `ends_at` 升序 `FOR UPDATE`，取第一个还有剩余额度的；都没有就全部从钱包扣。用加锁读，不会读到旧快照。完全由额度抵扣的事件（`billable = 0`）不经过 `post_transaction`，所以在改额度之前自己锁租户行并核对没有关户，`CLOSED` 按现有的 `ACCOUNT_CLOSED` 处理、额度不动；有钱包扣款的事件仍由 `post_transaction` 核对，现有行为不变。**一个事件只用一个账期**，不够的部分从钱包扣，不拆到第二期。
 2. `covered = min(C, 额度 − 已用)`，`billable = C − covered`。两个数都是 8 位小数，只做减法，不再舍入。
 3. `billable > 0`：先照现在的方式调用 `post_transaction`，金额改为 `−billable`。它按现有规则判失败（例如账本冲突）时，事件照旧判失败，额度不动。
-4. `covered > 0`：增加 `allowance_used`；首次达到 80% 时写 `warned_at` 与出站事件（账期此刻已结束的只写 `warned_at`，不发通知）；一笔就从 80% 以下直接用完时，`warned_at` 照写、不发 80% 通知；用完时写 `exhausted_at`，通知由 §2.4 的扫描发。
+4. `covered > 0`：增加 `allowance_used`；首次达到 80% 时写 `warned_at` 与出站事件（`processed_at ≥ ends_at` 的只写 `warned_at`，不发通知；通知里的余额是这笔扣款之后的）；一笔就从 80% 以下直接用完时，`warned_at` 照写、不发 80% 通知；用完时写 `exhausted_at`，通知由 §2.4 的扫描发。
 5. 写事件快照。全部在现有的「一个事件一个事务」里，失败时额度与账本一起回滚。
 
 加锁顺序：事件 → 供应商 → 汇率 → 定价规则 → 钱包 → **账期** → 租户。订阅相关的事务用同一条次序：**订阅 → 钱包 → 账期 → 租户 → 项目**（§4）；用量处理不锁订阅行。
@@ -163,7 +163,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 - 首次开通返回 201；同键同内容重发返回 200 与该订阅**现在**的状态。改条款、取消、撤回返回 200 与现在的状态，没有变化时也一样。
 - **管理端返回的订阅字段**：`subscription_id`、`project_id`、`status`、`monthly_fee`、`allowance_amount`、`allowance_available`、`cancel_at_period_end`、`next_charge_at`、`current_ends_at`、`shortfall_at`、`past_due_at`、`ended_at`、`created_at`。不返回幂等键、指纹与内部 id。账期：`sequence`、`starts_at`、`ends_at`、`usable_from`、`fee`、`allowance_granted`、`allowance_used`、`warned_at`、`exhausted_at`。
-- **审计动作**：`SUBSCRIPTION_OPENED`、`SUBSCRIPTION_TERMS_CHANGED`、`SUBSCRIPTION_CANCEL_REQUESTED`、`SUBSCRIPTION_CANCEL_WITHDRAWN`、`SUBSCRIPTION_STATUS_CHANGED`（扫描改状态，或取消欠费的订阅）、`SUBSCRIPTION_ALLOWANCE_CHANGED`（公布值变化）。一个动作一行；取消欠费的订阅只写 `SUBSCRIPTION_STATUS_CHANGED`。
+- **审计动作**：`SUBSCRIPTION_OPENED`、`SUBSCRIPTION_TERMS_CHANGED`、`SUBSCRIPTION_CANCEL_REQUESTED`、`SUBSCRIPTION_CANCEL_WITHDRAWN`、`SUBSCRIPTION_STATUS_CHANGED`（扫描改状态，或取消欠费的订阅）、`SUBSCRIPTION_ALLOWANCE_CHANGED`（公布值变化）。一个动作一行；取消欠费的订阅只写 `SUBSCRIPTION_STATUS_CHANGED`。`entity_type` 为 `subscription`，`entity_id` 为订阅的 `public_id`；改前改后只含这次变化的字段；扫描写的行没有操作者，原因为空。
 
 - **动作作用于哪一份**：该项目未结束的那份。没有未结束的、但有过订阅：409 `SUBSCRIPTION_ENDED`。从没有过：404。
 - **管理端 GET**：返回未结束的那份；没有就返回最近一份（按 `id` 最大）；从没有过则为 null。账期列表只含这一份订阅的。
@@ -213,7 +213,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
   - 全部没有，或该客户没有启用的项目：与现在相同。
   - 事件里没有 `status_version` 键（上线前写的旧行）按没有额度处理；有这个键但不是正整数，按现有的无效事件处理。
 - **额度由有变无**（扫描，版本 v'）：在租户行锁内读到的 `billing_status` 就是 v' 那一刻的值。为 `ACTIVE` 写「额度已用完，之后从钱包扣」；为 `SUSPENDED` 写「额度已用完，AI 已停，请充值」。因取消或欠费而变化的，由各自的通知说明，不重复发。
-- **额度由无变有**（收费事务）：锁内 `billing_status` 为 `SUSPENDED` 时，AI 刚从停用恢复，发「AI 已恢复」（只会出现在月费为 0 的订阅）；为 `ACTIVE` 时 AI 本来就在用，不发。
+- **额度由无变有**（收费事务）：锁内 `billing_status` 为 `SUSPENDED` 时，AI 刚从停用恢复，发「AI 已恢复」（只会出现在月费为 0 的订阅，开通时也一样）；为 `ACTIVE` 时 AI 本来就在用，不发。
 - 两个变化几乎同时发生也只有两种次序，结论都对：
   - 先无额度、后停机：先发「之后从钱包扣」，再发「服务已暂停」。
   - 先停机、后无额度：停机那条不发，再发「AI 已停，请充值」。
@@ -234,7 +234,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | `SUSPENDED_PARTIAL`、`REACTIVATED_PARTIAL` | 消费 `tenant.billing_status_changed` 时判定 | 没有额度的项目已停用、已恢复；没有单一项目，`project_id` 为空 |
 
 - 「之后从钱包扣」与「AI 已停」不分两种类型：看这一行的 `balance` 是否大于 0。适用于 `ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`。余额大于 0 时写成「账户与项目启用期间，之后的用量从钱包扣」，因为转欠费也可能是停用造成的。
-- 门户文案在前端，按类型取；邮件沿用现有通知邮件的流程，每种类型一个模板，链接与现有低余额邮件相同；除余额外不写金额与日期，请客户到页面上看。项目用名称显示：只放正文、不放标题，连续空白与换行压成一个空格。
+- 门户文案在前端，按类型取；邮件沿用现有通知邮件的流程，每种类型一个模板，链接与现有低余额邮件相同；除余额外不写金额与日期，请客户到页面上看。项目用名称显示：只放正文、不放标题，连续空白与换行压成一个空格（写邮件 payload 时压好，键名 `project_name`）。
 - **低余额邮件**现在写着「余额到 0 就停用 AI」。客户有任一**启用的**项目已公布有额度时（结算这条事件时读，邮件 payload 多一个可选键 `has_allowance: true`；没有这个键的照旧渲染），在正文加一句「有订阅额度的项目可继续使用，直到额度用完」；其他客户的邮件逐字不变。
 - **通知管理员**指并入告警（§5），不新增管理员通知渠道。
 
@@ -271,7 +271,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | `ACTIVE`、`PAST_DUE` | 改条款 | — | 不变 | 改订阅行的月费、额度，审计；与现值相同则不写库。从下一次收费起生效；下一期已提前收费时，从再下一期起 |
 | `PAST_DUE` | 扫描 | 启用；付得起；未满 30 天 | `ACTIVE` | 从**此刻**起算新的一期、扣月费、重置起点、设为有额度；清空 `past_due_at` 与两个 shortfall 列 |
 | `PAST_DUE` | 扫描 | 从 `past_due_at` 起满 30 天 | `ENDED` | 审计、通知客户与管理员 |
-| `PAST_DUE` | 取消 | — | `ENDED` | 审计、通知客户（`SUBSCRIPTION_ENDED`） |
+| `PAST_DUE` | 取消 | — | `ENDED` | 写 `ended_at`、清空 `next_charge_at`，`cancel_at_period_end` 不变；审计、通知客户（`SUBSCRIPTION_ENDED`） |
 
 **每次扫描先判是否该结束，再判能否收费，最后才判转 `PAST_DUE`。**所以扫描停过、账期已经结束时，结果也只有一种：钱够就直接续、保持 `ACTIVE`，不经过 `PAST_DUE`，也不发欠费通知。新一期从旧账期结束时刻接着算；若那样算出来的一期也已整期过去，就不补收，改从此刻起算并重置起点。
 

@@ -17862,7 +17862,7 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.3 全节、§2.2 后两条、§2.6 的 ALLOWANCE_WARNING，§7 里正常路径、跨界、隔离、并发用量、中途失败、提前用下一期、晚到用量、一笔直接用完、关户后的晚到用量、不回归各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/usage_billing.py：PREPAID 且计价额大于 0 时先锁钱包，再按 ends_at 升序锁 usable_from <= occurred_at < ends_at 的账期，取第一个还有剩余的；一个事件只用一个账期。拆分用 AIH-TASK-311 的函数。扣款额为 0 时不写账本；大于 0 时照现在调用 post_transaction'
-      - 'C 大于 0 的事件在锁账期之后都锁租户行核对 CLOSED，再改额度；已关户按现有 ACCOUNT_CLOSED 处理，额度不动；有钱包扣款时先入账、后改额度，账本冲突时额度也不动（要有用例）。事件快照写 subscription_period_id 与 allowance_covered_amount，billable_cost 写钱包实际扣款；账期更新 allowance_used、warned_at、exhausted_at；全部在现有的一个事务里'
+      - '完全由额度抵扣的事件在改额度之前锁租户行核对 CLOSED，已关户按现有 ACCOUNT_CLOSED 处理、额度不动；有钱包扣款的仍由 post_transaction 核对；有钱包扣款时先入账、后改额度，账本冲突时额度也不动（要有用例）。事件快照写 subscription_period_id 与 allowance_covered_amount，billable_cost 写钱包实际扣款；账期更新 allowance_used、warned_at、exhausted_at；全部在现有的一个事务里'
       - '新增 app/services/subscription_events.py：写 tenant.subscription_changed 出站事件的唯一函数，payload 照 §2.6。本任务只用它写 ALLOWANCE_WARNING（两个公布值字段为 null；账期已结束时不写）；用完时不写事件，由扫描公布'
       - '不锁、不读、不改 project_subscriptions；内部计量与零计价事件的路径不变；加锁次序照 §2.3，锁账期的查询放进 app/repositories/subscriptions.py'
       - '测试：新增 tests/backend/test_usage_allowance.py 覆盖上述各行，含两个 0.80 抢 1.00 的 MySQL 并发、在每个写入点注入失败后重跑、收费前发生而收费后才处理的用量不动下一期。订阅与账期由测试直接写库，共用数据放在 tests/backend/subscription_world.py。表里依赖扫描、放行或通知的预期由 AIH-TASK-316、317、319 断言。现有计费用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
@@ -17921,7 +17921,7 @@ tasks:
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4「谁来改它」、§2.5 里开通的错误码、§4 的开通步骤与加锁次序，§7 开通幂等、开通余额不足、开通与停用项目并发、月费为 0 且有欠款时开通各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 app/services/subscriptions.py。开通照 §4 四步：READ COMMITTED，锁钱包、租户、项目，普通读查幂等键与未结束订阅，判定可收费，插入订阅与第 1 期，公布有额度，最后经 post_transaction 扣月费；月费为 0 不写账本。唯一约束冲突按重放或 409 处理'
-      - '公布额度是一个共用函数：值没变什么都不写；变了就在租户锁内经 bump_status_version 推进版本、写 subscription_allowance_changes（版本号为推进后的值）、写审计与 tenant.subscription_changed'
+      - '公布额度是一个共用函数：值没变什么都不写；变了就在租户锁内（由无变有且停机时 notice 为 ALLOWANCE_RESTORED）经 bump_status_version 推进版本、写 subscription_allowance_changes（版本号为推进后的值）、写审计与 tenant.subscription_changed'
       - '收费与建账期是另一个共用函数，开通、续期与恢复都用它，供 AIH-TASK-316 复用；错误码照 §2.5'
       - '审计加开通与额度公布两种动作（名称照 §2.5）；app/services/audit_query.py 归类新的 entity_type；frontend/src/api/adminAudit.ts 的动作清单按后端次序同步，不改页面'
       - '测试：新增 tests/backend/test_subscription_service.py 与 test_subscription_concurrency.py 覆盖上述各行，含同键并发只有一份订阅一行账本、扣款后余额为 0 时停机事件的版本大于有额度的版本、在每个写入点注入失败全部回滚；test_status_version.py 的调用方清单加本模块。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
