@@ -16464,7 +16464,7 @@ tasks:
     title: 部署前的迁移兼容检查：线上每个版本都能承受这次迁移才放行
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） §2.6 的部署时检查，做成独立的脚本函数与测试，先不接进部署脚本。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-286
     acceptance_criteria:
