@@ -53,7 +53,11 @@ class AiRuntime:
     key_file: str
     _key: str | None | object = _MISSING
     # 标准接口的大请求名额（设计闸门 #911 v7 §2.5），每个进程一份，随运行时一起建。
+    # 转写地址与 Anthropic 地址共用这一份（设计闸门 #927 v3 §2.7）。
     large_requests: LargeRequestSlots | None = None
+    # OpenAI 密钥文件（设计闸门 #927 v3 §2.8）；空串 = 未配置，只有转写受影响。
+    openai_key_file: str = ""
+    _openai_key: str | None | object = _MISSING
 
     def key(self) -> str | None:
         if self._key is _MISSING:
@@ -62,6 +66,17 @@ class AiRuntime:
                 self._key = value
             return value
         return self._key if isinstance(self._key, str) else None
+
+    def openai_key(self) -> str | None:
+        """Same rules as `key`: read until a non-empty key is found, then kept."""
+        if self._openai_key is _MISSING:
+            if not self.openai_key_file:
+                return None
+            value = read_anthropic_key(Path(self.openai_key_file))
+            if value is not None:
+                self._openai_key = value
+            return value
+        return self._openai_key if isinstance(self._openai_key, str) else None
 
 
 def _runtime(request: Request) -> AiRuntime:

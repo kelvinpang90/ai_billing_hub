@@ -5,9 +5,9 @@
 读正文 → 路由的校验 → 解析模型 → Hub 的密钥 → 线程里输出字节 → 调供应商 →
 释放名额 → 落库 → 返回。鉴权失败、411、413、名额已满时都没有读过请求体。
 
-供应商不同的部分由路由以 `Route` 传入。错误正文的形状由路由拼，每个错误都显式带
-`x-should-retry`；成功与错误都带 `X-Acuven-Request-Id`。日志记在路由自己的 logger 上，
-只含标识，不含请求或应答内容。
+供应商不同的部分由路由以 `Route` 传入（`anthropic_routes`、`openai_routes`）。
+错误正文的形状由路由拼，每个错误都显式带 `x-should-retry`；成功与错误都带
+`X-Acuven-Request-Id`。日志记在路由自己的 logger 上，只含标识，不含请求或应答内容。
 """
 
 from __future__ import annotations
@@ -33,14 +33,17 @@ from app.ai_api.routes import AiRuntime, _read_limits
 
 REQUEST_ID_HEADER: Final = "X-Acuven-Request-Id"
 RETRY_HEADER: Final = "x-should-retry"
+SDK_RETRY_COUNT_HEADER: Final = "x-stainless-retry-count"
 
 RESULT_UNKNOWN_LOG: Final = "AI provider result unknown"
 BUSY_LOG: Final = "AI standard interface busy"
 UNEXPECTED_LOG: Final = "AI standard request failed unexpectedly"
+SDK_RETRY_LOG: Final = "AI standard request retried by SDK"
 # 取消发生在供应商调用途中时「结果不明」日志里的代号。
 CANCELLED: Final = "CANCELLED"
 
 _CONTENT_LENGTH_PATTERN: Final = re.compile(r"[0-9]{1,12}")
+_RETRY_COUNT_PATTERN: Final = re.compile(r"[0-9]{1,6}")
 _PERSISTED: Final = frozenset({"written", "written_after_error"})
 
 # code → (状态, 是否重试, 固定文案)，与 AI-STANDARD-INTERFACE.md §2.3 的表一致。
@@ -61,14 +64,26 @@ ERRORS: Final[dict[str, tuple[int, bool, str]]] = {
     "AI_STORE_UNAVAILABLE": (503, True, "AI storage is unavailable."),
     "AI_USAGE_NOT_PERSISTED": (503, False, "AI usage was not persisted."),
     "INTERNAL_ERROR": (500, False, "An internal error occurred."),
+    # 设计闸门 #927 v3 §2.6 新增的两行，只有转写地址会用到。
+    "AUDIO_NOT_READABLE": (400, False, "Audio is not readable."),
+    "AUDIO_TOO_LONG": (400, False, "Audio is too long."),
 }
 
 
 class Failure(Exception):
-    """A §2.3 error; the message is fixed text plus, at most, a field path or error type."""
+    """A §2.3 error; the message is fixed text plus, at most, a field path or error type.
+
+    ``param`` is a field name from the route's own allowlist or None; routes that have no
+    such field in their error body ignore it.
+    """
 
     def __init__(
-        self, code: str, message: str | None = None, headers: dict[str, str] | None = None
+        self,
+        code: str,
+        message: str | None = None,
+        headers: dict[str, str] | None = None,
+        *,
+        param: str | None = None,
     ) -> None:
         status, retry, default = ERRORS[code]
         super().__init__(code)
@@ -77,6 +92,7 @@ class Failure(Exception):
         self.retry = retry
         self.message = message or default
         self.headers = headers or {}
+        self.param = param
 
 
 def invalid(path: str) -> Failure:
@@ -119,19 +135,23 @@ class Route:
     min_provider_seconds: float
     error_response: Callable[[str, Failure], Response]
     authenticate: Callable[..., Principal]
-    # 查询参数与请求头；返回值带 `feature`，原样交给 `usage`。
+    # 查询参数与请求头；返回值带 `feature`，原样交给 `parse` 与 `usage`。
     check_request: Callable[[Request, Context], Any]
-    # 正文 → 校验过的请求，带 `model`。
-    parse: Callable[[bytes, Any], Awaitable[Any]]
+    # (正文, settings, `check_request` 的返回值) → 校验过的请求，带 `model`。
+    parse: Callable[[bytes, Any, Any], Awaitable[Any]]
     resolve_model: Callable[..., str]
     key: Callable[[AiRuntime], str | None]
-    # 在线程里执行。
-    serialize: Callable[[Any, str], bytes]
+    # 在线程里执行；结果原样交给 `send`。
+    serialize: Callable[[Any, str], Any]
     # 应答带 `body`，是返回给调用方的原始字节。
-    send: Callable[[bytes, str, float, Context], Awaitable[Any]]
+    send: Callable[[Any, str, float, Context], Awaitable[Any]]
     # (应答, `check_request` 的返回值, 模型代码, context) → 用量载荷。
     usage: Callable[[Any, Any, str, Context], dict[str, Any]]
     persist_usage: Callable[..., Awaitable[str]]
+    # 密钥头的值必须以它开头，去掉它才是密钥（如 `Bearer `）。
+    key_prefix: str = ""
+    # Hub 自己的供应商密钥没配时记一条 CRITICAL；None 不记。
+    key_missing_log: str | None = None
 
 
 def error_response(request_id: str, failure: Failure, content: Any) -> JSONResponse:
@@ -198,12 +218,13 @@ async def _authenticate(
     keys = headers.getlist(route.key_header)
     clients = headers.getlist("x-acuven-client-id")
     # 归属只由一把密钥决定：重复的头不挑其中一个。
-    if len(keys) != 1 or len(clients) != 1:
+    if len(keys) != 1 or len(clients) != 1 or not keys[0].startswith(route.key_prefix):
         raise Failure("AI_AUTH_FAILED")
+    token = keys[0].removeprefix(route.key_prefix)
     try:
         async with asyncio.timeout(limit):
             return await runtime.executor.run(
-                route.authenticate, runtime.session_factory, client_id=clients[0], token=keys[0]
+                route.authenticate, runtime.session_factory, client_id=clients[0], token=token
             )
     except AuthenticationFailed:
         raise Failure("AI_AUTH_FAILED") from None
@@ -233,6 +254,13 @@ def content_length(headers: Headers, maximum: int) -> int:
     if length > maximum:
         raise Failure("PAYLOAD_TOO_LARGE")
     return length
+
+
+def log_sdk_retry(logger: logging.Logger, headers: Headers, context: Context) -> None:
+    """The SDK's own retry count, when it is a non-negative integer (§2.0「等待与重试」)."""
+    value = headers.get(SDK_RETRY_COUNT_HEADER)
+    if value is not None and _RETRY_COUNT_PATTERN.fullmatch(value) is not None:
+        logger.info(SDK_RETRY_LOG, extra={**context.fields(), "retry_count": int(value)})
 
 
 def _busy(route: Route, context: Context) -> Failure:
@@ -295,12 +323,16 @@ async def _handle(request: Request, route: Route, request_id: str, started: floa
                 route,
                 context,
             )
-            parsed = await route.parse(body, settings)
+            parsed = await route.parse(body, settings, headers)
             del body
             model_code = await _resolve(route, runtime, parsed.model, auth_limit)
             context.model = model_code
             key = route.key(runtime)
             if key is None:
+                if route.key_missing_log is not None:
+                    route.logger.critical(
+                        route.key_missing_log, extra=context.fields("AI_PROVIDER_NOT_CONFIGURED")
+                    )
                 raise Failure("AI_PROVIDER_NOT_CONFIGURED")
             payload = await asyncio.to_thread(route.serialize, parsed, model_code)
             del parsed

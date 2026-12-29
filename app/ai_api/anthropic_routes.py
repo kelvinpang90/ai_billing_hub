@@ -12,12 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from typing import Any, Final
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
-from starlette.datastructures import Headers
 
 from app.ai_api import standard_route
 from app.ai_api.access import authenticate, resolve_model
@@ -43,7 +41,13 @@ from app.ai_api.billing_model import reported_model
 from app.ai_api.client_rules import usage_payload
 from app.ai_api.outbox import persist_usage
 from app.ai_api.routes import AiRuntime
-from app.ai_api.standard_route import RESULT_UNKNOWN_LOG, Route, error_response, serve
+from app.ai_api.standard_route import (
+    RESULT_UNKNOWN_LOG,
+    Route,
+    error_response,
+    log_sdk_retry,
+    serve,
+)
 from app.ai_api.standard_route import Context as _Context
 from app.ai_api.standard_route import Failure as _Failure
 from app.ai_api.standard_route import invalid as _invalid
@@ -58,15 +62,13 @@ _ERRORS: Final = standard_route.ERRORS
 BUSY_LOG: Final = standard_route.BUSY_LOG
 CANCELLED: Final = standard_route.CANCELLED
 RETRY_AFTER_HEADER: Final = "retry-after"
-SDK_RETRY_COUNT_HEADER: Final = "x-stainless-retry-count"
+SDK_RETRY_COUNT_HEADER: Final = standard_route.SDK_RETRY_COUNT_HEADER
 # 剩余给供应商的时间不足它时不发请求，返回 AI_BUSY（登记时定）。模块常量，测试可替换。
 MIN_PROVIDER_SECONDS = 5.0
 
 RESPONSE_AUDIT_LOG: Final = "AI provider response audit failed"
 PROVIDER_RATE_LIMITED_LOG: Final = "AI provider rate limited"
-SDK_RETRY_LOG: Final = "AI standard request retried by SDK"
-
-_RETRY_COUNT_PATTERN: Final = re.compile(r"[0-9]{1,6}")
+SDK_RETRY_LOG: Final = standard_route.SDK_RETRY_LOG
 
 _ERROR_TYPES: Final = {
     400: "invalid_request_error",
@@ -138,14 +140,8 @@ def _hub_key(runtime: AiRuntime) -> str | None:
     return runtime.key()
 
 
-def _log_sdk_retry(headers: Headers, context: _Context) -> None:
-    value = headers.get(SDK_RETRY_COUNT_HEADER)
-    if value is not None and _RETRY_COUNT_PATTERN.fullmatch(value) is not None:
-        logger.info(SDK_RETRY_LOG, extra={**context.fields(), "retry_count": int(value)})
-
-
 def _check_request(request: Request, context: _Context) -> RequestHeaders:
-    _log_sdk_retry(request.headers, context)
+    log_sdk_retry(logger, request.headers, context)
     try:
         validate_query(request.query_params.multi_items())
         return validate_request_headers(request.headers.items())
@@ -153,7 +149,7 @@ def _check_request(request: Request, context: _Context) -> RequestHeaders:
         raise _invalid(error.path) from None
 
 
-async def _parse(body: bytes, settings: Any) -> Any:
+async def _parse(body: bytes, settings: Any, headers: RequestHeaders) -> Any:
     try:
         return await asyncio.to_thread(parse_request, body, settings.ai_standard_max_output_tokens)
     except AnthropicRequestError as error:

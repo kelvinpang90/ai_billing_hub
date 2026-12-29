@@ -219,6 +219,44 @@ def test_ai_healthz_checks_its_database_before_the_key_file() -> None:
     assert response.json()["error"]["code"] == "AI_STORE_UNAVAILABLE"
 
 
+@pytest.mark.parametrize("openai_key_file", ["", "/missing-openai.key"], ids=["unset", "missing"])
+def test_ai_healthz_does_not_depend_on_the_openai_key(tmp_path, openai_key_file: str) -> None:
+    """设计闸门 #927 v3 §2.8：OpenAI 密钥没配时只有转写返回 AI_PROVIDER_NOT_CONFIGURED。"""
+    key_file = tmp_path / "anthropic.key"
+    key_file.write_text("test-key", encoding="utf-8")
+    app = create_app(
+        Settings(
+            database_url="sqlite+pysqlite:///:memory:",
+            ai_anthropic_key_file=str(key_file),
+            ai_openai_key_file=openai_key_file,
+        )
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/healthz/ai")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"status": "ok"}
+
+
+def test_readyz_does_not_depend_on_the_openai_key(tmp_path) -> None:
+    key_file = tmp_path / "openai.key"
+    key_file.write_text("test-key", encoding="utf-8")
+    results = []
+    for openai_key_file in ("", "/missing-openai.key", str(key_file)):
+        app = create_app(
+            Settings(database_url="", redis_url="", ai_openai_key_file=openai_key_file)
+        )
+        app.state.engine = create_engine("sqlite+pysqlite:///:memory:")
+        with TestClient(app) as client:
+            response = client.get("/readyz")
+        results.append((response.status_code, response.json()["data"]))
+
+    assert (
+        results == [(200, {"status": "degraded", "database": "ok", "redis": "not_configured"})] * 3
+    )
+
+
 def test_billing_healthz_has_the_readyz_contract() -> None:
     app = create_app(Settings(database_url="", redis_url=""))
     app.state.engine = create_engine("sqlite+pysqlite:///:memory:")
