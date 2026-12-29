@@ -55,6 +55,8 @@ PATH: Final = "/anthropic/v1/messages"
 # 边缘 nginx 自己产生的错误与这里的头、文案一致，边缘用例按这些名字核对。
 REQUEST_ID_HEADER: Final = standard_route.REQUEST_ID_HEADER
 _ERRORS: Final = standard_route.ERRORS
+BUSY_LOG: Final = standard_route.BUSY_LOG
+CANCELLED: Final = standard_route.CANCELLED
 RETRY_AFTER_HEADER: Final = "retry-after"
 SDK_RETRY_COUNT_HEADER: Final = "x-stainless-retry-count"
 # 剩余给供应商的时间不足它时不发请求，返回 AI_BUSY（登记时定）。模块常量，测试可替换。
