@@ -27,6 +27,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, Session, mapped_column, sessionmaker
 
+from app.ai_api.client_rules import AUDIO_USAGE_TYPE
 from app.ai_api.database import AiDatabaseCapacityExceeded, AiDatabaseExecutor
 from app.models import tenancy as _tenancy_models  # noqa: F401
 from app.models.base import Base
@@ -138,6 +139,38 @@ def _pending_row(payload: dict[str, Any], tenant_id: int, project_id: int) -> Ai
     )
 
 
+def usage_log_fields(
+    payload: dict[str, Any], *, ai_request_id: str, commit_outcome: str
+) -> dict[str, Any]:
+    """The fields of an unpersisted-usage log line, which `ops.held_import` reads back.
+
+    设计闸门 #927 v3 §2.5：按 `usage_type` 取字段。按秒的写供应商、计量类型与数量，
+    不写四个 token 字段；token 用量（载荷里没有或是别的 `usage_type`）的字段照旧。
+    """
+    fields: dict[str, Any] = {
+        "event_id": payload["event_id"],
+        "ai_request_id": ai_request_id,
+        "feature": payload["feature"],
+        "tenant_public_id": payload["tenant_id"],
+        "project_public_id": payload["project_id"],
+        "model": payload["model"],
+    }
+    if payload.get("usage_type") == AUDIO_USAGE_TYPE:
+        fields["provider"] = payload["provider"]
+        fields["usage_type"] = payload["usage_type"]
+        fields["usage_quantity"] = payload["quantity"]
+    else:
+        fields["usage_input"] = payload["input_tokens"]
+        fields["usage_output"] = payload["output_tokens"]
+        fields["usage_cache_write"] = payload["cache_creation_input_tokens"]
+        fields["usage_cache_read"] = payload["cache_read_input_tokens"]
+    fields["occurred_at"] = payload["occurred_at"]
+    fields["commit_outcome"] = commit_outcome
+    if "conversation_id" in payload:
+        fields["conversation_id"] = payload["conversation_id"]
+    return fields
+
+
 def write_pending(
     factory: sessionmaker[Session],
     *,
@@ -198,23 +231,9 @@ async def persist_usage(
             return
         recorded = True
         item = replace(held_item, commit_outcome=outcome)
-        payload = item.payload
-        fields = {
-            "event_id": payload["event_id"],
-            "ai_request_id": item.ai_request_id,
-            "feature": payload["feature"],
-            "tenant_public_id": payload["tenant_id"],
-            "project_public_id": payload["project_id"],
-            "model": payload["model"],
-            "usage_input": payload["input_tokens"],
-            "usage_output": payload["output_tokens"],
-            "usage_cache_write": payload["cache_creation_input_tokens"],
-            "usage_cache_read": payload["cache_read_input_tokens"],
-            "occurred_at": payload["occurred_at"],
-            "commit_outcome": outcome,
-        }
-        if "conversation_id" in payload:
-            fields["conversation_id"] = payload["conversation_id"]
+        fields = usage_log_fields(
+            item.payload, ai_request_id=item.ai_request_id, commit_outcome=outcome
+        )
         logger.critical("AI usage not persisted", extra=fields)
         held_buffer.put(item)
 

@@ -17,7 +17,7 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai_api.database import AiDatabaseCapacityExceeded, AiDatabaseExecutor
-from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus
+from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus, usage_log_fields
 
 logger = logging.getLogger(__name__)
 
@@ -32,24 +32,9 @@ class HeldUsage:
 
 
 def log_fields(item: HeldUsage) -> dict[str, Any]:
-    p = item.payload
-    fields = {
-        "event_id": p["event_id"],
-        "ai_request_id": item.ai_request_id,
-        "feature": p["feature"],
-        "tenant_public_id": p["tenant_id"],
-        "project_public_id": p["project_id"],
-        "model": p["model"],
-        "usage_input": p["input_tokens"],
-        "usage_output": p["output_tokens"],
-        "usage_cache_write": p["cache_creation_input_tokens"],
-        "usage_cache_read": p["cache_read_input_tokens"],
-        "occurred_at": p["occurred_at"],
-        "commit_outcome": item.commit_outcome,
-    }
-    if "conversation_id" in p:
-        fields["conversation_id"] = p["conversation_id"]
-    return fields
+    return usage_log_fields(
+        item.payload, ai_request_id=item.ai_request_id, commit_outcome=item.commit_outcome
+    )
 
 
 class HeldBuffer:
