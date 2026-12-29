@@ -109,6 +109,35 @@ def test_the_ai_standard_settings_have_upper_bounds() -> None:
         Settings(ai_standard_large_request_wait_seconds=5.01)
 
 
+AI_TRANSCRIPTION_LIMITS = {
+    "ai_transcription_max_request_bytes": 17_825_792,
+    "ai_transcription_max_audio_seconds": 1_500,
+}
+
+
+def test_the_ai_transcription_settings_default_to_the_approved_design_values() -> None:
+    settings = Settings()
+
+    assert settings.ai_openai_key_file == ""
+    assert settings.ai_transcription_max_request_bytes == 17_825_792
+    assert settings.ai_transcription_max_audio_seconds == 300
+
+
+def test_the_ai_transcription_limits_must_be_positive_and_have_upper_bounds() -> None:
+    for field, upper in AI_TRANSCRIPTION_LIMITS.items():
+        for bad in (0, -1, upper + 1):
+            with pytest.raises(ValidationError):
+                Settings(**{field: bad})
+        assert getattr(Settings(**{field: upper}), field) == upper
+        assert getattr(Settings(**{field: 1}), field) == 1
+
+
+def test_the_openai_key_file_comes_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("BILLING_AI_OPENAI_KEY_FILE", "/run/secrets/billing_openai_key")
+
+    assert Settings().ai_openai_key_file == "/run/secrets/billing_openai_key"
+
+
 def test_the_large_request_threshold_must_not_exceed_the_body_limit() -> None:
     fits = Settings(
         ai_standard_max_request_bytes=2_000_000, ai_standard_large_request_bytes=2_000_000

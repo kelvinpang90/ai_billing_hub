@@ -20,6 +20,7 @@ REQUEST_FILES = {
     "anthropic_request.py",
     "audio_request.py",
     "anthropic_provider.py",
+    "openai_provider.py",
     "outbox.py",
     "database.py",
     "held.py",
