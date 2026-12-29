@@ -17122,7 +17122,7 @@ tasks:
     title: 用官方 OpenAI SDK 验证语音接口，并验证从转写到入账的整条链路
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §7：用官方 OpenAI Python SDK 对着真实启动的应用跑，再在 MySQL 上从转写一路跑到账本；OpenAI 一侧用模拟。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-283
       - AIH-TASK-284
