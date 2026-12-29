@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 
 import pytest
 from sqlalchemy import select
 from test_ai_delivery import add_row, read
 
 from app.ai_api import ops
-from app.ai_api.client_rules import CONVERSATION_ID_PATTERN
+from app.ai_api.client_rules import CONVERSATION_ID_PATTERN, audio_usage_payload, usage_payload
 from app.ai_api.ops import held_discard, held_import, held_release, review_ack
-from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus
+from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus, usage_log_fields
+from app.core.logging import JsonFormatter
 from app.models.auth import AuditAction, AuditLog
 from app.schemas.usage_ingest import REQUEST_ID_PATTERN
 
@@ -267,6 +269,180 @@ def test_import_stores_the_conversation_id_in_the_held_row(mysql_world) -> None:
         )
     assert json.loads(created.payload_json)["conversation_id"] == "conv-42"
     assert read(mysql_world, row).status is AiUsageOutboxStatus.PENDING
+    assert len(audits(mysql_world)) == before + 1
+
+
+# --- 按秒的用量（设计闸门 #927 v3 §2.5、§7「按秒用量的暂存」） ---
+
+AUDIO_EVENT_ID = "01J0000000000000000000000E"
+TENANT_PUBLIC_ID = "00000000-0000-4000-8000-000000000001"
+PROJECT_PUBLIC_ID = "00000000-0000-4000-8000-000000000002"
+
+
+def _rendered_log_line(payload: dict, commit_outcome: str = "unknown") -> str:
+    """The line the JSON formatter writes for an unpersisted usage, as an operator copies it."""
+    fields = usage_log_fields(
+        payload, ai_request_id="01J0000000000000000000000A", commit_outcome=commit_outcome
+    )
+    record = logging.getLogger("app.ai_api.outbox").makeRecord(
+        "app.ai_api.outbox",
+        logging.CRITICAL,
+        __file__,
+        0,
+        "AI usage not persisted",
+        None,
+        None,
+        extra=fields,
+    )
+    return JsonFormatter().format(record)
+
+
+def _audio_payload(
+    quantity: str = "14.65",
+    *,
+    event_id: str = AUDIO_EVENT_ID,
+    tenant_id: str = TENANT_PUBLIC_ID,
+    project_id: str = PROJECT_PUBLIC_ID,
+    conversation_id: str | None = None,
+) -> dict:
+    return audio_usage_payload(
+        tenant_id=tenant_id,
+        project_id=project_id,
+        feature="industry_demo.transcribe",
+        request_id="01J0000000000000000000000A",
+        model="gpt-transcribe",
+        quantity=quantity,
+        event_id=event_id,
+        occurred_at=dt.datetime(2026, 10, 16, 2, tzinfo=dt.UTC),
+        conversation_id=conversation_id,
+    )
+
+
+def _token_payload(conversation_id: str | None = None) -> dict:
+    return usage_payload(
+        tenant_id=TENANT_PUBLIC_ID,
+        project_id=PROJECT_PUBLIC_ID,
+        feature="crm.contact_summary",
+        request_id="01J0000000000000000000000A",
+        model="claude-sonnet-5-5",
+        input_tokens=1,
+        output_tokens=2,
+        cache_creation_input_tokens=3,
+        cache_read_input_tokens=4,
+        event_id=AUDIO_EVENT_ID,
+        occurred_at=dt.datetime(2026, 10, 16, 2, tzinfo=dt.UTC),
+        conversation_id=conversation_id,
+    )
+
+
+def _audio_line(**overrides: object) -> str:
+    fields = json.loads(_rendered_log_line(_audio_payload()))
+    for key, value in overrides.items():
+        if value is _ABSENT:
+            fields.pop(key, None)
+        else:
+            fields[key] = value
+    return json.dumps(fields)
+
+
+_ABSENT = object()
+
+
+def _bytes(payload: dict) -> str:
+    return json.dumps(payload, separators=(",", ":"))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _audio_payload(),
+        _audio_payload("15"),
+        _audio_payload("0.00000001"),
+        _audio_payload("86400", conversation_id="conv-42"),
+        _token_payload(),
+        _token_payload("conv-42"),
+    ],
+    ids=["audio", "audio-whole", "audio-smallest", "audio-conversation", "token", "token-conv"],
+)
+def test_a_logged_usage_imports_back_to_the_same_bytes(payload: dict) -> None:
+    item, error, label = ops._parse_import(_rendered_log_line(payload))
+    assert (error, label) == ("", AUDIO_EVENT_ID)
+    assert item is not None
+    assert _bytes(item.payload) == _bytes(payload)
+
+
+def test_import_keeps_the_logged_quantity_string_without_recomputing_it() -> None:
+    item, _, _ = ops._parse_import(_audio_line(usage_quantity="14.650"))
+    assert item is not None and item.payload["quantity"] == "14.650"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"provider": "anthropic"}, "invalid provider"),
+        ({"provider": None}, "invalid provider"),
+        ({"provider": _ABSENT}, "missing required field"),
+        ({"usage_quantity": _ABSENT}, "missing required field"),
+        ({"usage_quantity": 15}, "invalid usage"),
+        ({"usage_quantity": 14.65}, "invalid usage"),
+        ({"usage_quantity": True}, "invalid usage"),
+        ({"usage_quantity": None}, "invalid usage"),
+        ({"usage_quantity": ""}, "invalid usage"),
+        ({"usage_quantity": "0"}, "invalid usage"),
+        ({"usage_quantity": "0.00000000"}, "invalid usage"),
+        ({"usage_quantity": "-1"}, "invalid usage"),
+        ({"usage_quantity": "1e1"}, "invalid usage"),
+        ({"usage_quantity": "1.123456789"}, "invalid usage"),
+        ({"usage_quantity": "1000000000000"}, "invalid usage"),
+        ({"usage_quantity": " 15"}, "invalid usage"),
+        ({"usage_type": "LLM_TOKEN"}, "unsupported usage_type"),
+        ({"usage_type": "IMAGE_GENERATION"}, "unsupported usage_type"),
+        ({"usage_type": "audio_second"}, "unsupported usage_type"),
+        ({"usage_type": None}, "unsupported usage_type"),
+        ({"usage_input": 1}, "mixed usage fields"),
+        ({"usage_cache_read": 0}, "mixed usage fields"),
+        ({"model": " bad"}, "invalid model"),
+        ({"commit_outcome": "written"}, "invalid commit_outcome"),
+        ({"conversation_id": "bad id"}, "invalid conversation_id"),
+    ],
+)
+def test_import_rejects_an_invalid_audio_line(overrides: dict[str, object], error: str) -> None:
+    assert ops._parse_import(_audio_line(**overrides)) == (None, error, AUDIO_EVENT_ID)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"usage_quantity": "15"}, {"provider": "openai"}, {"provider": "anthropic"}],
+)
+def test_import_rejects_a_token_line_with_audio_fields(overrides: dict[str, object]) -> None:
+    assert ops._parse_import(_plain_line(**overrides)) == (
+        None,
+        "mixed usage fields",
+        "01J0000000000000000000000C",
+    )
+
+
+def test_import_creates_a_held_audio_row_with_the_logged_payload(mysql_world) -> None:
+    payload = _audio_payload(
+        "14.65",
+        tenant_id=mysql_world.tenant_public_id,
+        project_id=mysql_world.project_public_id,
+        conversation_id="conv-42",
+    )
+    before = len(audits(mysql_world))
+
+    result = held_import(
+        mysql_world.factory, [_rendered_log_line(payload)], reason="recover", clock=lambda: NOW
+    )
+
+    assert [item.operation for item in result] == ["created"]
+    with mysql_world.factory() as session:
+        created = session.scalar(
+            select(AiUsageOutbox).where(AiUsageOutbox.event_id == AUDIO_EVENT_ID)
+        )
+    assert created.status is AiUsageOutboxStatus.HELD
+    assert created.payload_json == _bytes(payload)
+    assert created.feature == "industry_demo.transcribe"
     assert len(audits(mysql_world)) == before + 1
 
 

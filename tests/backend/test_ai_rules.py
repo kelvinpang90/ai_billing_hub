@@ -7,16 +7,23 @@ import hmac
 import json
 import re
 import time
+from decimal import Decimal
 
 import httpx2
 import pytest
 from pydantic import ValidationError
 
 from app.ai_api.client_rules import (
+    AUDIO_SECONDS_MISMATCH,
+    AUDIO_SECONDS_UNUSABLE,
     MAX_TOKENS,
     MODEL_PATTERN,
+    QUANTITY_PATTERN,
+    audio_quantity,
+    audio_usage_payload,
     canonical_request,
     error_outcome,
+    normalize_quantity,
     receipt_acknowledges,
     sign,
     signed_headers,
@@ -31,6 +38,7 @@ from app.ai_api.provider import (
 )
 from app.schemas.usage_ingest import MAX_TOKENS as INGEST_MAX_TOKENS
 from app.schemas.usage_ingest import MODEL_PATTERN as INGEST_MODEL_PATTERN
+from app.schemas.usage_ingest import QUANTITY_PATTERN as INGEST_QUANTITY_PATTERN
 from app.services.integration_auth import verify_signature
 
 
@@ -398,6 +406,188 @@ def test_provider_wall_clock_budget_cuts_off_a_body_trickling_in_chunks() -> Non
 def test_provider_constants_match_ingestion_contract() -> None:
     assert MAX_TOKENS == INGEST_MAX_TOKENS
     assert MODEL_PATTERN == INGEST_MODEL_PATTERN
+
+
+def test_quantity_pattern_matches_the_ingest_side() -> None:
+    assert QUANTITY_PATTERN == INGEST_QUANTITY_PATTERN
+
+
+def test_token_usage_payload_bytes_are_unchanged() -> None:
+    payload = usage_payload(
+        tenant_id="tenant-public",
+        project_id="project-public",
+        feature="crm.contact_summary",
+        request_id=EVENT_ID,
+        model="claude-sonnet-4-6",
+        input_tokens=1,
+        output_tokens=2,
+        cache_creation_input_tokens=3,
+        cache_read_input_tokens=4,
+        event_id=EVENT_ID,
+        occurred_at=dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+    )
+    assert json.dumps(payload, separators=(",", ":")) == (
+        '{"schema_version":"1.0","event_id":"01J00000000000000000000000",'
+        '"request_id":"01J00000000000000000000000","feature":"crm.contact_summary",'
+        '"tenant_id":"tenant-public","project_id":"project-public","provider":"anthropic",'
+        '"model":"claude-sonnet-4-6","usage_type":"LLM_TOKEN","input_tokens":1,'
+        '"output_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,'
+        '"occurred_at":"2026-01-01T00:00:00.000000Z"}'
+    )
+
+
+# 设计闸门 #927 v3 §2.5 的例子与 §7「数量的写法」的合格值：(应答的秒数, 应得的 quantity)。
+VALID_SECONDS = [
+    (Decimal("15"), "15"),
+    (Decimal("295"), "295"),
+    (Decimal("1e1"), "10"),
+    (Decimal("14.649999999999999"), "14.65"),
+    (Decimal("14.65"), "14.65"),
+    (Decimal("15.50"), "15.5"),
+    (Decimal("15.0"), "15"),
+    (Decimal("1.123456781"), "1.12345679"),
+    (Decimal("1.12345678"), "1.12345678"),
+    (Decimal("0.000000001"), "0.00000001"),
+    (Decimal("1E-20"), "0.00000001"),
+    (Decimal("86400"), "86400"),
+    (Decimal("86399.999999991"), "86400"),
+]
+UNUSABLE_SECONDS = [
+    None,
+    Decimal("0"),
+    Decimal("-0"),
+    Decimal("0E-10"),
+    Decimal("-1"),
+    Decimal("-0.000000001"),
+    Decimal("86400.000000001"),
+    Decimal("86401"),
+    Decimal("1e10"),
+    Decimal("NaN"),
+    Decimal("sNaN"),
+    Decimal("Infinity"),
+    Decimal("-Infinity"),
+    True,
+    False,
+    "15",
+    15,
+    15.0,
+    {"seconds": 15},
+]
+
+
+@pytest.mark.parametrize(("seconds", "expected"), VALID_SECONDS)
+def test_normalize_quantity_follows_the_design_examples(seconds: Decimal, expected: str) -> None:
+    assert normalize_quantity(seconds) == expected
+    assert re.fullmatch(INGEST_QUANTITY_PATTERN, expected)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        Decimal("-1"),
+        Decimal("-0"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("1e12"),
+        Decimal("1e60"),
+        1.5,
+        "1",
+    ],
+)
+def test_normalize_quantity_refuses_what_the_ingest_side_would_reject(value: object) -> None:
+    assert normalize_quantity(value) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("seconds", "expected"), VALID_SECONDS)
+def test_audio_quantity_uses_the_response_seconds(seconds: Decimal, expected: str) -> None:
+    assert audio_quantity(seconds, seconds) == (expected, None)
+
+
+@pytest.mark.parametrize("seconds", UNUSABLE_SECONDS, ids=repr)
+def test_audio_quantity_falls_back_to_the_measured_whole_seconds(seconds: object) -> None:
+    assert audio_quantity(seconds, Decimal("13.80")) == ("14", AUDIO_SECONDS_UNUSABLE)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("measured", "expected"),
+    [(Decimal("14"), "14"), (Decimal("0.000001"), "1"), (Decimal("299.999"), "300")],
+)
+def test_the_fallback_rounds_the_measured_length_up(measured: Decimal, expected: str) -> None:
+    assert audio_quantity(None, measured) == (expected, AUDIO_SECONDS_UNUSABLE)
+
+
+@pytest.mark.parametrize(
+    ("response", "measured", "warning"),
+    [
+        (Decimal("15"), Decimal("14.65"), None),
+        (Decimal("295"), Decimal("294.24"), None),
+        # Exactly 2 seconds apart is not more than 2.
+        (Decimal("20"), Decimal("18"), None),
+        # More than 2 seconds but within 5% of the response.
+        (Decimal("100"), Decimal("97.9"), None),
+        (Decimal("100"), Decimal("95"), None),
+        (Decimal("100"), Decimal("94.9"), AUDIO_SECONDS_MISMATCH),
+        (Decimal("20"), Decimal("17.9"), AUDIO_SECONDS_MISMATCH),
+        # A forged header: the measured length is far below what OpenAI processed.
+        (Decimal("600"), Decimal("1"), AUDIO_SECONDS_MISMATCH),
+        (Decimal("1"), Decimal("300"), AUDIO_SECONDS_MISMATCH),
+    ],
+)
+def test_audio_quantity_reports_a_large_difference_and_still_bills_the_response(
+    response: Decimal, measured: Decimal, warning: str | None
+) -> None:
+    assert audio_quantity(response, measured) == (normalize_quantity(response), warning)
+
+
+@pytest.mark.parametrize("measured", [13.8, 14, "14", None, Decimal("NaN")], ids=repr)
+def test_audio_quantity_takes_only_a_finite_decimal_measurement(measured: object) -> None:
+    with pytest.raises(TypeError):
+        audio_quantity(Decimal("15"), measured)  # type: ignore[arg-type]
+
+
+def test_audio_usage_payload_follows_the_contract_and_has_no_token_field() -> None:
+    payload = audio_usage_payload(
+        tenant_id="tenant-public",
+        project_id="project-public",
+        feature="industry_demo.transcribe",
+        request_id=EVENT_ID,
+        model="gpt-transcribe",
+        quantity="14.65",
+        event_id=EVENT_ID,
+        occurred_at=dt.datetime(2026, 1, 1, 8, tzinfo=dt.timezone(dt.timedelta(hours=8))),
+    )
+    assert json.dumps(payload, separators=(",", ":")) == (
+        '{"schema_version":"1.0","event_id":"01J00000000000000000000000",'
+        '"request_id":"01J00000000000000000000000","feature":"industry_demo.transcribe",'
+        '"tenant_id":"tenant-public","project_id":"project-public","provider":"openai",'
+        '"model":"gpt-transcribe","usage_type":"AUDIO_SECOND","quantity":"14.65",'
+        '"unit":"SECOND","occurred_at":"2026-01-01T00:00:00.000000Z"}'
+    )
+    assert not any("token" in key for key in payload)
+    with_conversation = audio_usage_payload(
+        tenant_id="tenant-public",
+        project_id="project-public",
+        feature="industry_demo.transcribe",
+        request_id=EVENT_ID,
+        model="gpt-transcribe",
+        quantity="15",
+        conversation_id="conv-42",
+    )
+    assert with_conversation["conversation_id"] == "conv-42"
+    assert re.fullmatch(r"[0-7][0-9A-HJKMNP-TV-Z]{25}", with_conversation["event_id"])
+
+
+@pytest.mark.parametrize("quantity", ["1e1", "-1", "1.123456789", "", " 15", Decimal("15"), 15])
+def test_audio_usage_payload_refuses_an_unnormalized_quantity(quantity: object) -> None:
+    with pytest.raises(ValueError):
+        audio_usage_payload(
+            tenant_id="t",
+            project_id="p",
+            feature="industry_demo.transcribe",
+            request_id=EVENT_ID,
+            model="gpt-transcribe",
+            quantity=quantity,  # type: ignore[arg-type]
+        )
 
 
 def test_anthropic_key_file_is_unconfigured_when_missing_or_blank(tmp_path) -> None:

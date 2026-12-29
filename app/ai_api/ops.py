@@ -10,12 +10,19 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Final
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.ai_api.client_rules import CONVERSATION_ID_PATTERN
+from app.ai_api.client_rules import (
+    AUDIO_PROVIDER,
+    AUDIO_UNIT,
+    AUDIO_USAGE_TYPE,
+    CONVERSATION_ID_PATTERN,
+    quantity_is_valid,
+)
 from app.ai_api.database import create_ai_database_engine, create_ai_session_factory
 from app.ai_api.messages import MAX_FEATURE_LENGTH
 from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus
@@ -31,6 +38,18 @@ _ULID = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
 _FEATURE = re.compile(r"^[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$")
 _MAX_TOKENS: Final = 10**12
+_COMMON_LOG_FIELDS: Final = (
+    "event_id",
+    "ai_request_id",
+    "feature",
+    "tenant_public_id",
+    "project_public_id",
+    "model",
+    "occurred_at",
+    "commit_outcome",
+)
+_TOKEN_LOG_FIELDS: Final = ("usage_input", "usage_output", "usage_cache_write", "usage_cache_read")
+_AUDIO_LOG_FIELDS: Final = ("provider", "usage_type", "usage_quantity")
 logger = logging.getLogger(__name__)
 
 type Clock = Callable[[], dt.datetime]
@@ -81,6 +100,44 @@ class ImportItem:
         if self.conversation_id is not None:
             payload["conversation_id"] = self.conversation_id
         return payload
+
+
+@dataclass(frozen=True)
+class AudioImportItem:
+    event_id: str
+    request_id: str
+    tenant_public_id: str
+    project_public_id: str
+    feature: str
+    model: str
+    quantity: str
+    occurred_at: str
+    commit_outcome: str
+    conversation_id: str | None = None
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        # Same shape as `audio_usage_payload`; the quantity is the log's string, never recomputed.
+        payload: dict[str, Any] = {
+            "schema_version": "1.0",
+            "event_id": self.event_id,
+            "request_id": self.request_id,
+            "feature": self.feature,
+            "tenant_id": self.tenant_public_id,
+            "project_id": self.project_public_id,
+            "provider": AUDIO_PROVIDER,
+            "model": self.model,
+            "usage_type": AUDIO_USAGE_TYPE,
+            "quantity": self.quantity,
+            "unit": AUDIO_UNIT,
+            "occurred_at": self.occurred_at,
+        }
+        if self.conversation_id is not None:
+            payload["conversation_id"] = self.conversation_id
+        return payload
+
+
+type ImportRecord = ImportItem | AudioImportItem
 
 
 def _reason(reason: str) -> str | None:
@@ -350,7 +407,7 @@ def review_ack(
     return tuple(results)
 
 
-def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
+def _parse_import(line: str) -> tuple[ImportRecord | None, str, str | None]:
     try:
         document = json.loads(line)
     except (TypeError, json.JSONDecodeError):
@@ -361,21 +418,17 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
     label = event_id if isinstance(event_id, str) else None
     if document.get("message") != "AI usage not persisted":
         return None, "unexpected message", label
-    values = (
-        "event_id",
-        "ai_request_id",
-        "feature",
-        "tenant_public_id",
-        "project_public_id",
-        "model",
-        "usage_input",
-        "usage_output",
-        "usage_cache_write",
-        "usage_cache_read",
-        "occurred_at",
-        "commit_outcome",
+    # 设计闸门 #927 v3 §2.5：没有 usage_type 的是 token 日志（含旧日志），AUDIO_SECOND 是按秒的；
+    # 其他类型与两种字段混写都拒绝。
+    audio = "usage_type" in document
+    if audio and document["usage_type"] != AUDIO_USAGE_TYPE:
+        return None, "unsupported usage_type", label
+    own, other = (
+        (_AUDIO_LOG_FIELDS, _TOKEN_LOG_FIELDS) if audio else (_TOKEN_LOG_FIELDS, _AUDIO_LOG_FIELDS)
     )
-    if any(key not in document for key in values):
+    if any(key in document for key in other):
+        return None, "mixed usage fields", label
+    if any(key not in document for key in (*_COMMON_LOG_FIELDS, *own)):
         return None, "missing required field", label
     if not isinstance(event_id, str) or _ULID.fullmatch(event_id) is None:
         return None, "invalid event_id", label
@@ -406,9 +459,18 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
         valid_scope = False
     if not valid_scope:
         return None, "invalid public identity", event_id
-    usages = tuple(document[key] for key in values[6:10])
-    if any(type(value) is not int or not 0 <= value <= _MAX_TOKENS for value in usages):
-        return None, "invalid usage", event_id
+    if audio:
+        if document["provider"] != AUDIO_PROVIDER:
+            return None, "invalid provider", event_id
+        quantity = document["usage_quantity"]
+        # Already normalized when logged: checked against the ingest format, never recomputed.
+        if not quantity_is_valid(quantity) or not Decimal(quantity) > 0:
+            return None, "invalid usage", event_id
+        usages: tuple[Any, ...] = (quantity,)
+    else:
+        usages = tuple(document[key] for key in _TOKEN_LOG_FIELDS)
+        if any(type(value) is not int or not 0 <= value <= _MAX_TOKENS for value in usages):
+            return None, "invalid usage", event_id
     occurred_at = document["occurred_at"]
     try:
         parsed_time = dt.datetime.fromisoformat(occurred_at.replace("Z", "+00:00"))
@@ -428,8 +490,9 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
         or re.fullmatch(CONVERSATION_ID_PATTERN, conversation_id) is None
     ):
         return None, "invalid conversation_id", event_id
+    kind = AudioImportItem if audio else ImportItem
     return (
-        ImportItem(
+        kind(
             event_id,
             request_id,
             tenant_id,
@@ -446,7 +509,7 @@ def _parse_import(line: str) -> tuple[ImportItem | None, str, str | None]:
     )
 
 
-def _review_log(item: ImportItem, status: AiUsageOutboxStatus) -> None:
+def _review_log(item: ImportRecord, status: AiUsageOutboxStatus) -> None:
     logger.critical(
         "AI usage entered billing although the request returned 503",
         extra={
@@ -461,7 +524,7 @@ def _review_log(item: ImportItem, status: AiUsageOutboxStatus) -> None:
     )
 
 
-def _import_one(session: Session, item: ImportItem, *, reason: str, now: dt.datetime) -> str:
+def _import_one(session: Session, item: ImportRecord, *, reason: str, now: dt.datetime) -> str:
     identity = session.execute(
         select(Project, Tenant)
         .join(Tenant, Project.tenant_id == Tenant.id)

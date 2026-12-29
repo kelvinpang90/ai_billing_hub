@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import hmac
 from dataclasses import dataclass
+from typing import Final
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -14,6 +15,8 @@ from app.ai_api.billing_model import is_billing_only
 from app.ai_api.models import AiClientKey, AiClientKeyStatus
 from app.models.ai_catalog import AiModel, AiModelAlias, AiProvider, CatalogStatus
 from app.models.tenancy import EffectiveStatus, Project, Tenant, compose_effective_status
+
+DEFAULT_PROVIDER: Final = "anthropic"
 
 
 @dataclass(frozen=True)
@@ -83,12 +86,14 @@ def _authenticate_in(session: Session, *, client_id: str, token: str) -> Princip
     return Principal(key.tenant_id, key.project_id, tenant.public_id, project.public_id)
 
 
-def _resolve_model_in(session: Session, model: str, now: dt.datetime) -> str:
+def _resolve_model_in(
+    session: Session, model: str, now: dt.datetime, provider: str = DEFAULT_PROVIDER
+) -> str:
     direct = session.scalar(
         select(AiModel.code)
         .join(AiProvider, AiProvider.id == AiModel.provider_id)
         .where(
-            AiProvider.code == "anthropic",
+            AiProvider.code == provider,
             AiProvider.status == CatalogStatus.ACTIVE,
             AiModel.code == model,
             AiModel.status == CatalogStatus.ACTIVE,
@@ -106,7 +111,7 @@ def _resolve_model_in(session: Session, model: str, now: dt.datetime) -> str:
                 ),
             )
             .where(
-                AiProvider.code == "anthropic",
+                AiProvider.code == provider,
                 AiProvider.status == CatalogStatus.ACTIVE,
                 AiModelAlias.alias == model,
                 AiModel.status == CatalogStatus.ACTIVE,
@@ -135,14 +140,17 @@ def authenticate(
         return _authenticate_in(session, client_id=client_id, token=token)
 
 
-def resolve_model(factory: sessionmaker[Session], model: str) -> str:
+def resolve_model(
+    factory: sessionmaker[Session], model: str, provider: str = DEFAULT_PROVIDER
+) -> str:
     """The catalog code for a direct code or a live alias, in its own read transaction.
 
-    只供计价的代码（`is_billing_only`）无论直接请求还是经别名都拒绝。
+    只供计价的代码（`is_billing_only`）无论直接请求还是经别名都拒绝。只查 `provider` 名下的
+    模型与别名（设计闸门 #927 v3 §2.5）：一个地址不能调另一家供应商的模型；供应商停用时拒绝。
     """
     now = _now()
     with factory() as session:
-        return _resolve_model_in(session, model, now)
+        return _resolve_model_in(session, model, now, provider)
 
 
 def resolve_access(
