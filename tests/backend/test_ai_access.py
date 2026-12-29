@@ -433,6 +433,130 @@ def test_resolve_access_reports_the_same_failures(
         assert store.catalog_statements() == []
 
 
+# --- 供应商作为参数（设计闸门 #927 v3 §2.5）：一个地址不能调另一家的模型 ---
+
+TRANSCRIBE = "gpt-transcribe"
+
+
+def _seed_openai(store: Store) -> None:
+    now = _now()
+    with store.factory.begin() as session:
+        provider = AiProvider(
+            public_id=str(uuid.uuid4()),
+            code="openai",
+            display_name="OpenAI",
+            status=CatalogStatus.ACTIVE,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(provider)
+        session.flush()
+        model = _model(session, provider, TRANSCRIBE, now)
+        _alias(session, provider, model, "gpt-transcribe-latest", now)
+        _model(session, provider, "gpt-retired", now, CatalogStatus.RETIRED)
+    store.statements.clear()
+
+
+@pytest.mark.parametrize("model", [TRANSCRIBE, "gpt-transcribe-latest"], ids=["direct", "alias"])
+def test_resolve_model_finds_an_openai_model_under_openai(store: Store, model: str) -> None:
+    _seed_openai(store)
+    factory = store.counting_factory()
+
+    assert resolve_model(factory, model, "openai") == TRANSCRIBE
+    assert resolve_model(factory, model, provider="openai") == TRANSCRIBE
+    assert store.sessions == 2
+
+
+@pytest.mark.parametrize("model", [TRANSCRIBE, "gpt-transcribe-latest"], ids=["direct", "alias"])
+def test_the_anthropic_lookup_never_finds_an_openai_model(store: Store, model: str) -> None:
+    _seed_openai(store)
+
+    with pytest.raises(ModelNotAllowed):
+        resolve_model(store.factory, model)
+    with pytest.raises(ModelNotAllowed):
+        resolve_model(store.factory, model, "anthropic")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [MODEL, "claude-x", HAIKU, "claude-haiku-latest"],
+    ids=["direct", "alias", "haiku", "haiku-alias"],
+)
+def test_the_openai_lookup_never_finds_an_anthropic_model(store: Store, model: str) -> None:
+    _seed_openai(store)
+
+    with pytest.raises(ModelNotAllowed):
+        resolve_model(store.factory, model, "openai")
+    # The default is still Anthropic.
+    assert resolve_model(store.factory, model) == resolve_model(store.factory, model, "anthropic")
+
+
+@pytest.mark.parametrize("model", ["gpt-retired", "gpt-unknown"])
+def test_the_openai_lookup_follows_the_same_catalog_rules(store: Store, model: str) -> None:
+    _seed_openai(store)
+
+    with pytest.raises(ModelNotAllowed):
+        resolve_model(store.factory, model, "openai")
+
+
+def test_a_retired_openai_provider_allows_no_model_and_leaves_anthropic_alone(store: Store) -> None:
+    _seed_openai(store)
+    with store.factory.begin() as session:
+        session.execute(
+            update(AiProvider)
+            .where(AiProvider.code == "openai")
+            .values(status=CatalogStatus.RETIRED)
+        )
+
+    for model in (TRANSCRIBE, "gpt-transcribe-latest"):
+        with pytest.raises(ModelNotAllowed):
+            resolve_model(store.factory, model, "openai")
+    assert resolve_model(store.factory, MODEL) == MODEL
+
+
+def test_a_retired_anthropic_provider_leaves_openai_alone(store: Store) -> None:
+    _seed_openai(store)
+    with store.factory.begin() as session:
+        session.execute(
+            update(AiProvider)
+            .where(AiProvider.code == "anthropic")
+            .values(status=CatalogStatus.RETIRED)
+        )
+
+    with pytest.raises(ModelNotAllowed):
+        resolve_model(store.factory, MODEL)
+    assert resolve_model(store.factory, TRANSCRIBE, "openai") == TRANSCRIBE
+
+
+def test_an_unknown_provider_allows_no_model(store: Store) -> None:
+    _seed_openai(store)
+
+    for model in (MODEL, TRANSCRIBE):
+        with pytest.raises(ModelNotAllowed):
+            resolve_model(store.factory, model, "unknown")
+
+
+def test_resolve_access_still_looks_only_at_anthropic(store: Store) -> None:
+    _seed_openai(store)
+
+    with pytest.raises(ModelNotAllowed):
+        resolve_access(
+            store.factory,
+            client_id=TENANT_A[0],
+            authorization=f"Bearer {TENANT_A[1]}",
+            model=TRANSCRIBE,
+        )
+    assert (
+        resolve_access(
+            store.factory,
+            client_id=TENANT_A[0],
+            authorization=f"Bearer {TENANT_A[1]}",
+            model=MODEL,
+        ).model_code
+        == MODEL
+    )
+
+
 def test_resolve_access_reports_blocked_before_the_model(store: Store) -> None:
     _block_tenant_a(store)
 

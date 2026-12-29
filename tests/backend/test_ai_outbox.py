@@ -20,12 +20,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
+from app.ai_api.client_rules import audio_usage_payload
 from app.ai_api.database import AiDatabaseExecutor
-from app.ai_api.held import HeldBuffer, HeldUsage, drain_held_once, persist_held_once
-from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus, persist_usage, write_pending
+from app.ai_api.held import HeldBuffer, HeldUsage, drain_held_once, log_fields, persist_held_once
+from app.ai_api.outbox import (
+    AiUsageOutbox,
+    AiUsageOutboxStatus,
+    persist_usage,
+    usage_log_fields,
+    write_pending,
+)
 from app.core.config import get_settings
 from app.core.database import create_session_factory
-from app.core.logging import JsonFormatter
+from app.core.logging import REDACTED, JsonFormatter
 from app.models.tenancy import Project, Tenant
 
 TEST_DATABASE_URL = os.environ.get("BILLING_TEST_DATABASE_URL", "")
@@ -499,6 +506,189 @@ def test_not_persisted_log_carries_the_conversation_id_only_when_present(
     else:
         assert "conversation_id" not in rendered
     executor.shutdown()
+
+
+def _audio_held(number: int, *, conversation: bool = False) -> HeldUsage:
+    payload = audio_usage_payload(
+        tenant_id="tenant-public-id",
+        project_id="project-public-id",
+        feature="industry_demo.transcribe",
+        request_id="01J00000000000000000000000",
+        model="gpt-transcribe",
+        quantity="14.65",
+        event_id=f"01J000000000000000000000{number:02d}",
+        occurred_at=dt.datetime(2026, 10, 14, tzinfo=dt.UTC),
+        conversation_id="conv-42" if conversation else None,
+    )
+    return HeldUsage(payload, 0, 0, "01J00000000000000000000000", "unknown")
+
+
+def _audio_for(world: World, number: int) -> HeldUsage:
+    item = _audio_held(number)
+    return HeldUsage(item.payload, world.tenant_id, world.project_id, item.ai_request_id, "unknown")
+
+
+TOKEN_LOG_KEYS = {"usage_input", "usage_output", "usage_cache_write", "usage_cache_read"}
+
+
+def _rendered(caplog, message: str) -> dict:
+    record = next(r for r in caplog.records if r.message == message)
+    return json.loads(JsonFormatter().format(record))
+
+
+def test_token_log_fields_are_unchanged() -> None:
+    item = _with_conversation(74)
+    assert usage_log_fields(
+        item.payload, ai_request_id=item.ai_request_id, commit_outcome="absent"
+    ) == {
+        "event_id": item.payload["event_id"],
+        "ai_request_id": item.ai_request_id,
+        "feature": "crm.contact_summary",
+        "tenant_public_id": "tenant-public-id",
+        "project_public_id": "project-public-id",
+        "model": "claude-sonnet-4-6",
+        "usage_input": 1,
+        "usage_output": 2,
+        "usage_cache_write": 3,
+        "usage_cache_read": 4,
+        "occurred_at": "2026-10-14T00:00:00.000000Z",
+        "commit_outcome": "absent",
+        "conversation_id": "conv-42",
+    }
+    # held.log_fields is the same function.
+    assert log_fields(item) == usage_log_fields(
+        item.payload, ai_request_id=item.ai_request_id, commit_outcome=item.commit_outcome
+    )
+
+
+def test_audio_log_fields_name_the_quantity_and_no_token_field() -> None:
+    item = _audio_held(75, conversation=True)
+    assert usage_log_fields(
+        item.payload, ai_request_id=item.ai_request_id, commit_outcome="unknown"
+    ) == {
+        "event_id": item.payload["event_id"],
+        "ai_request_id": item.ai_request_id,
+        "feature": "industry_demo.transcribe",
+        "tenant_public_id": "tenant-public-id",
+        "project_public_id": "project-public-id",
+        "model": "gpt-transcribe",
+        "provider": "openai",
+        "usage_type": "AUDIO_SECOND",
+        "usage_quantity": "14.65",
+        "occurred_at": "2026-10-14T00:00:00.000000Z",
+        "commit_outcome": "unknown",
+        "conversation_id": "conv-42",
+    }
+    assert log_fields(item) == usage_log_fields(
+        item.payload, ai_request_id=item.ai_request_id, commit_outcome=item.commit_outcome
+    )
+
+
+async def _absent(*args, **kwargs):
+    return "absent"
+
+
+async def _timed_out(*args, **kwargs):
+    raise TimeoutError
+
+
+async def _cancelled(*args, **kwargs):
+    raise asyncio.CancelledError
+
+
+# 设计闸门 #927 v3 §7「按秒用量的暂存」：提交失败（行不在库里）、结果不明（超时）、取消。
+AUDIO_FAILURES = [
+    pytest.param(_absent, "absent", None, id="commit-failed"),
+    pytest.param(_timed_out, "unknown", None, id="timeout"),
+    pytest.param(_cancelled, "unknown", asyncio.CancelledError, id="cancelled"),
+]
+
+
+@pytest.mark.parametrize(("failure", "outcome", "raises"), AUDIO_FAILURES)
+def test_audio_usage_not_persisted_is_logged_and_held(
+    caplog, monkeypatch, failure, outcome, raises
+) -> None:
+    item, buffer = _audio_held(76), HeldBuffer(2)
+    executor = AiDatabaseExecutor(threads=1, queue_max=0)
+    monkeypatch.setattr(executor, "run_with_timeout", failure)
+    try:
+        with caplog.at_level(logging.CRITICAL):
+            if raises is None:
+                result = asyncio.run(persist_usage(executor, None, buffer, item, timeout_seconds=1))
+                assert result == outcome
+            else:
+                with pytest.raises(raises):
+                    asyncio.run(persist_usage(executor, None, buffer, item, timeout_seconds=1))
+    finally:
+        executor.shutdown()
+    held = buffer.take()
+    assert held is not None and held.payload == item.payload
+    assert held.commit_outcome == outcome
+    rendered = _rendered(caplog, "AI usage not persisted")
+    assert (rendered["provider"], rendered["usage_type"], rendered["usage_quantity"]) == (
+        "openai",
+        "AUDIO_SECOND",
+        "14.65",
+    )
+    assert rendered["commit_outcome"] == outcome
+    assert not TOKEN_LOG_KEYS & set(rendered)
+    assert REDACTED not in json.dumps(rendered)
+
+
+def test_audio_overflow_log_survives_json_formatter(caplog) -> None:
+    buffer = HeldBuffer(1)
+    with caplog.at_level(logging.CRITICAL):
+        buffer.put(_audio_held(77))
+        buffer.put(_held(78))
+    rendered = _rendered(caplog, "AI usage held buffer overflow")
+    assert rendered["usage_quantity"] == "14.65"
+    assert rendered["provider"] == "openai"
+    assert not TOKEN_LOG_KEYS & set(rendered)
+    assert REDACTED not in json.dumps(rendered)
+
+
+def _failing_commit_factory(world: World, monkeypatch):
+    def factory() -> Session:
+        session = world.factory()
+        monkeypatch.setattr(
+            session, "commit", lambda: (_ for _ in ()).throw(ConnectionError("commit lost"))
+        )
+        return session
+
+    return factory
+
+
+@pytest.mark.parametrize(("failure", "outcome", "raises"), AUDIO_FAILURES)
+def test_audio_usage_becomes_held_once_the_database_recovers(
+    outbox_world, monkeypatch, failure, outcome, raises
+) -> None:
+    item, buffer = _audio_for(outbox_world, 80), HeldBuffer(2)
+    executor = AiDatabaseExecutor(threads=1, queue_max=0)
+    try:
+        with monkeypatch.context() as broken:
+            if failure is _absent:
+                # A real failed commit: nothing is written and the check finds no row.
+                factory = _failing_commit_factory(outbox_world, broken)
+            else:
+                factory = outbox_world.factory
+                broken.setattr(executor, "run_with_timeout", failure)
+            if raises is None:
+                assert (
+                    asyncio.run(persist_usage(executor, factory, buffer, item, timeout_seconds=5))
+                    == outcome
+                )
+            else:
+                with pytest.raises(raises):
+                    asyncio.run(persist_usage(executor, factory, buffer, item, timeout_seconds=5))
+        assert _outbox(outbox_world, item) is None
+        assert len(buffer) == 1
+        asyncio.run(drain_held_once(buffer, executor, outbox_world.factory, timeout_seconds=5))
+    finally:
+        executor.shutdown()
+    assert len(buffer) == 0
+    row = _outbox(outbox_world, item)
+    assert row.status is AiUsageOutboxStatus.HELD
+    assert row.payload_json == json.dumps(item.payload, separators=(",", ":"))
 
 
 @pytest.mark.parametrize("conversation", [False, True])
