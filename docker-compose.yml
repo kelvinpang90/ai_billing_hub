@@ -160,7 +160,7 @@ x-backend: &backend
     - mysql
     - redis
 
-# 两个接口容器 api 与 api-b 共用的定义（设计闸门 #916 §2.1）：除服务名外逐项相同，部署时逐个更换，
+# 两个接口容器 api 与 api-b 共用的定义（设计闸门 #916 §2.1）：除服务名与容器名外逐项相同，部署时逐个更换，
 # AI 不断。⚠️ 要改接口就改这里，不要只给其中一个加东西 —— 流量会轮流派给它们，不一样的那一项
 # 就成了「有时好有时坏」。tests/backend/test_compose.py 比对两份文件合并后的结果。
 x-api: &api
@@ -288,7 +288,11 @@ services:
 
   api: *api
 
-  api-b: *api
+  api-b:
+    <<: *api
+    # 容器名由 Kelvin 2026-12-29 定（生产上是 ai_billing_hub-api-2）；不写的话 compose 生成 api-b-1。
+    # ⚠️ 只改容器名：脚本、nginx、巡检认的都是服务名 api-b。项目名不写死，别的环境才不会撞名。
+    container_name: ${COMPOSE_PROJECT_NAME}-api-2
 
   celery-worker:
     <<: *backend
