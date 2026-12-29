@@ -48,7 +48,8 @@ NETS = {
 #                   healthz、ai 是容器内直接检查的结果 ok/fail
 #   images          「镜像名 镜像ID」
 #   live            /nginx-target 的回答；没有文件时是旧配置（按两个都接）
-#   workers、linger、nextpid、reloads   同 test_deploy_edge.py
+#   workers、linger、nextpid、reloads   同 test_deploy_edge.py；reloads 另有 error：
+#                   nginx -s reload 以 1 退出，不换工作进程也不改 live
 #   outcome_<服务>  按顺序取的重建结果，用完后是 good：
 #       good       健康，两项直接检查都通过
 #       noai       健康，/healthz/ai 不通过
@@ -193,6 +194,7 @@ if [ "$1" = "compose" ]; then
                         normal) new_workers; disk_target > "$S/live" ;;
                         rejected) ;;
                         half) disk_target > "$S/live" ;;
+                        error) echo 'nginx: [error] reload failed' >&2; exit 1 ;;
                         *) unexpected "reload mode $mode" ;;
                     esac
                     exit 0 ;;
@@ -1123,15 +1125,22 @@ def test_an_unknown_target_while_rolling_back_stops_at_once(tmp_path: Path) -> N
 
 
 def test_a_failed_pin_while_rolling_back_touches_no_api(tmp_path: Path) -> None:
+    """回滚重新固定 api-b 时 reload 信号发不出去。
+
+    退回 reload 之前的回答（api-b），返回 1，不动接口。
+    """
     out = run(
         tmp_path,
         Stack(outcomes={"api": ("unhealthy",)}),
         *DEPLOY,
-        "printf 'fail\\n' > reloads",
+        "printf 'error\\n' > reloads",
         *ROLLBACK,
     )
     assert out.rcs == [1, 1], out.stdout
-    assert "pinning traffic to api-b failed; not touching either api" in out.phase("rollback")
+    rollback = out.phase("rollback")
+    assert "sending the reload signal to nginx failed" in rollback
+    assert "traffic target restored to api-b" in rollback
+    assert "pinning traffic to api-b failed; not touching either api" in rollback
     assert out.ups() == ["api-b", "api"]
     assert out.live() == "api-b"
 
