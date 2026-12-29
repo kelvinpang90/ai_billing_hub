@@ -13,6 +13,7 @@ AI_API = ROOT / "app" / "ai_api"
 REQUEST_FILES = {
     "routes.py",
     "anthropic_routes.py",
+    "standard_route.py",
     "access.py",
     "billing_model.py",
     "provider.py",

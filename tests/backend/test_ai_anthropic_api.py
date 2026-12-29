@@ -45,7 +45,7 @@ from test_ai_messages_api import (
     key_headers,
 )
 
-from app.ai_api import anthropic_routes
+from app.ai_api import anthropic_routes, standard_route
 from app.ai_api.access import resolve_model
 from app.ai_api.anthropic_provider import (
     NON_STANDARD_SERVICE_TIER,
@@ -980,7 +980,7 @@ def test_three_large_requests_at_once_the_third_is_busy_and_slots_come_back(
     assert gate.entered == 2
     assert world.runtime.large_requests.available == 2
     assert len(world.rows()) == 2
-    [record] = [r for r in caplog.records if r.getMessage() == anthropic_routes.BUSY_LOG]
+    [record] = [r for r in caplog.records if r.getMessage() == standard_route.BUSY_LOG]
     assert record.levelno == logging.WARNING
     assert record.project_public_id == world.a.project_public_id
 
@@ -1130,7 +1130,7 @@ def test_cancelling_the_task_during_the_provider_call_is_result_unknown(
     asyncio.run(scenario())
 
     [record] = [r for r in caplog.records if r.getMessage() == anthropic_routes.RESULT_UNKNOWN_LOG]
-    assert (record.levelno, record.code) == (logging.CRITICAL, anthropic_routes.CANCELLED)
+    assert (record.levelno, record.code) == (logging.CRITICAL, standard_route.CANCELLED)
     assert record.project_public_id == world.a.project_public_id
     assert world.rows() == []
     assert world.runtime.large_requests.available == 2
