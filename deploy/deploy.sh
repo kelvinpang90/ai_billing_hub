@@ -229,8 +229,7 @@ state_value() {
     sed -n "s/^${1}=//p" "$DEPLOY_STATE" | head -1
 }
 
-# 本栈全部容器的编号，停着的也算，不算 compose run 的一次性容器。给了服务名就只看它，
-# 并输出它的镜像名而不是编号。查不了时返回非零。
+# 本栈全部容器的编号，停着的也算，不算 compose run 的一次性容器。查不了时返回非零。
 # ⚠️ 不用 `compose ps -a`：它会把一次性容器也列出来。
 stack_containers() {
     local project
@@ -241,6 +240,7 @@ stack_containers() {
         --format '{{.ID}}'
 }
 
+# 某个服务的容器用的镜像名，停着的也算；没有容器时输出空，查不了时返回非零。
 container_image() {
     local project images
     project="$(_infra_project)" || return 1
