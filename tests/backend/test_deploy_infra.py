@@ -1026,6 +1026,33 @@ def test_stopping_or_removing_failing_stops_there(
 # §2.4 第 4 步第三条、第 5 步第二条：MySQL 与边缘 nginx
 # --------------------------------------------------------------------------
 
+
+@pytest.mark.parametrize(
+    ("status", "changed", "stays"),
+    [("running", (), 0), ("running", ("billing_nginx",), 1), ("exited", (), 1), ("paused", (), 1)],
+)
+def test_whether_the_edge_nginx_stays_is_read_only(
+    tmp_path: Path, status: str, changed: tuple[str, ...], stays: int
+) -> None:
+    boxes = stack(billing_nginx=Box("billing_nginx", status=status))
+    outcome = call(tmp_path, "infra_edge_nginx_stays", boxes=boxes, changed=changed)
+    assert outcome.rc == stays, outcome.stdout
+    assert_read_only(outcome)
+
+
+@pytest.mark.parametrize(
+    ("stopped", "down"),
+    [((), 1), (("api",), 1), (("api", "api-b"), 0), (("billing_nginx",), 0), (("mysql",), 1)],
+)
+def test_ai_is_down_without_the_edge_or_without_any_api(
+    tmp_path: Path, stopped: tuple[str, ...], down: int
+) -> None:
+    boxes = stack(**{name.replace("-", "_"): Box(name, status="exited") for name in stopped})
+    outcome = call(tmp_path, "infra_ai_down", boxes=boxes)
+    assert outcome.rc == down, outcome.stdout
+    assert_read_only(outcome)
+
+
 ENSURE = {"mysql": "infra_ensure_mysql", "billing_nginx": "infra_ensure_edge_nginx"}
 BOTH = pytest.mark.parametrize("service", sorted(ENSURE))
 

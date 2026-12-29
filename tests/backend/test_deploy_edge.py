@@ -296,6 +296,7 @@ compgen -A function | sort > functions_after
 
 PUBLIC_FUNCTIONS = (
     "edge_set_target",
+    "edge_write_target",
     "edge_confirm_target",
     "edge_current_target",
     "edge_wait_old_workers",
@@ -986,6 +987,16 @@ def test_unpinning_after_the_alias_check_removes_the_file(tmp_path: Path) -> Non
     assert out.steps() == ["nslookup", *SWITCH]
     assert out.disk() is None
     assert out.live() == "both"
+
+
+@pytest.mark.parametrize("target", ["api", "both"])
+def test_writing_the_target_never_reloads(tmp_path: Path, target: str) -> None:
+    """马上要拉起或重建 nginx 时用：它启动就读到固定指向（设计 §2.8「边缘 nginx 停着」）。"""
+    edge = Edge(nginx="exited", disk=pinned("api-b"))
+    out = run(tmp_path, edge, f"edge_write_target {target}")
+    assert out.rc == 0, out.stdout
+    assert out.steps() == []
+    assert out.disk() == (None if target == "both" else pinned(target))
 
 
 def test_unpinning_that_cannot_be_rolled_back_leaves_the_pinned_api(tmp_path: Path) -> None:

@@ -55,7 +55,7 @@ ENV_FILE="${BILLING_ENV_FILE:-.env}"
 
 # ⚠️ 分级只体现在**通知正文的前缀**里：通道只有一条（Telegram），它没有分级概念。
 # P1 = 客户直接受影响，P2 = 异步链路受影响但请求路径仍然正常。见 docs/deployment.md §8。
-SERVICES_P1="${BILLING_MONITOR_SERVICES_P1:-mysql api billing_nginx frontend}"
+SERVICES_P1="${BILLING_MONITOR_SERVICES_P1:-mysql api api-b billing_nginx frontend}"
 SERVICES_P2="${BILLING_MONITOR_SERVICES_P2:-redis celery-worker celery-beat}"
 
 # 磁盘水位。⚠️ 这两个数字的意义是「离撑满还有多远」，不是「现在用了多少」——

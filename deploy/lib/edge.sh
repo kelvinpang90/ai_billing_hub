@@ -52,6 +52,11 @@
 #       返回 3  没有 reload：nginx -t 不过（文件已恢复原内容）；或参数不对、查不了容器、列不出
 #               工作进程、写不了文件，什么都没动
 #
+#   edge_write_target <api|api-b|both>
+#       只写文件，不 reload。只在马上要拉起或重建 billing_nginx 时用，之后用 edge_confirm_target 确认。
+#       清空 EDGE_DRAIN_PIDS：旧容器连同它的工作进程都会消失。
+#       返回 0  已写好；返回 1  写不了或参数不对
+#
 #   edge_confirm_target <api|api-b|both>
 #       只读：上限内 /nginx-target 回答要的值。用于拉起或重建 nginx 之后。
 #       返回 0  回答是要的值；返回 1  其他一切（含读不到、参数不对）
@@ -450,6 +455,18 @@ edge_set_target() {
     fi
     _edge_roll_back "$before" "$keep" || rc=$?
     return "$rc"
+}
+
+edge_write_target() {
+    local want="${1:-}"
+    if ! _edge_is_target "$want"; then
+        log "edge: unknown traffic target '$want' (want api, api-b or both); nothing has been changed"
+        return 1
+    fi
+    _edge_write "$want" || return 1
+    EDGE_DRAIN_PIDS=""
+    EDGE_DRAIN_CONTAINER=""
+    log "edge: wrote the traffic target $want; billing_nginx reads it when it starts"
 }
 
 edge_confirm_target() {

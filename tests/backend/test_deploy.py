@@ -111,7 +111,7 @@ def test_the_script_records_the_rollback_target_before_changing_anything() -> No
     """
     script = uncommented(SCRIPT)
     recorded = script.index("PREVIOUS_IMAGE=")
-    changed = script.index("alembic upgrade head")
+    changed = script.index('infra_start_redis "$REPLACE_NETWORK"')
     assert recorded < changed
 
 
@@ -135,7 +135,7 @@ def test_the_script_waits_for_the_database_before_migrating() -> None:
     而那正是最容易手忙脚乱的两个时刻。
     """
     script = uncommented(SCRIPT)
-    waits = script.index("wait_for_health mysql")
+    waits = script.index("infra_ensure_mysql")
     migrates = script.index("alembic upgrade head")
     assert waits < migrates
 
@@ -157,14 +157,14 @@ def test_the_runtime_account_is_ensured_after_the_database_and_before_migrating(
     mysql 重启后会撞上还在初始化的数据库。失败必须 die 在应用容器换版本之前，旧版本照跑。
     """
     script = uncommented(SCRIPT)
-    waits = script.index("wait_for_health mysql")
+    waits = script.index("infra_ensure_mysql")
     account = script.index(DB_RUNTIME_ACCOUNT)
     migrates = script.index("alembic upgrade head")
     assert waits < account < migrates
     assert script.count("db-runtime-account") == 1
     assert re.search(
         re.escape(DB_RUNTIME_ACCOUNT)
-        + r' \\\n\s+\|\| die "[^"]*the application containers are untouched"',
+        + r' \\\n\s+\|\| step4_failed "the runtime database account check failed"',
         script,
     )
     # root 口令 export 进本进程环境，才能被 `-e 变量名` 取到；要在那条命令之前。
@@ -226,7 +226,10 @@ def test_the_deploy_reads_the_database_accounts_and_refuses_a_shared_one() -> No
     """
     script = uncommented(SCRIPT)
     assert 'sed -n "s/^${1}=//p" "$ENV_FILE"' in script
-    assert "source " not in script
+    # 只 source 自己的函数文件
+    assert set(re.findall(r"^\s*source (\S+)$", script, re.M)) == {
+        f'"$LIB/{name}.sh"' for name in ("infra", "edge", "rollout", "migration_compat")
+    }
     assert not re.search(r"^\s*\.\s+\"?\$ENV_FILE", script, re.MULTILINE)
     for key in (
         "BILLING_MYSQL_ROOT_PASSWORD",
@@ -248,7 +251,7 @@ def test_the_deploy_reads_the_database_accounts_and_refuses_a_shared_one() -> No
         script,
     )
     assert shared is not None
-    assert script.index("wait_for_health mysql") < shared.start()
+    assert script.index("infra_ensure_mysql") < shared.start()
     assert shared.start() < script.index(DB_RUNTIME_ACCOUNT) < script.index("alembic upgrade head")
 
 
@@ -422,37 +425,6 @@ def test_no_comment_breaks_a_line_continuation() -> None:
 # --- Codex #42 R1 ------------------------------------------------------------
 
 
-def test_the_first_deploy_starts_the_database_before_waiting_for_it() -> None:
-    """⚠️ 只等不拉的话，首次部署永远走不到迁移（Codex #42 R1 阻断项 1）。
-
-    空栈上 mysql 容器还没被创建，`wait_for_health mysql` 会一直等到超时。变异验证过：
-    去掉 `up -d --no-build mysql` 那一行，空栈部署卡在 `containers not created yet`
-    直到超时、exit 1；带着它，同一个空栈部署 exit 0。
-    """
-    script = uncommented(SCRIPT)
-    starts = script.index("up -d --no-build mysql")
-    waits = script.index("wait_for_health mysql")
-    assert starts < waits
-
-
-def test_every_deploy_reloads_the_edge_proxy_configuration() -> None:
-    """⚠️ 只改了 nginx 配置的部署，不 reload 就永远不会生效。
-
-    配置从部署目录挂进容器，`git checkout` 换掉了磁盘上的文件；而 billing_nginx 的镜像与
-    compose 定义没变，`up -d` 不会重建它。T0.9 首次加安全响应头时生产上就是这样：部署
-    成功、冒烟通过，外网一个头都没有。本地演练复现过：去掉 reload 的变异，新配置不生效。
-    """
-    script = uncommented(SCRIPT)
-    starts = script.index("up -d --no-build ||")
-    checks = script.index("exec -T billing_nginx nginx -t")
-    reloads = script.index("exec -T billing_nginx nginx -s reload")
-    smoke = script.index('log "smoke: GET')
-    assert starts < checks < reloads < smoke
-    # 配置无效要算部署失败（走回滚），不能 reload 失败了还报成功。
-    reload_block = script[checks : script.index("\nfi", reloads)]
-    assert reload_block.count("HEALTHY=0") == 2
-
-
 def test_the_smoke_test_fails_when_the_edge_runs_a_stale_configuration() -> None:
     """⚠️ 只看 /healthz 返回 200 不够：一个没 reload 上的边缘照样返回 200。
 
@@ -553,7 +525,7 @@ def test_the_smoke_test_accepts_only_the_ai_ok_envelope(
     script = uncommented(SCRIPT)
     gate = 'if [ "$HEALTHY" = "1" ] && [ "$SMOKE" = "1" ]; then'
     assert gate in script
-    assert script.index(gate) < script.index('log "rolling back to $PREVIOUS_IMAGE"')
+    assert script.index(gate) < script.rindex("roll_back")
 
 
 def test_the_ai_smoke_waits_for_the_reloaded_edge(tmp_path) -> None:
@@ -954,14 +926,8 @@ def test_the_monitor_watches_every_service_that_has_a_probe() -> None:
         assert found is not None, name
         watched |= set(found.group(1).split())
 
-    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    with_probe: set[str] = set()
-    current = None
-    for line in compose.splitlines():
-        if re.fullmatch(r"  [a-zA-Z_][a-zA-Z0-9_-]*:", line):
-            current = line.strip().rstrip(":")
-        elif line.strip() == "healthcheck:" and current is not None:
-            with_probe.add(current)
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    with_probe = {name for name, svc in compose["services"].items() if "healthcheck" in svc}
     assert watched == with_probe, f"watched={watched} probed={with_probe}"
     assert "celery-beat" in watched
 
@@ -1753,17 +1719,10 @@ def test_shipped_logs_carry_timestamps_per_service() -> None:
     assert '> "$out"' in ship
     services = re.search(r'SERVICES="\$\{[A-Z0-9_]+:-([^}]+)\}"', ship)
     assert services is not None
-    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    declared = {
-        line.strip().rstrip(":")
-        for line in compose.splitlines()
-        if re.fullmatch(r"  [a-zA-Z_][a-zA-Z0-9_-]*:", line)
-        and line.strip().rstrip(":") not in {"build", "environment", "secrets", "depends_on"}
-    }
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     shipped = set(services.group(1).split())
-    # 七个服务一个都不能漏：漏掉的那个出事时没有任何历史可查
-    assert shipped <= declared
-    assert len(shipped) == 7
+    # 八个服务一个都不能漏：漏掉的那个出事时没有任何历史可查
+    assert shipped == set(compose["services"])
 
 
 def test_an_empty_window_is_reported_but_not_a_failure() -> None:
@@ -1810,15 +1769,16 @@ def test_rollback_takes_the_frontend_with_it() -> None:
     """⚠️ 前端是**独立的镜像**。只换回后端的话，栈会停在「后端旧、前端新」——
 
     两个容器都健康、没有任何报错，只有用户点到某个新页面才发现它在打一个不存在的接口。
+    真的换回去由 test_deploy_flow.py 跑整份脚本核对，这里钉导出在动手之前。
     """
     script = uncommented(SCRIPT)
-    rollback = script[script.index('log "rolling back to $PREVIOUS_IMAGE"') :]
-    up = rollback.index("$COMPOSE up -d --no-build")
-    # 两个镜像都必须在 `compose up` **之前**导出
-    assert rollback.index('export BILLING_IMAGE="$PREVIOUS_IMAGE"') < up
-    assert rollback.index('export BILLING_FRONTEND_IMAGE="$PREVIOUS_FRONTEND_IMAGE"') < up
-    # 部署开始时就记下前端在跑的是什么（和后端同一时刻，改动之前）
-    assert "PREVIOUS_FRONTEND_IMAGE=\"$($COMPOSE ps --format '{{.Image}}' frontend" in script
+    rollback = script[script.index("roll_back() {") :]
+    first = rollback.index("infra_start_redis")
+    # 两个镜像都必须在任何 `compose up` **之前**导出
+    assert rollback.index('export BILLING_IMAGE="$PREVIOUS_IMAGE"') < first
+    assert rollback.index('export BILLING_FRONTEND_IMAGE="$PREVIOUS_FRONTEND_IMAGE"') < first
+    # 回滚版本在改动之前就定下
+    assert 'PREVIOUS_FRONTEND_IMAGE="$(state_value frontend_image)"' in script
     assert script.index("PREVIOUS_FRONTEND_IMAGE=") < script.index("$COMPOSE pull")
 
 
@@ -1847,7 +1807,7 @@ def test_the_last_good_deploy_is_recorded_only_after_it_is_proven() -> None:
     success = script[script.index('if [ "$HEALTHY" = "1" ] && [ "$SMOKE" = "1" ]; then') :]
     assert "record_last_good" in success.split("exit 0")[0]
     # 失败路径不许写这份记录：回滚回去的那个**就是**记录里的 last good
-    rollback = script[script.index('log "rolling back to $PREVIOUS_IMAGE"') :]
+    rollback = script[script.index("roll_back() {") : script.index('[ -n "$TAG" ] || die')]
     assert "record_last_good" not in rollback
 
 
@@ -1939,7 +1899,7 @@ def test_the_deployed_images_are_pinned_only_after_the_deploy_is_proven() -> Non
     success = script[script.index('if [ "$HEALTHY" = "1" ] && [ "$SMOKE" = "1" ]; then') :]
     assert "pin_deployed_images" in success.split("exit 0")[0]
     # 回滚路径不钉：`.env` 里留着的恰好就是回滚回去的那一版
-    rollback = script[script.index('log "rolling back to $PREVIOUS_IMAGE"') :]
+    rollback = script[script.index("roll_back() {") : script.index('[ -n "$TAG" ] || die')]
     assert "pin_deployed_images" not in rollback
 
 
@@ -2714,10 +2674,11 @@ def test_a_service_logging_faster_than_its_rotation_lasts_is_a_p2(
     out, err, calls = run_log_rate_check(tmp_path, logs=logs)
     assert out.splitlines() == expected
     assert "is not a" not in err
-    # 七个服务逐个查，读的是最近一小时、不带前缀与颜色的纯文本。
+    # 八个服务逐个查，读的是最近一小时、不带前缀与颜色的纯文本。
     services = (
         "mysql",
         "api",
+        "api-b",
         "billing_nginx",
         "frontend",
         "redis",
@@ -2742,7 +2703,7 @@ def test_unreadable_logs_are_not_an_alert(
     """命令失败、超时：按 0 处理、不报 —— 容器停了由 services 维度报，量不到不报警。"""
     out, _, calls = run_log_rate_check(tmp_path, logs=logs, **env)
     assert out == ""
-    assert len(calls) == 7
+    assert len(calls) == 8
 
 
 def test_a_flooding_service_is_read_only_up_to_the_threshold(tmp_path) -> None:
@@ -2797,168 +2758,6 @@ def test_local_binlog_retention_outlives_one_full_backup_cycle() -> None:
 
 # --- start_database 的行为（拿假 docker 真跑一遍）----------------------------
 #
-# ⚠️ 这一组和 prune_old_images 那组同理由：**这条路径 2026-09-16 真把生产搞停过**。
-# `up -d mysql` 在项目网络定义变了的时候，会先停掉 mysql、再去删网，而另外六个容器
-# 还挂在网上 —— 删除失败，mysql 再也没起来，`/readyz` 直接 503，而且失败发生在健康
-# 检查之前，回滚那条路按设计「保持现场不动」，所以**没有任何自动补救**。
-# 静态断言看不出「重试顺序对不对」「stop 有没有变成 down」，所以这里真的执行它。
-
-FAKE_DOCKER_DB = """#!/usr/bin/env bash
-# ⚠️ 这个假 docker **按端点建模**，不是「stop 之后就放行」的捷径（Codex 审查 PR #70 指出）。
-# 真实约束是：网络定义变了时 compose 要重建那张网，而**还挂在网上的容器**会让删除失败
-# （`network ... has active endpoints`）。本地实测确认了两件事：
-#   1. `docker stop <容器>` 之后，它就**不在**该网络的端点列表里了
-#   2. 全部容器停掉之后，`docker network rm` 成功
-# 生产事故日志同样佐证：报错只点名那 6 个**还在跑**的容器，刚被 compose 停掉的 mysql 不在其中。
-#
-# $FAKE_STATE/attached  —— 还挂在旧网上的服务（每行一个）
-# $FAKE_STATE/net_changed —— 存在时表示网络定义变了，起容器前必须先重建网络
-printf '%s\\n' "$*" >> "$FAKE_STATE/calls"
-attached() { [ -s "$FAKE_STATE/attached" ] && cat "$FAKE_STATE/attached"; }
-case "$2 $3" in
-    "up -d")
-        # 与网络无关的失败（镜像拉不到、磁盘满……）：原样失败，不该被补救掩盖
-        if [ -e "$FAKE_STATE/unrelated" ]; then
-            cat "$FAKE_STATE/unrelated" >&2
-            exit 1
-        fi
-        if [ -e "$FAKE_STATE/net_changed" ]; then
-            # compose 先停掉它要起的那个（mysql），再删网
-            grep -vx mysql "$FAKE_STATE/attached" > "$FAKE_STATE/attached.new" 2>/dev/null || true
-            mv "$FAKE_STATE/attached.new" "$FAKE_STATE/attached"
-            if [ -s "$FAKE_STATE/attached" ]; then
-                names=""
-                while read -r svc; do
-                    names="${names}name:\\"${svc}\\" "
-                done < "$FAKE_STATE/attached"
-                echo "Error response from daemon: error while removing network:" >&2
-                echo "  network ai_billing_hub_default has active endpoints (${names})" >&2
-                exit 1
-            fi
-            rm -f "$FAKE_STATE/net_changed"
-        fi
-        echo "mysql" >> "$FAKE_STATE/attached"
-        echo "Container mysql Started"
-        ;;
-    "stop "*|"stop")
-        # 停掉 = 端点被释放（本地实测）
-        : > "$FAKE_STATE/attached"
-        echo "Container api Stopped"
-        ;;
-    *) echo "unexpected: $*" >&2; exit 2 ;;
-esac
-"""
-
-DB_RUNNER = """#!/usr/bin/env bash
-set -euo pipefail
-cd "$1"
-export FAKE_STATE="$PWD"
-export PATH="$PWD/bin:$PATH"
-log() { printf 'LOG %s\\n' "$*"; }
-COMPOSE="docker compose"
-source "$PWD/fn.sh"
-start_database && echo "RC=0" || echo "RC=$?"
-echo "DEPLOY CONTINUES"
-"""
-
-
-STACK_SERVICES = (
-    "mysql",
-    "redis",
-    "api",
-    "celery-worker",
-    "celery-beat",
-    "frontend",
-    "billing_nginx",
-)
-
-
-def run_start_database(
-    tmp_path, network_changed: bool = False, unrelated_failure: str | None = None
-):
-    """把 deploy.sh 里的 start_database 原样抠出来跑，返回 (stdout, 调用序列)。"""
-    bash = shutil.which("bash")
-    assert bash is not None, "需要 bash（CI 是 ubuntu-latest，本地用 git-bash）"
-
-    body = re.search(
-        r"^start_database\(\) \{.*?^\}", SCRIPT.read_text(encoding="utf-8"), re.M | re.S
-    )
-    assert body is not None, "deploy.sh 里找不到 start_database"
-
-    state = tmp_path / "dbstate"
-    (state / "bin").mkdir(parents=True)
-
-    def put(rel: str, text: str) -> Path:
-        target = state / rel
-        target.write_text(text, encoding="utf-8", newline="\n")
-        return target
-
-    put("fn.sh", body.group(0) + "\n")
-    put("calls", "")
-    # 旧网上挂着的东西：本栈七个服务
-    put("attached", "\n".join(STACK_SERVICES) + "\n")
-    fake = put("bin/docker", FAKE_DOCKER_DB)
-    fake.chmod(0o755)
-    runner = put("run.sh", DB_RUNNER)
-    if network_changed:
-        put("net_changed", "")
-    if unrelated_failure is not None:
-        put("unrelated", unrelated_failure)
-
-    done = subprocess.run(
-        [bash, str(runner), str(state)], capture_output=True, text=True, env={**os.environ}
-    )
-    assert "DEPLOY CONTINUES" in done.stdout, done.stderr
-    calls = (state / "calls").read_text(encoding="utf-8").splitlines()
-    return done.stdout, calls
-
-
-def test_starting_the_database_normally_touches_nothing_else(tmp_path) -> None:
-    """正常部署里 mysql 本来就在跑，`up -d` 什么也不做 —— 更不该去停别的服务。"""
-    out, calls = run_start_database(tmp_path)
-    assert "RC=0" in out
-    assert [c for c in calls if " stop" in c] == []
-
-
-def test_a_changed_network_stops_the_stack_then_retries(tmp_path) -> None:
-    """⚠️ 这就是 2026-09-16 把生产搞停的那一幕。
-
-    compose 为了重建项目网络先停了 mysql、再删网，而别的容器还挂在网上：
-    `network ... has active endpoints`。正确的处置是**让整栈先离开那张网，再重试**。
-    """
-    out, calls = run_start_database(tmp_path, network_changed=True)
-    assert "RC=0" in out, "识别到这个特征之后应当重试成功"
-    ups = [i for i, c in enumerate(calls) if c.startswith("compose up")]
-    stops = [i for i, c in enumerate(calls) if c.startswith("compose stop")]
-    assert len(ups) == 2 and len(stops) == 1
-    # 顺序：先试一次 → stop → 再试一次
-    assert ups[0] < stops[0] < ups[1]
-
-
-def test_the_recovery_never_downs_the_stack(tmp_path) -> None:
-    """⚠️ 停就够了，没有理由去删容器。
-
-    本地实测：`docker stop` 之后容器就不在网络端点列表里，全停之后 `network rm` 成功。
-    既然 `stop` 能达到同样效果，`down` 就只是多牵动别的东西（孤儿容器、外部网络）——
-    部署脚本在这一步该做**最小的那个动作**。
-    """
-    script = uncommented(SCRIPT)
-    body = script[script.index("start_database() {") : script.index("prune_old_images() {")]
-    assert "$COMPOSE stop" in body
-    assert "down" not in body
-
-
-def test_an_unrelated_failure_is_not_papered_over(tmp_path) -> None:
-    """⚠️ 只对「网络要重建」这一个特征做补救。
-
-    别的失败（镜像拉不到、磁盘满、配置写错）照样要失败 —— 把它们也重试一遍，
-    只会在真正的原因上面盖一层噪声。
-    """
-    out, calls = run_start_database(tmp_path, unrelated_failure="Error: no space left on device")
-    assert "RC=1" in out
-    assert [c for c in calls if c.startswith("compose stop")] == []
-
-
 # --- 主机级部署锁（AIH-TASK-226，docs/deployment.md §9.9）---------------------
 #
 # 同一台主机上的各项目部署共用一把 flock。另一个项目部署成功后的 image prune 撞上本项目的
@@ -2979,7 +2778,8 @@ exit 0
 FAKE_DOCKER_DEPLOY = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_STATE/docker_calls"
 case "$1 $2" in
-    "compose ps") exit 0 ;;
+    "compose config") echo "name: billing"; exit 0 ;;
+    "ps -a") exit 0 ;;
     "compose pull") echo "FAKE PULL ERROR ON STDERR" >&2; exit 1 ;;
     *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -3012,6 +2812,9 @@ def run_deploy_script(tmp_path, *, fake_flock: bool = True, busy: bool = False, 
         return target
 
     put("deploy.sh", SCRIPT.read_text(encoding="utf-8"))
+    (work / "lib").mkdir()
+    for lib in (REPO_ROOT / "deploy" / "lib").glob("*.sh"):
+        put(f"lib/{lib.name}", lib.read_text(encoding="utf-8"))
     put("bin/docker", FAKE_DOCKER_DEPLOY).chmod(0o755)
     if fake_flock:
         put("bin/flock", FAKE_FLOCK).chmod(0o755)
@@ -3113,7 +2916,7 @@ def test_the_host_lock_covers_the_whole_script() -> None:
     assert held < script.index("docker image prune")
     # 函数定义在前面，这里比的是成功分支里的那次调用
     assert held < script.index("    prune_old_images\n")
-    assert held < script.index('log "rolling back to $PREVIOUS_IMAGE"')
+    assert held < script.rindex("roll_back")
     # 锁随进程退出由内核释放；脚本里不许有提前放锁的写法
     assert "flock -u" not in script
     assert not re.search(r"9\s*[<>]&\s*-", script)

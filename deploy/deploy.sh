@@ -16,7 +16,11 @@
 # 需要的环境变量（生产上由宿主机的 .env 提供，不进仓库）：
 #     BILLING_IMAGE_REPO          例如 ghcr.io/<owner>/<repo>
 #     BILLING_FRONTEND_IMAGE_REPO 例如 ghcr.io/<owner>/<repo>-frontend
+#     BILLING_ALLOW_OUTAGE        1 表示可以中断 AI（workflow 只在手动触发时传）：MySQL、边缘 nginx、
+#                                 项目网络的定义变了时才会重建它们，否则拒绝部署
 #     以及 .env 里那些数据库口令等（见 .env.example）
+#
+# 整个顺序与每一步失败时的走向见 docs/design/ZERO-DOWNTIME-DEPLOY.md §2.4、§5。
 
 set -euo pipefail
 
@@ -40,6 +44,24 @@ ENV_FILE="${BILLING_ENV_FILE:-.env}"
 
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
+
+# 会动 Redis、数据库、边缘 nginx、网络与两个接口的命令都在这几个文件里，本脚本只排顺序
+# （docs/design/ZERO-DOWNTIME-DEPLOY.md §2.4、§2.8）。
+LIB="$(dirname "${BASH_SOURCE[0]}")/lib"
+# shellcheck source=deploy/lib/infra.sh
+source "$LIB/infra.sh"
+# shellcheck source=deploy/lib/edge.sh
+source "$LIB/edge.sh"
+# shellcheck source=deploy/lib/rollout.sh
+source "$LIB/rollout.sh"
+# shellcheck source=deploy/lib/migration_compat.sh
+source "$LIB/migration_compat.sh"
+
+# 回滚要看的进度。第 3～5 步会改它们。
+REPLACE_NETWORK=0      # 这次要换项目网络
+OLD_CONTAINERS=""      # 换网络之前就有的容器
+MIGRATION_STARTED=0    # 已经开始跑迁移
+FROM_DOWN=""           # 1 是换接口之前两个接口都没在跑，0 是有在跑的；还没走到那里时为空
 
 # ⚠️ 与 backup.sh、restore_verify.sh 同一条：字面解析 `.env`，**不 source**。
 env_value() {
@@ -98,38 +120,6 @@ pin_deployed_images() {
         log "WARNING: could not pin the deployed images in $ENV_FILE;" \
             "a manual 'docker compose up' would run the previous images — re-run deploy/deploy.sh $TAG instead"
     fi
-    return 0
-}
-
-# 把数据库拉起来。正常情况下就是一句 `up -d mysql`。
-#
-# ⚠️ **但网络定义变了的时候，这一句会把生产搞停**（2026-09-16 在生产上真发生了）：
-# compose 为了按新定义重建项目网络，会**先停掉它要起的那个容器**（mysql），再删网 ——
-# 而另外六个容器还挂在那张网上，删除报 `network ... has active endpoints` 而失败。
-# 结果是：**数据库停了、应用还在跑、迁移没跑、也没有回滚**（失败发生在健康检查之前，
-# 那条路径按设计「保持现场不动」）。当时 `/readyz` 直接 503。
-#
-# 所以这里识别那一个特征：整栈先离开那张网，再重试。
-# ⚠️ **`stop` 就够，不要用 `down`**：本地实测确认「停掉 = 端点被释放」——
-# `docker stop` 之后容器就不在该网络的端点列表里，全停之后 `network rm` 成功；
-# 事故日志也佐证（报错只点名那 6 个**还在跑**的，刚被停掉的 mysql 不在其中）。
-# 既然停就够，就没有理由去删容器：`down` 还会牵动别的东西（孤儿容器、外部网络的处理），
-# 而部署脚本在这一步该做的是**最小的那个动作**。
-# ⚠️ 别把理由记成「down 会弄丢回滚目标」：`PREVIOUS_IMAGE` 第 1 步就读进变量了，
-# 回滚靠的是那个变量加本地还在的旧镜像，`down` 影响不到它。
-# ⚠️ 这一停是**有意的停机**（几十秒），它是「改网络定义」这件事本身的代价，
-# 不是这段代码引入的。迁移仍然排在应用容器之前，顺序没有被打乱。
-start_database() {
-    local out
-    out="$($COMPOSE up -d --no-build mysql 2>&1)" && { printf '%s\n' "$out"; return 0; }
-    printf '%s\n' "$out"
-    case "$out" in
-        *"has active endpoints"*|*"needs to be recreated"*) ;;
-        *) return 1 ;;
-    esac
-    log "the project network must be recreated; stopping the whole stack first (this is a brief, intended outage)"
-    $COMPOSE stop || return 1
-    $COMPOSE up -d --no-build mysql || return 1
     return 0
 }
 
@@ -233,30 +223,180 @@ prune_old_images() {
     return 0
 }
 
-# 等待指定服务（不给参数就是全部）变成 healthy。
+# 上次成功部署的记录里的一项；没有记录时输出空。
+state_value() {
+    [ -f "$DEPLOY_STATE" ] || return 0
+    sed -n "s/^${1}=//p" "$DEPLOY_STATE" | head -1
+}
+
+# 本栈全部容器的编号，停着的也算，不算 compose run 的一次性容器。给了服务名就只看它，
+# 并输出它的镜像名而不是编号。查不了时返回非零。
+# ⚠️ 不用 `compose ps -a`：它会把一次性容器也列出来。
+stack_containers() {
+    local project
+    project="$(_infra_project)" || return 1
+    docker ps -a --no-trunc \
+        --filter "label=com.docker.compose.project=${project}" \
+        --filter "label=com.docker.compose.oneoff=False" \
+        --format '{{.ID}}'
+}
+
+container_image() {
+    local project images
+    project="$(_infra_project)" || return 1
+    images="$(docker ps -a --no-trunc \
+        --filter "label=com.docker.compose.project=${project}" \
+        --filter "label=com.docker.compose.service=${1}" \
+        --filter "label=com.docker.compose.oneoff=False" \
+        --format '{{.Image}}')" || return 1
+    printf '%s\n' "${images%%$'\n'*}"
+}
+
+# 第 3 步：对这次检出的 nginx 配置跑一遍 `nginx -t`，不碰正在跑的那个容器。
+#
+# ⚠️ 用不接任何网络的一次性容器，不经 `compose run`：后者会去动项目网络。镜像与挂载从合并后的
+# compose 配置里取，和真正要跑的 billing_nginx 是同一份，不写死。主机上有 python3。
+# ⚠️ 合并后的配置里有口令，只经管道交给 python3，不进变量也不进日志。
+check_edge_config() {
+    local spec line image="" mounts=()
+    # shellcheck disable=SC2016
+    spec="$($COMPOSE config --format json 2>/dev/null | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["billing_nginx"]
+print(service["image"])
+for mount in service.get("volumes", []):
+    if mount["type"] in ("bind", "volume"):
+        read_only = ":ro" if mount.get("read_only") else ""
+        print(mount["source"] + ":" + mount["target"] + read_only)
+')" || { log "could not read billing_nginx from the compose configuration"; return 1; }
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -n "$line" ] || continue
+        if [ -z "$image" ]; then image="$line"; else mounts+=(-v "$line"); fi
+    done <<< "$spec"
+    [ -n "$image" ] || { log "billing_nginx has no image in the compose configuration"; return 1; }
+    docker run --rm --network none "${mounts[@]}" --entrypoint nginx "$image" -t
+}
+
+# 等待指定的服务全部变成 healthy。
+# ⚠️ 逐个核对名字：没起来的容器不会出现在 `ps` 里，只看列出来的那些会把「少了一个」当成就绪。
 wait_for_health() {
-    want="$*"
+    local deadline listing service bad
     deadline=$(( $(date +%s) + HEALTH_TIMEOUT_SECONDS ))
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        # 容器还没被创建时 `ps` 什么都不输出。
-        # ⚠️ 少了这一条会把「还没起来」当成「已就绪」—— 空输出下面那个 awk
-        # 同样给出空的 bad，于是直接返回成功。
-        if [ -z "$($COMPOSE ps --format '{{.Service}}' $want 2>/dev/null || true)" ]; then
-            log "waiting: containers not created yet"
-            sleep 5
-            continue
-        fi
-        # ⚠️ 只认 `healthy` 一种通过。没有 health 字段的服务会落进 bad ——
-        # 本栈七个服务都有探针（tests/backend/test_compose.py 钉着），
-        # 所以那种情况只可能是配置被人删了，那本来就不该放行。
-        bad="$($COMPOSE ps --format '{{.Service}} {{.Health}}' $want 2>/dev/null | awk '$2 != "healthy" { print $1 }' || true)"
-        if [ -z "$bad" ]; then
-            return 0
-        fi
-        log "waiting on: $(echo "$bad" | tr '\n' ' ')"
-        sleep 5
+    while :; do
+        listing="$($COMPOSE ps --format '{{.Service}} {{.Health}}' "$@" 2>/dev/null || true)"
+        listing=$'\n'"${listing//$'\r'/}"$'\n'
+        bad=""
+        for service in "$@"; do
+            [[ "$listing" == *$'\n'"$service healthy"$'\n'* ]] || bad+=" $service"
+        done
+        [ -n "$bad" ] || return 0
+        [ "$(date +%s)" -lt "$deadline" ] || break
+        log "waiting on:$bad"
+        sleep "${BILLING_INFRA_POLL_SECONDS:-5}"
     done
+    log "not healthy within ${HEALTH_TIMEOUT_SECONDS}s:$bad"
     return 1
+}
+
+# 第 7 步：接口以外、用我们自己镜像的服务。
+# ⚠️ 必须写明服务名并带 --no-deps：不带服务名的 `up -d` 会同时重建两个接口，AI 就断了。
+replace_others() {
+    log "replacing the worker, beat and the frontend"
+    $COMPOSE up -d --no-build --no-deps celery-worker celery-beat frontend \
+        || { log "compose up failed for the worker, beat or the frontend"; return 1; }
+    wait_for_health celery-worker celery-beat frontend
+}
+
+# 第 5 步的动作部分：让边缘 nginx 跑新配置，并把流量固定在 $1（none 就是两个都接）。
+# 返回 0 做到了；1 没做到，指向没变；2 指向不明。
+prepare_edge() {
+    local target="$1" rc=0
+    [ "$target" != "none" ] || target=both
+    if infra_edge_nginx_stays; then
+        edge_update_config "$target" || rc=$?
+        case "$rc" in
+            0) ;;
+            2) return 2 ;;
+            *) return 1 ;;
+        esac
+        infra_ensure_edge_nginx || return 1
+        return 0
+    fi
+    # 它没在跑，或定义变了、要重建：先写好文件，让它一启动就读到固定指向。
+    edge_write_target "$target" || return 1
+    infra_ensure_edge_nginx || return 1
+    edge_confirm_target "$target" || return 2
+}
+
+# 第 4 步的失败（§2.4）。AI 没断就停在这里，旧版本照跑；断着就不能这样退出。不返回。
+step4_failed() {
+    if ! infra_ai_down; then
+        die "$1; the application containers are untouched"
+    fi
+    if [ -z "$PREVIOUS_IMAGE" ]; then
+        die "$1; AI is down and there is no rollback version; leaving the stack up for inspection"
+    fi
+    log "$1; AI is down, so starting everything on the rollback version"
+    roll_back
+}
+
+# 把全部服务换回回滚版本（§2.4、§5）。只换镜像，不恢复旧的服务定义，也不跑迁移。
+# 每个服务都要试着拉起，前一个失败不挡后一个。不返回：回滚成功也以**非零**退出，因为这次部署
+# 没有成功，「这个 commit 上不了线」这件事不能被绿色掩盖。
+roll_back() {
+    local failed="" id now old_left=0 serving rc=0
+    log "rolling back to $PREVIOUS_IMAGE"
+    export BILLING_IMAGE="$PREVIOUS_IMAGE"
+    if [ -n "$PREVIOUS_FRONTEND_IMAGE" ]; then
+        export BILLING_FRONTEND_IMAGE="$PREVIOUS_FRONTEND_IMAGE"
+        log "rolling the frontend back to $PREVIOUS_FRONTEND_IMAGE"
+    else
+        # 演练模式下没有仓库名，推不出来。**说出来**，不要让人以为整栈都回去了。
+        log "WARNING: no previous frontend image is known; the frontend stays on $TAG"
+    fi
+
+    # 换网络换到一半：留着的旧容器会丢掉服务名，彼此解析不到，所以先再删一次。
+    if [ "$REPLACE_NETWORK" = "1" ]; then
+        now="$(stack_containers)" || now="$OLD_CONTAINERS"
+        for id in $OLD_CONTAINERS; do
+            case " ${now//$'\n'/ } " in *" $id "*) old_left=1 ;; esac
+        done
+        if [ "$old_left" = "1" ]; then
+            log "containers from before the network change are still there; stopping and removing them again"
+            { $COMPOSE stop && $COMPOSE rm -f; } || failed+=" old-containers"
+        fi
+    fi
+
+    infra_start_redis || failed+=" redis"
+    infra_ensure_mysql || failed+=" mysql"
+    if serving="$(rollout_choose)"; then
+        if [ -z "$FROM_DOWN" ]; then
+            FROM_DOWN=0
+            [ "$serving" != "none" ] || FROM_DOWN=1
+        fi
+        prepare_edge "$serving" || { rc=$?; failed+=" billing_nginx"; }
+    else
+        rc=2
+        failed+=" billing_nginx"
+    fi
+    if [ "$rc" = "2" ]; then
+        log "it is unknown where the edge proxy sends traffic; not touching the apis"
+        failed+=" apis"
+    else
+        rollout_apis rollback "$FROM_DOWN" || failed+=" apis"
+    fi
+    replace_others || failed+=" worker/beat/frontend"
+
+    if [ -z "$failed" ]; then
+        die "rolled back to $PREVIOUS_IMAGE; the deploy of $TAG failed"
+    fi
+    if [ "$MIGRATION_STARTED" = "1" ]; then
+        log "migrations of $TAG have been started, so an older version may not know the current schema version: fix forward and deploy again"
+    else
+        log "no migration has run: trigger the Deploy workflow manually for the previous version"
+    fi
+    die "the rollback did not finish (failed:$failed) — manual intervention required"
 }
 
 # --------------------------------------------------------------------------
@@ -299,29 +439,40 @@ printf '%s %s pid=%s since=%s\n' "ai_billing_hub" "$TAG" "$$" "$(date -u +%Y-%m-
 log "holding the host deploy lock"
 
 # --------------------------------------------------------------------------
-# 1. 记下当前在跑的是什么 —— 回滚要用
+# 1. 定下回滚版本，取镜像
 # --------------------------------------------------------------------------
 #
 # ⚠️ 这一步必须在**任何改动之前**做。在别处记（比如部署成功后再记）的话，
 # 第一次失败的部署就没有可回滚的目标了。
+#
+# 回滚版本只有一个，后端各服务与前端都用它：上次成功部署的记录。没有记录、或记录里没有镜像名
+# （演练模式写的）时，取 api 容器的镜像，停着的也算。⚠️ 不能直接取「正在跑的那个」：上次部署
+# 中途断开的话，正在跑的可能就是没验完的那一版。
 
-PREVIOUS_IMAGE="$($COMPOSE ps --format '{{.Image}}' api 2>/dev/null | head -1 || true)"
-# ⚠️ **前端要单独记一份。**前端是独立的镜像（`BILLING_FRONTEND_IMAGE`），回滚时
-# 只换回后端的话，栈会停在「后端旧、前端新」的混搭状态 —— 而这种状态不会有任何
-# 报错：两个容器都健康，只有用户点到某个新页面才发现它在打一个不存在的接口。
-PREVIOUS_FRONTEND_IMAGE="$($COMPOSE ps --format '{{.Image}}' frontend 2>/dev/null | head -1 || true)"
+PREVIOUS_IMAGE="$(state_value api_image)"
+PREVIOUS_FRONTEND_IMAGE="$(state_value frontend_image)"
 if [ -n "$PREVIOUS_IMAGE" ]; then
-    log "currently running: $PREVIOUS_IMAGE / ${PREVIOUS_FRONTEND_IMAGE:-frontend not running}"
+    log "rollback version, from the last good deploy: $PREVIOUS_IMAGE"
 else
-    log "nothing running yet (first deploy) — there is no rollback target"
+    PREVIOUS_IMAGE="$(container_image api)" || die "could not inspect the api container; nothing has been changed"
+    PREVIOUS_FRONTEND_IMAGE=""
+    if [ -n "$PREVIOUS_IMAGE" ]; then
+        log "no last good deploy on record; rollback version, from the api container: $PREVIOUS_IMAGE"
+    else
+        log "no last good deploy on record and no api container (first deploy) — there is no rollback version"
+    fi
 fi
-if [ -f "$DEPLOY_STATE" ]; then
-    log "last good deploy on record: $(sed -n 's/^tag=//p' "$DEPLOY_STATE" | head -1)"
+# ⚠️ **前端必须跟着一起回滚。**前端是独立的镜像，只换回后端的话，栈会停在「后端旧、前端新」——
+# 两个容器都健康、没有任何报错，只有用户点到某个新页面才发现它在打一个不存在的接口。
+# 两个镜像同一个 commit 构建，所以记录里没有前端时按后端那一版的标签推。
+if [ -n "$PREVIOUS_IMAGE" ] && [ -z "$PREVIOUS_FRONTEND_IMAGE" ]; then
+    if [ -n "${BILLING_IMAGE_REPO:-}" ]; then
+        PREVIOUS_FRONTEND_IMAGE="${BILLING_FRONTEND_IMAGE_REPO:-${BILLING_IMAGE_REPO}-frontend}:${PREVIOUS_IMAGE##*:}"
+    else
+        PREVIOUS_FRONTEND_IMAGE="$(container_image frontend)" \
+            || die "could not inspect the frontend container; nothing has been changed"
+    fi
 fi
-
-# --------------------------------------------------------------------------
-# 2. 取镜像
-# --------------------------------------------------------------------------
 
 if [ -n "${BILLING_IMAGE_REPO:-}" ]; then
     export BILLING_IMAGE="${BILLING_IMAGE_REPO}:${TAG}"
@@ -334,108 +485,172 @@ else
     # 一定是设着的（CD 传进来）。
     log "BILLING_IMAGE_REPO is unset — using locally built images (rehearsal mode)"
 fi
+# ⚠️ 回滚的镜像现在就要在本机：等到要回滚时才发现拉不下来，AI 可能已经断着了。
+for image in $PREVIOUS_IMAGE $PREVIOUS_FRONTEND_IMAGE; do
+    docker image inspect "$image" >/dev/null 2>&1 && continue
+    log "pulling the rollback version $image"
+    docker pull --quiet "$image" \
+        || die "could not pull the rollback version $image; nothing has been changed yet"
+done
 
 # --------------------------------------------------------------------------
-# 3. 迁移 —— 在新容器起来**之前**
+# 2. 看上次有没有残留（只读；文件留到第 5 步按统一的规则处理）
 # --------------------------------------------------------------------------
-#
-# ⚠️ 顺序是有讲究的（spec §98.1 要求 migration ordering 是书面的）：
-# 先迁移、再换应用。这条顺序只对**向后兼容**的迁移成立 —— 加列、加表、加索引。
-# 删列 / 改列类型必须拆成两次部署（先加、双写、再删），否则迁移跑完的那一刻，
-# 还在跑的旧代码就开始对着一个它不认识的表结构工作。
-#
-# ⚠️ 迁移**不回滚**。失败了就停在这里，让旧版本继续跑着 —— 那是安全的状态。
 
-# ⚠️ 先等数据库。演练时这一步是缺的，结果**迁移在 MySQL 还在初始化时就开跑**、
-# 直接 Connection refused —— 而那会被当成「这次部署失败」，实际只是早了几秒。
-# 正常部署里 MySQL 本来就在跑，所以这条只在首次部署与 MySQL 重启后才生效 ——
-# 而那正是最容易手忙脚乱的两个时刻。
-#
-# ⚠️ **等之前先把它拉起来。**只等不拉的话，首次部署时 mysql 容器根本还没被创建，
-# 这里会一直等到超时然后退出 —— 首个生产部署永远走不到迁移那一步（Codex #42 R1）。
-# 对已经在跑的 mysql，`up -d` 在配置没变时什么也不做。
-log "starting the database"
-start_database || die "cannot start the database; the application containers are untouched"
+if [ -e deploy/nginx/runtime/api-target.inc ]; then
+    log "WARNING: deploy/nginx/runtime/api-target.inc is left over: the previous deploy did not finish and only one api may be serving"
+fi
 
-log "waiting for the database"
-wait_for_health mysql || die "the database did not become healthy; the application containers are untouched"
+# --------------------------------------------------------------------------
+# 3. 动手前的检查：任一不通过就停，什么都没动
+# --------------------------------------------------------------------------
 
 # 数据库账号拆分（设计闸门 #881 v3 §2「接线」）：常驻服务用只有 DML 的运行账号，
-# 迁移账号（`BILLING_MYSQL_USER`）只在下面那一次性的迁移容器里用。
+# 迁移账号（`BILLING_MYSQL_USER`）只在第 4 步那一次性的迁移容器里用。
 # ⚠️ 口令只从 `.env` 读进本进程的环境，经 `-e 变量名` 传给容器，不出现在 docker 命令行与日志里。
+# ⚠️ 在这里读而不是用到时才读：换网络时第 4 步一开头就停整栈，缺一个值不该等到那之后才发现。
 ROOT_PASSWORD="$(env_value BILLING_MYSQL_ROOT_PASSWORD)"
-[ -n "$ROOT_PASSWORD" ] || die "BILLING_MYSQL_ROOT_PASSWORD is not set in $ENV_FILE; the application containers are untouched"
+[ -n "$ROOT_PASSWORD" ] || die "BILLING_MYSQL_ROOT_PASSWORD is not set in $ENV_FILE; nothing has been changed"
 MIGRATION_USER="$(env_value BILLING_MYSQL_USER)"
 MIGRATION_USER="${MIGRATION_USER:-billing}"
 MIGRATION_PASSWORD="$(env_value BILLING_MYSQL_PASSWORD)"
-[ -n "$MIGRATION_PASSWORD" ] || die "BILLING_MYSQL_PASSWORD is not set in $ENV_FILE; the application containers are untouched"
+[ -n "$MIGRATION_PASSWORD" ] || die "BILLING_MYSQL_PASSWORD is not set in $ENV_FILE; nothing has been changed"
 DATABASE="$(env_value BILLING_MYSQL_DATABASE)"
 DATABASE="${DATABASE:-billing}"
 RUNTIME_USER="$(env_value BILLING_MYSQL_RUNTIME_USER)"
 RUNTIME_USER="${RUNTIME_USER:-billing_app}"
 
 # ⚠️ 运行账号配成迁移账号，常驻服务就又拿回了 DDL。db-runtime-account 的授权核对也会拦下，
-# 这里更早、更清楚（§5 末尾的应急退回也停在这一步）。
+# 这里更早、更清楚（#881 §5 末尾的应急退回也停在这一步）。
 [ "$RUNTIME_USER" != "$MIGRATION_USER" ] \
-    || die "BILLING_MYSQL_RUNTIME_USER equals BILLING_MYSQL_USER ($MIGRATION_USER); the runtime account must be a separate DML-only account; the application containers are untouched"
+    || die "BILLING_MYSQL_RUNTIME_USER equals BILLING_MYSQL_USER ($MIGRATION_USER); the runtime account must be a separate DML-only account; nothing has been changed"
+
+log "checking the new edge proxy configuration"
+check_edge_config || die "the new edge proxy configuration is not valid; nothing has been changed"
+infra_check_outage || die "this change interrupts AI and was not released; nothing has been changed"
+REPLACE_NETWORK=0
+infra_check_network || REPLACE_NETWORK=$?
+case "$REPLACE_NETWORK" in
+    0) ;;
+    2)
+        REPLACE_NETWORK=1
+        OLD_CONTAINERS="$(stack_containers)" || die "could not list the containers of this stack; nothing has been changed"
+        ;;
+    *) die "the project network cannot be replaced by this deploy; nothing has been changed" ;;
+esac
+check_migration_compat "$TAG" "$PREVIOUS_IMAGE" \
+    || die "a version on this host cannot take the migrations of $TAG; nothing has been changed"
+
+# --------------------------------------------------------------------------
+# 4. Redis、数据库、迁移 —— 在新接口起来**之前**
+# --------------------------------------------------------------------------
+#
+# ⚠️ 顺序是有讲究的（spec §98.1 要求 migration ordering 是书面的）：
+# 先迁移、再换应用。迁移跑完时旧版本还在接流量，所以迁移必须是旧代码能承受的；删列、改名要拆成
+# 两次部署，由第 3 步的迁移兼容检查把关。
+#
+# ⚠️ 迁移**不回滚**。这一步失败时看 AI 断没断（step4_failed）：没断就停在这里，让旧版本继续跑着；
+# 断着就用回滚版本把服务拉起来。
+
+RC=0
+infra_start_redis "$REPLACE_NETWORK" || RC=$?
+if [ "$RC" = "3" ]; then
+    # ⚠️ 回滚用的是同一份网络定义，必然再失败一次。恢复办法 infra_start_redis 已经打印。
+    die "the project network could not be created; not rolling back — trigger the Deploy workflow manually for the previous version"
+elif [ "$RC" != "0" ]; then
+    if [ "$REPLACE_NETWORK" = "1" ] && [ "${INFRA_STACK_STOPPED:-0}" != "1" ]; then
+        die "the project network was not replaced; nothing has been changed"
+    fi
+    step4_failed "redis did not start"
+fi
+
+log "making sure the database is running"
+if ! infra_ensure_mysql; then
+    if [ "${BILLING_ALLOW_OUTAGE:-}" = "1" ]; then
+        # §5：旧定义不在这次检出里，回滚只换镜像，救不回它。
+        log "if this deploy changed the definition of mysql: no migration has run and the data volume is intact;" \
+            "trigger the Deploy workflow manually for the previous version, which recreates mysql with its old definition" \
+            "(not after a major version upgrade of its data files: handle that by hand)"
+    fi
+    step4_failed "the database did not become healthy"
+fi
 
 # 幂等地建好并核对运行账号：授权多一项少一项、`.env` 的口令登不进去，都在迁移之前停下。
 # 这个容器的 BILLING_DATABASE_URL 就是 compose 里运行账号的连接串。
 log "ensuring the runtime database account $RUNTIME_USER"
 export BILLING_MYSQL_ROOT_PASSWORD="$ROOT_PASSWORD"
 $COMPOSE run --rm --no-deps -T -e BILLING_MYSQL_ROOT_PASSWORD api python -m app.cli db-runtime-account \
-    || die "the runtime database account check failed; the application containers are untouched"
+    || step4_failed "the runtime database account check failed"
 
 # ⚠️ 迁移连接串只对迁移那一条命令设置、不 export：之后的 `compose up` 与回滚都不该看到它。
 # 格式与 docker-compose.yml 的 BILLING_DATABASE_URL 相同，只是账号换成迁移账号。
 MIGRATION_DATABASE_URL="mysql+pymysql://${MIGRATION_USER}:${MIGRATION_PASSWORD}@mysql:3306/${DATABASE}?charset=utf8mb4"
 
 log "running migrations as $MIGRATION_USER"
+MIGRATION_STARTED=1
 BILLING_DATABASE_URL="$MIGRATION_DATABASE_URL" $COMPOSE run --rm --no-deps -e BILLING_DATABASE_URL api alembic upgrade head \
-    || die "migration failed; the previous version is still running and untouched"
+    || step4_failed "migration failed"
 
 # --------------------------------------------------------------------------
-# 4. 换上新版本
-# --------------------------------------------------------------------------
-
-log "starting $TAG"
-$COMPOSE up -d --no-build || die "compose up failed"
-
-# --------------------------------------------------------------------------
-# 5. 等健康
-# --------------------------------------------------------------------------
-
-log "waiting for health (up to ${HEALTH_TIMEOUT_SECONDS}s)"
-HEALTHY=0
-wait_for_health && HEALTHY=1
-
-# --------------------------------------------------------------------------
-# 5b. 让边缘 nginx 读到新配置
+# 5. 固定流量、更新边缘 nginx
 # --------------------------------------------------------------------------
 #
-# ⚠️ **只改了 nginx 配置的部署，不做这一步就永远不会生效。**配置文件是从部署目录
-# 挂进容器的：部署前的 `git checkout` 已经换掉了磁盘上的文件，但 nginx 只在启动或
-# reload 时读它；而 billing_nginx 的镜像与 compose 定义没变，`up -d` 不会重建它。
-# T0.9 首次加安全响应头时就是这样：部署成功、冒烟通过，外网一个头都没有。
+# ⚠️ **只改了 nginx 配置的部署，不 reload 就永远不会生效。**配置文件是从部署目录挂进容器的：
+# 部署前的 `git checkout` 已经换掉了磁盘上的文件，但 nginx 只在启动或 reload 时读它。
+# reload 返回 0 也不代表生效，所以由 edge.sh 逐次确认。
 #
-# 先 `nginx -t` 再 reload：配置有错时 reload 本身会保留旧配置继续跑，但那样这次
-# 部署会被当成成功 —— 所以把「配置无效」算作部署失败，走下面的回滚。
-# ⚠️ 回滚只换回镜像；磁盘上的配置仍是这次检出的版本，nginx 内存里的是上一次成功
-# reload 的版本（没被换掉）。修好配置之后重新部署即可。
-if [ "$HEALTHY" = "1" ]; then
-    log "checking and reloading the edge proxy configuration"
-    if ! NGINX_TEST="$($COMPOSE exec -T billing_nginx nginx -t 2>&1)"; then
-        printf '%s\n' "$NGINX_TEST"
-        log "the edge proxy configuration is invalid; not reloading"
-        HEALTHY=0
-    elif ! $COMPOSE exec -T billing_nginx nginx -s reload; then
-        log "the edge proxy reload failed"
-        HEALTHY=0
+# 这一步失败时没有接口被重建，也不回滚：回滚只换镜像，救不了 nginx 的配置。
+
+SERVING="$(rollout_choose)" || die "could not inspect the apis; no api has been recreated"
+FROM_DOWN=0
+[ "$SERVING" != "none" ] || FROM_DOWN=1
+RC=0
+prepare_edge "$SERVING" || RC=$?
+if [ "$RC" != "0" ]; then
+    if [ "$FROM_DOWN" = "1" ]; then
+        log "neither api is running, so AI is down." \
+            "Trigger the Deploy workflow manually: that recreates billing_nginx and starts everything"
+    elif [ "${BILLING_ALLOW_OUTAGE:-}" = "1" ]; then
+        # §5：手动放行后新的边缘 nginx 起不来。旧定义不在这次检出里。
+        log "the apis are untouched. If this deploy recreated billing_nginx, trigger the Deploy workflow manually" \
+            "for the previous version, which recreates it with its old definition"
     fi
+    die "the edge proxy is not running the new configuration; no api has been recreated"
 fi
 
 # --------------------------------------------------------------------------
-# 6. 冒烟
+# 6. 换两个接口：一个一个换，流量始终只派给通过了检查的那个
+# --------------------------------------------------------------------------
+
+HEALTHY=1
+RC=0
+if [ "$FROM_DOWN" = "1" ]; then
+    rollout_apis deploy 1 || RC=$?
+else
+    rollout_apis deploy 0 "$SERVING" || RC=$?
+fi
+case "$RC" in
+    0) ;;
+    1) HEALTHY=0 ;;
+    *)
+        # ⚠️ 指向不明时动任何一个接口都可能正好是在接流量的那个。
+        die "it is unknown where the edge proxy sends traffic; not touching the apis and not rolling back —" \
+            "trigger the Deploy workflow manually, which recreates billing_nginx"
+        ;;
+esac
+
+# --------------------------------------------------------------------------
+# 7. 换 worker、beat、前端
+# --------------------------------------------------------------------------
+#
+# 前端放在接口之后，这样新页面不会打到没有新接口的旧版本。
+
+if [ "$HEALTHY" = "1" ]; then
+    replace_others || HEALTHY=0
+fi
+
+# --------------------------------------------------------------------------
+# 8. 冒烟
 # --------------------------------------------------------------------------
 #
 # ⚠️ 健康检查通过**不等于**这次部署是好的：每个容器只问自己活着没有，没有人
@@ -446,7 +661,7 @@ if [ "$HEALTHY" = "1" ]; then
     log "smoke: GET ${SMOKE_URL}/healthz"
     if curl -fsS --max-time 10 "${SMOKE_URL}/healthz" >/dev/null; then
         # ⚠️ 顺带确认边缘 nginx 跑的是**带安全响应头的配置**。只看 200 的话，一个
-        # 没 reload 上的边缘照样返回 200 —— 上面 5b 那一步漏掉时，这里是唯一能发现的地方。
+        # 没 reload 上的边缘照样返回 200 —— 第 5 步漏掉时，这里是唯一能发现的地方。
         # reload 是异步的（master 收到信号后才换 worker），所以给几秒重试。
         for _ in 1 2 3 4 5; do
             if curl -fsS --max-time 10 -o /dev/null -D - "${SMOKE_URL}/healthz" \
@@ -480,7 +695,7 @@ if [ "$HEALTHY" = "1" ]; then
 fi
 
 # --------------------------------------------------------------------------
-# 7. 成或者回滚
+# 9. 成或者回滚
 # --------------------------------------------------------------------------
 
 if [ "$HEALTHY" = "1" ] && [ "$SMOKE" = "1" ]; then
@@ -506,32 +721,4 @@ if [ -z "$PREVIOUS_IMAGE" ]; then
     die "first deploy failed and there is nothing to roll back to; leaving the stack up for inspection"
 fi
 
-log "rolling back to $PREVIOUS_IMAGE"
-export BILLING_IMAGE="$PREVIOUS_IMAGE"
-
-# ⚠️ **前端必须跟着一起回滚。**不换它的话 `BILLING_FRONTEND_IMAGE` 还指着这一次
-# 那个坏标签，`compose up` 会把后端换回去、前端原地不动 —— 回滚看起来成功了，
-# 栈却停在「后端旧、前端新」，而这种不匹配是**静默**的。
-if [ -z "$PREVIOUS_FRONTEND_IMAGE" ] && [ -n "${BILLING_IMAGE_REPO:-}" ] && [ -n "$PREVIOUS_IMAGE" ]; then
-    # 前端容器此刻可能压根没起来（`ps` 列不出停掉的），但两个镜像同一个 commit
-    # 构建，所以能从后端那一版的标签推出来。
-    PREVIOUS_FRONTEND_IMAGE="${BILLING_FRONTEND_IMAGE_REPO:-${BILLING_IMAGE_REPO}-frontend}:${PREVIOUS_IMAGE##*:}"
-    log "the frontend was not running; deriving its rollback target from the api tag"
-fi
-if [ -n "$PREVIOUS_FRONTEND_IMAGE" ]; then
-    export BILLING_FRONTEND_IMAGE="$PREVIOUS_FRONTEND_IMAGE"
-    log "rolling the frontend back to $PREVIOUS_FRONTEND_IMAGE"
-else
-    # 演练模式下没有仓库名，推不出来。**说出来**，不要让人以为整栈都回去了。
-    log "WARNING: no previous frontend image is known; the frontend stays on $TAG"
-fi
-
-$COMPOSE up -d --no-build || die "rollback failed — manual intervention required"
-
-if wait_for_health; then
-    # ⚠️ 回滚成功仍然以**非零**退出：这次部署没有成功，CD 必须是红的。
-    # 回滚让服务恢复了，但「这个 commit 上不了线」这件事不能被绿色掩盖。
-    die "rolled back to $PREVIOUS_IMAGE; the deploy of $TAG failed"
-fi
-
-die "rollback did not become healthy — manual intervention required"
+roll_back
