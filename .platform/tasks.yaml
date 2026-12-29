@@ -17243,11 +17243,11 @@ tasks:
   - id: AIH-TASK-301
     title: 订阅计费的规格与决策记录：额度、月费账本类型、有效状态的新条件
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S1：先改规格与决策记录，后面的任务才有依据。只改文档。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S1：先改规格与决策记录，后面的任务才有依据。只改文档。
     status: ready
     depends_on: []
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 S1、§9、§10；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 S1、§9、§10；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'docs/Acuven_Central_AI_Billing_Platform_Spec.md 升到 1.14 并在版本表加一行：§7 写明订阅额度不是钱包余额，按项目、按账期记，到期作废，「余额不过期」只指钱包；§8 加账本类型 SUBSCRIPTION_FEE（借方，来源 SUBSCRIPTION_PERIOD）；§24 的放行条件加「本项目未结束的订阅已公布有额度」，判定次序不变。§121 不改'
       - '新增 docs/adr/ADR-0024-subscription-billing.md，照 docs/adr/README.md 的六节：决定是额度不进钱包、放行只读已公布的状态、月费从钱包扣、提前 24 小时续期、不做自动刷卡；后果写明最多约 60 秒的延迟、开通后不能回滚到不认识新类型的版本；收口条件写首个订阅的验收（设计 §8）。docs/adr/README.md 的索引加一行'
       - 'docs/REQUIREMENTS.md 与 docs/ARCHITECTURE.md 只在引用的规格版本或条文因此过时的地方同步，不加新的硬性要求'
@@ -17289,12 +17289,12 @@ tasks:
   - id: AIH-TASK-302
     title: 订阅第一层：新建订阅、账期、额度变化三张表和防改触发器
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S2a：迁移 0044 与模型，没有写入方。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S2a：迁移 0044 与模型，没有写入方。
     status: ready
     depends_on:
       - AIH-TASK-301
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.1 前三张表、§4「数据库约束」、§8 前三条，§7「数据库约束」「迁移规则」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.1 前三张表、§4「数据库约束」、§8 前三条，§7「数据库约束」「迁移规则」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 alembic/versions/20261230_0044_subscriptions.py，revision 0044_subscriptions，down_revision 0043_fx_auto_publish；建 project_subscriptions、subscription_periods、subscription_allowance_changes，列、可空性、唯一约束、复合外键、CHECK、生成列 open_slot 与索引逐个照设计 §2.1；外键都 RESTRICT；历史表的 (subscription_id, tenant_id, project_id) 外键指向订阅。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
       - 'MySQL 触发器：subscription_periods 拒绝 DELETE，UPDATE 只许改 allowance_used（只增不减）、warned_at、exhausted_at（后两列只许由空变为非空）；subscription_allowance_changes 拒绝 UPDATE 与 DELETE。project_subscriptions 不建触发器'
       - '新增 app/models/subscriptions.py：三个模型与 SubscriptionStatus（ACTIVE、PAST_DUE、ENDED），约束与迁移同名同序；alembic/env.py 登记'
@@ -17350,12 +17350,12 @@ tasks:
   - id: AIH-TASK-303
     title: 订阅第二层：用量事件表记下用了哪个账期、抵扣了多少额度
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S2b：迁移 0045，给 usage_events 加两列，没有写入方。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S2b：迁移 0045，给 usage_events 加两列，没有写入方。
     status: ready
     depends_on:
       - AIH-TASK-302
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.1「usage_events 加两列」、§3 INV-6 与 INV-8，§7「挂错账期」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.1「usage_events 加两列」、§3 INV-6 与 INV-8，§7「挂错账期」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 alembic/versions/20261230_0045_usage_allowance.py，revision 0045_usage_allowance，接在 0044_subscriptions 之后：usage_events 加 subscription_period_id（可空）与 allowance_covered_amount（DECIMAL(20,8)，非空，库默认 0），(subscription_period_id, tenant_id, project_id) 复合外键指向 subscription_periods，并建能支撑按账期汇总的索引。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
       - 'CHECK：抵扣额 >= 0；抵扣额大于 0 当且仅当账期非空；状态不是 PROCESSED 时账期必须为空。billable_cost 的含义与现有三个触发器都不改；已处理事件整行不可改的触发器自然覆盖新列，用测试钉住'
       - 'app/models/usage.py 加同名列与约束，不改其他列'
@@ -17407,12 +17407,12 @@ tasks:
   - id: AIH-TASK-304
     title: 订阅第三层：账本加月费类型，通知表放宽类型并记下是哪个项目
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S2c：迁移 0046，放宽两张表的 CHECK，没有写入方。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S2c：迁移 0046，放宽两张表的 CHECK，没有写入方。
     status: ready
     depends_on:
       - AIH-TASK-303
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.1「wallet_transactions」与「notifications」、§2.6「通知的类型与存储」的类型清单；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.1「wallet_transactions」与「notifications」、§2.6「通知的类型与存储」的类型清单；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 alembic/versions/20261230_0046_subscription_ledger.py，revision 0046_subscription_ledger，接在 0045_usage_allowance 之后。迁移照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行、新列非默认值或新类型已被使用时拒绝'
       - '账本：app/models/wallet.py 加 TransactionType.SUBSCRIPTION_FEE（借方）与 ReferenceType.SUBSCRIPTION_PERIOD，映射一对一；符号与来源两条 CHECK 由映射生成，迁移里是冻结的字面量，并由测试比对两边。原因与操作人两条 CHECK 不变'
       - '通知：NotificationType 加设计 §2.6 的八种；类型 CHECK 放宽；加可空的 project_id 与 (project_id, tenant_id) 复合外键；新 CHECK：三种旧类型与两个 PARTIAL 类型 project_id 为空，其余六种必填。threshold 的 CHECK 不变'
@@ -17467,12 +17467,12 @@ tasks:
   - id: AIH-TASK-305
     title: 月对账单认识订阅费和额度抵扣，旧对账单照旧显示
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S3：对账单归类新账本类型，快照升到版本 2。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S3：对账单归类新账本类型，快照升到版本 2。
     status: ready
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「月对账单」一行与「对账单」细则，§7「对账单」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「月对账单」一行与「对账单」细则，§7「对账单」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/statements.py 加「订阅费」一类，归属期按账本行的 created_at，与充值相同；期初 + 发生额 = 期末照旧自检。用量部分加「由额度抵扣」（allowance_covered_amount 之和），不参与期初期末的等式。完全由额度抵扣的事件没有账本行，按现有零收费事件的规则处理（发生在本月且在截止时刻前处理完）；哪些事件进用量统计的规则不改'
       - '当期订阅费或抵扣额不为 0 时快照写 schema_version 2，否则仍写版本 1；版本 2 多两个顶层键 total_subscription_fee（符号同 total_ai_usage）与 allowance_covered_amount，细则照 §2.6「对账单」；接口仍原样返回快照，版本 1 的行一字不改、没有这两个键；PDF 同时支持两个版本'
       - 'app/services/statement_pdf.py 在版本 2 且金额非零时显示订阅费与额度抵扣两行；没有订阅的客户的 PDF 与现在逐字相同'
@@ -17527,12 +17527,12 @@ tasks:
   - id: AIH-TASK-306
     title: 重算计费时跳过用过额度的事件，避免把额度重新收一遍
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S4b：allowance_covered_amount 大于 0 的事件不能重算。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S4b：allowance_covered_amount 大于 0 的事件不能重算。
     status: ready
     depends_on:
       - AIH-TASK-303
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「Rebill 重算」一行，§7「Rebill」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「Rebill 重算」一行，§7「Rebill」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '指定事件时，只要有一个用过额度就整体 409，新错误码 REBILL_EVENT_ALLOWANCE_COVERED，不写库；按条件选择时在查询里排除，预览返回被排除的条数 allowance_covered_excluded（没有时为 0），确认时重新计算并沿用现有的指纹比对'
       - '排除发生在「选中多少条」的上限判断之前；全部被排除时按现有「没有可重算的事件」处理'
       - '没有用过额度的事件，选择、差额、指纹与写入结果都与现在相同'
@@ -17585,12 +17585,12 @@ tasks:
   - id: AIH-TASK-307
     title: 毛利统计第一层：汇总额度抵扣额与订阅费收入
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S9 的仓储层，不改接口。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S9 的仓储层，不改接口。
     status: ready
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「毛利报表」一行与细则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「毛利报表」一行与细则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/repositories/usage_analytics.py 的每个现有分组与合计加「额度抵扣额」（allowance_covered_amount 之和）；它不加进收入'
       - '新增一个查询函数返回所选期间的订阅费收入：账本 SUBSCRIPTION_FEE 金额取反之和，按 created_at 归期，写法照现有已付款手续费的合计查询；能按客户筛选；只有合计，不分组。它不参与分组行与分页'
       - '本任务只提供数据，不改毛利公式（公式在接口层，由 AIH-TASK-308 改）；没有订阅时现有数字与现在相同'
@@ -17636,12 +17636,12 @@ tasks:
   - id: AIH-TASK-308
     title: 毛利统计第二层：管理端接口与导出加额度抵扣、订阅费收入
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S9 的接口层。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S9 的接口层。
     status: ready
     depends_on:
       - AIH-TASK-307
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「毛利报表」一行与细则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「毛利报表」一行与细则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/schemas/usage_analytics.py 与 app/api/admin_usage_analytics.py：各分组与合计加额度抵扣额；只有合计加订阅费收入，按项目、供应商、模型或功能筛选时为 null，与手续费同一条件'
       - '合计层两个毛利（按预估成本、按供应商对账成本）都加订阅费收入，字段名不变；两个毛利率的分母改为钱包用量收入加订阅费收入；各分组的毛利不变。没有订阅时数字与现在相同'
       - 'CSV 与 xlsx 导出在末尾加对应的列，已有列的次序不变；非合计行的订阅费收入留空'
@@ -17692,12 +17692,12 @@ tasks:
   - id: AIH-TASK-309
     title: 有效状态公式计入项目的订阅额度，对外推送的状态同步更新
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S5 的第一半：改唯一的公式与全部调用处。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S5 的第一半：改唯一的公式与全部调用处。
     status: ready
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4（AI 请求路径与租户级显示除外）、§2.6 里租户级事件不读订阅的规则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.4（AI 请求路径与租户级显示除外）、§2.6 里租户级事件不读订阅的规则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/models/tenancy.py 的 compose_effective_status 加必填的关键字参数 allowance_available，只在余额那一步起作用，前面的次序不变；ai_service_enabled 同样加必填参数，不设默认值'
       - '新增 app/repositories/subscriptions.py：按租户与项目读该项目未结束订阅的 allowance_available（没有就是 False），以及按租户一次读出各项目的值；只做普通读'
       - '按项目的调用处读真实值：app/api/integration_usage.py、app/services/project_integration.py（在租户锁内读）、app/services/status_delivery.py（与现有查询同一条语句或同一个事务取，发出的正文与它带的 status_version 对应）'
@@ -17756,12 +17756,12 @@ tasks:
   - id: AIH-TASK-310
     title: 余额不足但项目还有额度时放行 AI 请求
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S5 的第二半：AI 请求路径。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S5 的第二半：AI 请求路径。
     status: ready
     depends_on:
       - AIH-TASK-309
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4 里 app/ai_api/access.py 的两条，§7「管理员停用优先」与「扫描停机时放行」的放行部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.4 里 app/ai_api/access.py 的两条，§7「管理员停用优先」与「扫描停机时放行」的放行部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/ai_api/access.py：先不带额度算有效状态；只有原因是余额不足时，才按 open_slot = 项目 id 多读一次 project_subscriptions 的 allowance_available，为真就放行。普通读、不加锁、不比较额度、不读账期'
       - '所有经 access.py 判定的入口（两种标准接口与旧接口）行为一致；拒绝时的错误码与正文不变'
       - 'tests/backend/test_ai_module_boundary.py 的请求组白名单只加 app.models.subscriptions；AI 模块不导入仓储与服务'
@@ -17806,12 +17806,12 @@ tasks:
   - id: AIH-TASK-311
     title: 订阅的纯规则：账期怎么推算、能不能收费、扫描时该变成什么状态
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S6a：没有数据库、没有时钟的纯函数。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S6a：没有数据库、没有时钟的纯函数。
     status: ready
     depends_on:
       - AIH-TASK-302
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.2、§4 的状态表与「可收费」「付得起」，§7「月末日期」「边界值」与各状态行里能用纯函数验证的部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.2、§4 的状态表与「可收费」「付得起」，§7「月末日期」「边界值」与各状态行里能用纯函数验证的部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 app/services/subscription_rules.py。账期：输入起点与第几个月，返回起止时刻（UTC）；按马来西亚时间推月，当月没有那一天就取最后一天，一律从起点推算；另有收费时刻、usable_from，以及旧账期已整期过去时从此刻重置起点的规则'
       - '额度拆分：输入计价额与剩余额度，返回抵扣额与钱包扣款额，只用 Decimal 的 min 与减法；相加恒等于计价额。是否首次到 80%、是否用完，由已用、本次抵扣与额度判断'
       - '可收费与付得起照 §4：月费为 0 时不看余额'
@@ -17856,13 +17856,13 @@ tasks:
   - id: AIH-TASK-312
     title: 用量先扣项目额度，不够的部分再从钱包扣
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S4a：改用量处理的第 8 步。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S4a：改用量处理的第 8 步。
     status: ready
     depends_on:
       - AIH-TASK-309
       - AIH-TASK-311
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.3 全节、§2.2 后两条、§2.6 的 ALLOWANCE_WARNING，§7 里正常路径、跨界、隔离、并发用量、中途失败、提前用下一期、晚到用量、一笔直接用完、关户后的晚到用量、不回归各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.3 全节、§2.2 后两条、§2.6 的 ALLOWANCE_WARNING，§7 里正常路径、跨界、隔离、并发用量、中途失败、提前用下一期、晚到用量、一笔直接用完、关户后的晚到用量、不回归各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/usage_billing.py：PREPAID 且计价额大于 0 时先锁钱包，再按 ends_at 升序锁 usable_from <= occurred_at < ends_at 的账期，取第一个还有剩余的；一个事件只用一个账期。拆分用 AIH-TASK-311 的函数。扣款额为 0 时不写账本；大于 0 时照现在调用 post_transaction'
       - '完全由额度抵扣的事件在改额度之前锁租户行核对 CLOSED，已关户按现有 ACCOUNT_CLOSED 处理、额度不动；有钱包扣款的仍由 post_transaction 核对；有钱包扣款时先入账、后改额度，账本冲突时额度也不动（要有用例）。事件快照写 subscription_period_id 与 allowance_covered_amount，billable_cost 写钱包实际扣款；账期更新 allowance_used、warned_at、exhausted_at；全部在现有的一个事务里'
       - '新增 app/services/subscription_events.py：写 tenant.subscription_changed 出站事件的唯一函数，payload 照 §2.6。本任务只用它写 ALLOWANCE_WARNING（两个公布值字段为 null；账期已结束时不写）；用完时不写事件，由扫描公布'
@@ -17916,12 +17916,12 @@ tasks:
   - id: AIH-TASK-313
     title: 开通订阅的服务：收第一期月费并公布项目有额度
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S6b 的第一半：开通，以及收费与公布额度两个共用函数。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S6b 的第一半：开通，以及收费与公布额度两个共用函数。
     status: ready
     depends_on:
       - AIH-TASK-312
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4「谁来改它」、§2.5 里开通的错误码、§4 的开通步骤与加锁次序，§7 开通幂等、开通余额不足、开通与停用项目并发、月费为 0 且有欠款时开通各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.4「谁来改它」、§2.5 里开通的错误码、§4 的开通步骤与加锁次序，§7 开通幂等、开通余额不足、开通与停用项目并发、月费为 0 且有欠款时开通各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 app/services/subscriptions.py。开通照 §4 四步：READ COMMITTED，锁钱包、租户、项目，普通读查幂等键与未结束订阅，判定可收费，插入订阅与第 1 期，公布有额度，最后经 post_transaction 扣月费；月费为 0 不写账本。唯一约束冲突按重放或 409 处理'
       - '公布额度是一个共用函数：值没变什么都不写；变了就在租户锁内（由无变有且停机时 notice 为 ALLOWANCE_RESTORED）经 bump_status_version 推进版本、写 subscription_allowance_changes（版本号为推进后的值）、写审计与 tenant.subscription_changed'
       - '收费与建账期是另一个共用函数，开通、续期与恢复都用它，供 AIH-TASK-316 复用；错误码照 §2.5'
@@ -17980,12 +17980,12 @@ tasks:
   - id: AIH-TASK-314
     title: 订阅的改条款、到期取消、撤回取消的服务
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S6b 的第二半。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S6b 的第二半。
     status: ready
     depends_on:
       - AIH-TASK-313
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.5 的「动作作用于哪一份」与错误码、§4 状态表里取消、撤回、改条款各行，§7 的「取消与撤回」与「改条款」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.5 的「动作作用于哪一份」与错误码、§4 状态表里取消、撤回、改条款各行，§7 的「取消与撤回」与「改条款」两行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '在 app/services/subscriptions.py 加三个动作，隔离级别同开通，都沿订阅、钱包、账期、租户、项目的次序加锁；作用对象与 404、409 照 §2.5；与现状相同的请求不写库；原因必填'
       - '改条款只改订阅行的月费与额度，生效期照 §4；不改已有账期'
       - '欠费时取消：转 ENDED、写 ended_at，用 app/services/subscription_events.py 写 SUBSCRIPTION_ENDED；ACTIVE 时取消与撤回只改标记'
@@ -18040,12 +18040,12 @@ tasks:
   - id: AIH-TASK-315
     title: 还有未结束订阅的客户不能关户，有过订阅的客户不能改成只计量
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S6c：两个现有服务加前置条件。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S6c：两个现有服务加前置条件。
     status: ready
     depends_on:
       - AIH-TASK-313
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「关户」「开通内部计量」两行、§4 的加锁表，§7 关户前置条件、内部计量前置条件、开通与内部计量并发、旧快照各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「关户」「开通内部计量」两行、§4 的加锁表，§7 关户前置条件、内部计量前置条件、开通与内部计量并发、旧快照各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/account_closure.py：未结清单加「未结束的订阅」，错误码 ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN，排在现有几类之后；关户检查接口的 blockers 同样列出它，并加计数 open_subscriptions'
       - 'app/services/internal_billing.py：查租户 id 挪到单独的只读事务；主事务锁钱包、锁租户之后，用普通读查该客户有没有任何状态的订阅，有就 409 INTERNAL_METERING_NOT_ELIGIBLE；其他判定与次序不变'
       - '测试：两个前置条件的顺序用例；MySQL 并发用例照 §7，两种先后各跑一次，断言只有一个成功、无死锁；内部计量已查到客户而开通随后提交时返回 409。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
@@ -18097,13 +18097,13 @@ tasks:
   - id: AIH-TASK-316
     title: 每分钟扫描订阅：到期续费、转欠费、结束，并公布额度变化
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S7a：扫描服务与定时任务。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S7a：扫描服务与定时任务。
     status: ready
     depends_on:
       - AIH-TASK-310
       - AIH-TASK-314
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4、§4 的扫描步骤与状态表、§5 前六行，§7 里续期余额不足至扫描停机跨期、停用期间用完额度、取消与撤回、改条款、提前用下一期、取消到期后拦截、非预付不收费、月费为 0 且有欠款时续期与恢复、月费大于 0 有欠款各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.4、§4 的扫描步骤与状态表、§5 前六行，§7 里续期余额不足至扫描停机跨期、停用期间用完额度、取消与撤回、改条款、提前用下一期、取消到期后拦截、非预付不收费、月费为 0 且有欠款时续期与恢复、月费大于 0 有欠款各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 app/services/subscription_sweep.py，照 §4「扫描的步骤」八步：候选单独只读事务；每份订阅一个 READ COMMITTED 事务；SKIP LOCKED；动作由 AIH-TASK-311 判定，收费与公布复用 AIH-TASK-313 的函数，先公布后扣款'
       - '一份订阅失败只记日志（编号与异常类型，不含金额），不影响其他订阅，下一轮重试；候选次序照 §4，不设每轮上限'
       - '写通知类事件：ALLOWANCE_EXHAUSTED、SUBSCRIPTION_PAYMENT_DUE（同一期只一次，与 shortfall 两列同一事务）、SUBSCRIPTION_PAST_DUE、SUBSCRIPTION_ENDED、ALLOWANCE_RESTORED，条件照 §2.6；因取消或欠费失去额度时不写 ALLOWANCE_EXHAUSTED'
@@ -18157,12 +18157,12 @@ tasks:
   - id: AIH-TASK-317
     title: 订阅扫描的并发测试：续期、用量和两个扫描同时跑
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S7a 的并发证据，只加 MySQL 测试。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S7a 的并发证据，只加 MySQL 测试。
     status: ready
     depends_on:
       - AIH-TASK-316
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §4「为什么不会读到旧值」与「为什么不会死锁」，§7 里并发续期、用量与续期并发、欠费恢复的并发、扫描与续期并发、扫描与用量并发各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §4「为什么不会读到旧值」与「为什么不会死锁」，§7 里并发续期、用量与续期并发、欠费恢复的并发、扫描与续期并发、扫描与用量并发各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 tests/backend/test_subscription_sweep_concurrency.py，逐行实现上述场景；用 performance_schema.data_lock_waits 确认对方确实在等锁，不靠睡眠'
       - '200 轮并发无死锁；结束后 §5 的两条核对都成立、公布值等于实际值、历史表没有多余的行。核对由测试自己写查询（正式实现在 AIH-TASK-318）；其中一部分轮次同时有另一个客户的相邻项目；「没有停用通知」由 AIH-TASK-319 断言，本任务不查通知。单次运行控制在 CI 分片可接受的时间内，用时写进 PR'
       - '测试暴露产品代码缺陷时停下，在 PR 里写明现象与复现，不在本任务改 app/ 下的代码。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
@@ -18206,12 +18206,12 @@ tasks:
   - id: AIH-TASK-318
     title: 订阅的健康告警：续费没跑、扫描停了、额度或月费对不上
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S7b：并入现有告警维度。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S7b：并入现有告警维度。
     status: ready
     depends_on:
       - AIH-TASK-316
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §5「告警」表与「核对」，§7「告警」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §5「告警」表与「核对」，§7「告警」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/alerts.py：在 wallet_negative_balance 维度后面接订阅一段，条件与级别逐行照 §5；不新增维度与 Healthchecks 检查。整行级别取最严重的；没有订阅时这一行的文字与现在逐字相同'
       - '只用普通读；核对只看最近 35 天内结束或尚未结束的账期，两条用汇总查询一次算完，不逐个账期查'
       - '照现有支付那一段的写法：有不正常的才在摘要末尾追加各类数量，不含客户、项目、金额'
@@ -18260,15 +18260,15 @@ tasks:
   - id: AIH-TASK-319
     title: 订阅通知：按项目判断该不该发停机通知，并写入门户通知
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S8 的第一半：消费事件、判定、写门户通知与邮件行。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S8 的第一半：消费事件、判定、写门户通知与邮件行。
     status: ready
     depends_on:
       - AIH-TASK-317
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「通知怎么判定」与「通知的类型与存储」（邮件模板除外），§7 多项目通知、两种并发次序、结束后的停机通知、重复消费、通知类型、月费为 0 的恢复、额度用完且余额为 0 各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「通知怎么判定」与「通知的类型与存储」（邮件模板除外），§7 多项目通知、两种并发次序、结束后的停机通知、重复消费、通知类型、月费为 0 的恢复、额度用完且余额为 0 各行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/services/notifications.py：规则函数保持纯函数。tenant.subscription_changed 按 notice 出通知，null 不出，未知值或缺字段判无效；tenant.billing_status_changed 多收一个入参「全部、部分、没有项目有额度」，依次为不出、PARTIAL 类型、与现在相同'
       - 'app/tasks/outbox.py：结算停机与复机事件时，在结算事务里按 §2.6 取每个启用的项目在版本小于 v 的最后一行额度历史，算出上面的入参；payload 没有 status_version 的旧行按没有额度处理。tenant.subscription_changed 登记进处理清单，走现有的结算、去重、重试与死信'
-      - '通知行按 §2.1 写 project_id。客户接口显示项目名称由 AIH-TASK-322 加，本任务不改接口'
+      - '通知行按 §2.1 写 project_id。本任务不改客户接口'
       - '本任务只对三种旧类型写邮件行，新类型只写门户通知；由 AIH-TASK-320 加上模板并放开；§7「通知类型」一行的邮件部分同样由它断言'
       - '测试：新增 tests/backend/test_subscription_notifications.py 覆盖上述各行；没有订阅的客户，现有通知用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 更新通知类型'
@@ -18317,12 +18317,12 @@ tasks:
   - id: AIH-TASK-320
     title: 订阅通知的邮件：八种新通知各一个模板
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S8 的第二半：模板与渲染。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S8 的第二半：模板与渲染。
     status: ready
     depends_on:
       - AIH-TASK-319
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.6「通知的类型与存储」的邮件部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.6「通知的类型与存储」的邮件部分；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - 'app/core/email_templates.py 加八个模板，写法与语言照现有的低余额与停机邮件；ALLOWANCE_EXHAUSTED、SUBSCRIPTION_PAST_DUE 与 SUBSCRIPTION_ENDED 按余额是否大于 0 分两种说法（之后从钱包扣、AI 已停请充值）；写项目名称，两个 PARTIAL 类型写「没有订阅额度的项目」。不写成本、毛利、管理员原因与内部编号'
       - 'app/tasks/outbox.py：新类型的通知在同一事务写邮件行，payload 加项目名称的快照；渲染按类型取模板。其他旧类型的 payload 与发出的邮件逐字不变'
       - '项目名称只放正文、不放标题，连续空白与换行压成一个空格；低余额邮件只对有项目已公布有额度的客户加一句，照 §2.6'
@@ -18373,12 +18373,12 @@ tasks:
   - id: AIH-TASK-321
     title: 客户列表、详情和钱包页的 AI 状态计入订阅额度
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S10a：只改显示，不改放行。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S10a：只改显示，不改放行。
     status: ready
     depends_on:
       - AIH-TASK-309
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.4 的租户级显示；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.4 的租户级显示；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '客户列表与详情（app/schemas/customers.py）的 AI 状态：任一启用的项目已公布有额度即为可用；详情加 allowance_projects。列表一次查询取完，不逐个客户查'
       - '客户钱包接口（app/schemas/customer_wallet.py）的 AI 状态同一口径，原因字段随之为空'
       - 'app/services/customers.py 与 internal_billing.py 里构造详情的地方都传真实值；这个口径只用于显示，不进出站事件与放行判定'
@@ -18430,67 +18430,9 @@ tasks:
 
 
   - id: AIH-TASK-322
-    title: 客户端订阅接口：看自己的月费、额度、已用和下次收费日
-    purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S10b：客户只读接口，以及通知里的项目名称。
-    status: ready
-    depends_on:
-      - AIH-TASK-319
-      - AIH-TASK-321
-    acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.5「客户接口的字段」、§6，§7「租户越权」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - 'app/api/customer.py 加 GET /api/v1/customer/subscriptions：租户取自登录会话，不收租户参数；每个有过订阅的项目一份，选法、取值与 null 的条件逐条照 §2.5；字段白名单照 §6，不出成本、毛利、原因、内部编号'
-      - '客户通知接口（app/schemas/customer_notifications.py）加项目的现有名称 project_name，原样返回，没有项目的通知为 null，不出内部编号；一次查询取完'
-      - '测试：新增 tests/backend/test_customer_subscriptions_api.py，覆盖没有订阅、多个项目、改过条款、已提前收费、已申请取消、欠费、已结束、同一项目先后两份；逐键比对白名单；客户 A 看不到客户 B 的任何内容；test_customer_api.py 的接口清单加这一条。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
-      - 'docs/api.md 写接口与字段'
-      - '只改本任务 allowed_change_paths 里的文件；不改前端；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
-    allowed_change_paths:
-      - app/api/customer.py
-      - app/schemas/customer_subscriptions.py
-      - app/schemas/customer_notifications.py
-      - app/repositories/subscriptions.py
-      - app/repositories/notifications.py
-      - tests/backend/test_customer_subscriptions_api.py
-      - tests/backend/test_customer_notifications_api.py
-      - tests/backend/test_customer_api.py
-      - tests/backend/test_internal_cost_visibility.py
-      - docs/api.md
-    allowed_commands:
-      - docs.check
-      - policy.check
-      - tests.process
-      - lint.fix
-      - format.apply
-      - lint.check
-      - format.check
-    execution: sequential
-    stop_on_first_failure: true
-    max_attempts: 1
-
-    worker_handoff_state: awaiting_review
-    worker_failure_state: failed
-    terminal_states:
-      - completed
-      - failed
-      - cancelled
-
-    creates_branch: true
-    creates_pull_request: true
-    prohibited:
-      - production_deploy
-      - database_migration
-      - dependency_install
-      - credential_access
-      - direct_push_to_protected_branch
-      - merge
-      - bypass_ci
-      - bypass_review
-
-
-  - id: AIH-TASK-323
     title: 管理端订阅接口：开通、改条款、取消、撤回和查看
     purpose: >-
-      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7），S10c：接口合并并部署后，管理员就能开通订阅，所以排在最后。
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8），S10b：接口合并并部署后，管理员就能开通订阅，所以排在最后。
     status: ready
     depends_on:
       - AIH-TASK-305
@@ -18499,13 +18441,13 @@ tasks:
       - AIH-TASK-315
       - AIH-TASK-318
       - AIH-TASK-320
-      - AIH-TASK-322
+      - AIH-TASK-321
     acceptance_criteria:
-      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v7）逐条一致，本任务对应 §2.5 的四个管理接口与错误码、§6，§7「余额为 0 仍可用」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v8）逐条一致，本任务对应 §2.5 的四个管理接口与错误码、§6，§7「余额为 0 仍可用」一行；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 app/api/admin_subscriptions.py 与 app/schemas/subscriptions.py，在 app/main.py 挂上：路径与动作照 §2.5。写接口只限 ADMIN；GET 的角色范围与客户详情相同。金额收十进制字符串，月费 >= 0、额度 > 0、至多 12 位整数与 8 位小数；开通必带幂等键；原因必填'
       - 'GET 照 §2.5「管理端 GET」，账期新到旧，分页写法照现有接口。客户或项目不存在、项目不属于该客户都是 404'
       - '测试：新增 tests/backend/test_admin_subscriptions_api.py，覆盖每个动作的成功、重放、各错误码、权限、越权；余额恰好等于月费时开通后，经标准接口调用 AI 得到 200 且没有停机通知；test_admin_customers_api.py 的管理接口清单加这些路由。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
-      - 'docs/api.md 写接口、错误码与字段；docs/runbook.md 写开通步骤，并写明管理端与客户端页面都上线之前不给真实客户开通，首个订阅先用自己控制的测试客户（设计 §8）'
+      - 'docs/api.md 写接口、错误码与字段；docs/runbook.md 写开通步骤，并写明顾客能在接入的项目里看到余额与额度之前不给真实客户开通，首个订阅先用自己控制的测试客户（设计 §8）'
       - '只改本任务 allowed_change_paths 里的文件；不改前端；PR 描述开头用一行写明：合并即部署开通接口，合并前先由 Kelvin 确认；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
     allowed_change_paths:
       - app/api/admin_subscriptions.py
