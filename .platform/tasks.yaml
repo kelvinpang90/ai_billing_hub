@@ -17061,7 +17061,7 @@ tasks:
     title: 语音转写接口上线到应用：鉴权、校验、转发、按秒记用量与错误正文
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.1、§2.4、§2.6、§2.7：新增 POST /openai/v1/audio/transcriptions 路由，把 294 至 297 接起来。边缘还没放行，合并后外部访问不到。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-294
       - AIH-TASK-295
