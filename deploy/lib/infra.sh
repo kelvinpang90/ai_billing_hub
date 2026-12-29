@@ -53,6 +53,18 @@
 #         暂停（paused）或其他状态          返回 1，提示人工处理
 #       「定义变了」的判法同 infra_check_outage。
 #       返回 0  它健康；返回 1  其他一切
+#
+#   infra_edge_nginx_stays
+#       只读：billing_nginx 在运行且定义没变，即 infra_ensure_edge_nginx 不会 up 它。
+#       返回 0  是；返回 1  其他一切（含查不了）
+#
+#   infra_ai_down
+#       只读：AI 是不是断着（billing_nginx 没在运行，或 api 与 api-b 都没在运行）。查不了的按在运行算。
+#       返回 0  断着；返回 1  没断，或读不到项目名
+#
+# 经全局变量交接：
+#     INFRA_STACK_STOPPED  infra_start_redis 1 停整栈之前设成 1。它返回 1 而这个变量不是 1，就是
+#                          「什么都没动」的那几种拒绝
 
 _infra_compose() {
     printf '%s\n' "${COMPOSE:-docker compose}"
@@ -338,6 +350,8 @@ infra_start_redis() {
             _infra_check_foreign "$project" "$net" || return 1
         fi
         log "network: stopping the whole stack to replace the project network (an intended outage)"
+        # shellcheck disable=SC2034
+        INFRA_STACK_STOPPED=1
         if ! $compose stop; then
             log "network: compose stop failed"
             return 1
@@ -436,4 +450,19 @@ infra_ensure_mysql() {
 
 infra_ensure_edge_nginx() {
     _infra_ensure billing_nginx
+}
+
+infra_edge_nginx_stays() {
+    local project info status hash
+    project="$(_infra_project)" || return 1
+    info="$(_infra_container "$project" billing_nginx)" || return 1
+    read -r status _ hash <<< "$info"
+    [ "$status" = "running" ] || return 1
+    _infra_definition_same billing_nginx "$hash"
+}
+
+infra_ai_down() {
+    local project
+    project="$(_infra_project)" || return 1
+    _infra_ai_down "$project"
 }

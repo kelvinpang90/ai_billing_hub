@@ -11,7 +11,7 @@
 # 接入方式沿用本工作区其它项目的约定（见 vps_infra 与 erp_os）：infra_nginx 在
 # `proxy_net` 上按**服务名**找到各项目，TLS 在它那层终止，各项目不发布公网端口。
 
-# ⚠️ **后端三个服务都要覆盖，一个都不能漏。**docker-compose.yml 的 `x-backend` 为了
+# ⚠️ **后端四个服务都要覆盖，一个都不能漏。**docker-compose.yml 的 `x-backend` 为了
 # 本地 http 能登录，把这两项写死成了 local / false。只覆盖 api 的话，worker 与 beat
 # 里读到的仍是 local —— 现在它们不发 cookie，但「同一份代码三个进程三种环境」迟早咬人。
 #
@@ -24,6 +24,8 @@ x-production-backend-env: &production-backend-env
 
 services:
   api:
+    environment: *production-backend-env
+  api-b:
     environment: *production-backend-env
   celery-worker:
     environment: *production-backend-env
