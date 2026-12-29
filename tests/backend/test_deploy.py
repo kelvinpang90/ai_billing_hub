@@ -2474,6 +2474,187 @@ def test_a_nonsense_celery_threshold_falls_back_to_500(tmp_path, warn: str) -> N
         assert "BILLING_MONITOR_CELERY_QUEUE_WARN is not a non-negative integer; using 500" in err
 
 
+# --- 部署残留的临时文件并进 services 维度（设计闸门 #916 §5；AIH-TASK-293）-------------
+
+
+def test_the_api_target_check_rides_on_the_services_check() -> None:
+    """⚠️ 只剩一个接口在接流量时两个容器都 healthy：只能看部署留下的临时文件。
+
+    免费档已用满：并进 services 维度，不新增检查；复核时随 check_services 一起重跑。
+    路径与 deploy/lib/edge.sh 写的是同一个文件。
+    """
+    monitor = uncommented(MONITOR)
+    services = monitor_function("check_services")
+    assert "check_api_target" in services
+    assert services.index("done") < services.index("check_api_target")
+    edge = uncommented(REPO_ROOT / "deploy" / "lib" / "edge.sh")
+    assert '"deploy/nginx/runtime/api-target.inc"' in edge
+    assert (
+        'API_TARGET_FILE="${BILLING_MONITOR_API_TARGET_FILE:-deploy/nginx/runtime/api-target.inc}"'
+        in monitor
+    )
+    assert re.search(r"^API_TARGET_MAX_MINUTES_DEFAULT=30$", monitor, re.M)
+
+
+# 假 date：`-r` 在 FAKE_MTIME_FAIL 非空时像读不到时间那样失败，否则转给真的 date。
+FAKE_DATE_MTIME = """#!/usr/bin/env bash
+if [ "${1:-}" = "-r" ] && [ -n "${FAKE_MTIME_FAIL:-}" ]; then
+    echo "date: cannot stat" >&2
+    exit 1
+fi
+exec "$PWD/tools/date" "$@"
+"""
+
+API_TARGET_FILE = "deploy/nginx/runtime/api-target.inc"
+API_TARGET_CONTENT = {
+    "api": "set $billing_api http://api:8000;\nset $billing_target api;\n",
+    "api-b": "set $billing_api http://api-b:8000;\nset $billing_target api-b;\n",
+}
+
+
+def run_api_target_check(
+    tmp_path,
+    age: timedelta | None,
+    content: str = API_TARGET_CONTENT["api"],
+    path: str = API_TARGET_FILE,
+    **env,
+) -> tuple[str, str]:
+    """把 monitor.sh 的 API_TARGET_ 设置与 check_api_target 原样抠出来跑。
+
+    `age=None` 时没有文件；否则在 `path` 写下 `content`，修改时间设为现在减 `age`。
+    返回 (stdout, stderr)。
+    """
+    bash = shutil.which("bash")
+    assert bash is not None, "需要 bash（CI 是 ubuntu-latest，本地用 git-bash）"
+
+    monitor = uncommented(MONITOR)
+    settings = re.findall(r"^API_TARGET_[A-Z_]+=.*$", monitor, re.M)
+    assert len(settings) == 3
+    work = tmp_path / "apitarget"
+    (work / "bin").mkdir(parents=True)
+    run = work / "run.sh"
+    run.write_text(
+        HOST_CHECK_RUNNER
+        + "\n".join([*settings, monitor_function("check_api_target")])
+        + "\ncheck_api_target\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    fake_date = work / "bin" / "date"
+    fake_date.write_text(FAKE_DATE_MTIME, encoding="utf-8", newline="\n")
+    fake_date.chmod(0o755)
+    if age is not None:
+        target = work / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+        stamp = (datetime.now(UTC) - age).timestamp()
+        os.utime(target, (stamp, stamp))
+
+    full = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("BILLING_MONITOR_") and not k.startswith("FAKE_")
+    }
+    full.update(env)
+    done = subprocess.run([bash, str(run)], cwd=work, env=full, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout, done.stderr
+
+
+def api_target_line(minutes: int, target: str, limit: int = 30, path: str = API_TARGET_FILE) -> str:
+    return (
+        f"P2 deploy did not finish: {path} has existed for {minutes} min (limit {limit} min); "
+        f"the file pins traffic to: {target} (as written in the file; "
+        "what nginx answers on /nginx-target is what counts); "
+        "see docs/runbook.md section 部署中断或只剩一个接口"
+    )
+
+
+def test_no_api_target_file_is_not_an_alert(tmp_path) -> None:
+    """没有文件就是两个都接，这是正常状态：不报，也不记日志。"""
+    out, err = run_api_target_check(tmp_path, None)
+    assert out == ""
+    assert "api target" not in err
+
+
+@pytest.mark.parametrize("target", ["api", "api-b"])
+def test_an_api_target_file_younger_than_the_limit_is_not_an_alert(tmp_path, target: str) -> None:
+    """29 分钟：部署可能还在跑（最坏约 27 分钟），不报。"""
+    out, _ = run_api_target_check(tmp_path, timedelta(minutes=29), API_TARGET_CONTENT[target])
+    assert out == ""
+
+
+@pytest.mark.parametrize("target", ["api", "api-b"])
+def test_an_api_target_file_older_than_the_limit_is_a_p2(tmp_path, target: str) -> None:
+    """31 分钟：报 P2，写明文件里指向谁（以 nginx 的回答为准）、存在了几分钟、去看哪一节。"""
+    out, _ = run_api_target_check(
+        tmp_path, timedelta(minutes=31, seconds=20), API_TARGET_CONTENT[target]
+    )
+    assert out.splitlines() == [api_target_line(31, target)]
+
+
+def test_the_age_is_compared_in_seconds_and_written_in_whole_minutes(tmp_path) -> None:
+    """30 分 30 秒已经超过 30 分钟：按秒比要报，写出来是整分钟 30。"""
+    out, _ = run_api_target_check(tmp_path, timedelta(minutes=30, seconds=30))
+    assert out.splitlines() == [api_target_line(30, "api")]
+
+
+@pytest.mark.parametrize("content", ["", "set $billing_target both;\n", "garbage"])
+def test_an_unrecognized_api_target_file_is_still_a_p2(tmp_path, content: str) -> None:
+    out, _ = run_api_target_check(tmp_path, timedelta(minutes=31), content)
+    assert out.splitlines() == [api_target_line(31, "unrecognized")]
+
+
+def test_an_unreadable_api_target_time_is_not_an_alert(tmp_path) -> None:
+    """时间读不到：算不出存在多久，不报，只记 stderr。"""
+    out, err = run_api_target_check(tmp_path, timedelta(hours=5), FAKE_MTIME_FAIL="1")
+    assert out == ""
+    assert "is unavailable; skipping the api target check" in err
+
+
+def test_an_api_target_time_in_the_future_is_not_an_alert(tmp_path) -> None:
+    out, err = run_api_target_check(tmp_path, timedelta(hours=-1))
+    assert out == ""
+    assert "is in the future; skipping the api target check" in err
+
+
+def test_the_api_target_path_and_limit_can_be_configured(tmp_path) -> None:
+    path = "elsewhere/target.inc"
+    out, err = run_api_target_check(
+        tmp_path,
+        timedelta(minutes=11),
+        path=path,
+        BILLING_MONITOR_API_TARGET_FILE=path,
+        BILLING_MONITOR_API_TARGET_MAX_MINUTES="10",
+    )
+    assert out.splitlines() == [api_target_line(11, "api", limit=10, path=path)]
+    assert "not a positive integer" not in err
+    out, _ = run_api_target_check(
+        tmp_path / "again",
+        timedelta(minutes=9),
+        BILLING_MONITOR_API_TARGET_MAX_MINUTES="10",
+    )
+    assert out == ""
+
+
+@pytest.mark.parametrize("limit", ["0", "030", "abc", "-5", "1e3", "123456", " 10", ""])
+def test_a_nonsense_api_target_limit_falls_back_to_30(tmp_path, limit: str) -> None:
+    """时限只收 1 至 5 位、不以 0 开头的正整数；其他一律按 30 分钟，stderr 记一行说明。"""
+    out, err = run_api_target_check(
+        tmp_path, timedelta(minutes=29), BILLING_MONITOR_API_TARGET_MAX_MINUTES=limit
+    )
+    assert out == ""
+    out, err = run_api_target_check(
+        tmp_path / "again", timedelta(minutes=31), BILLING_MONITOR_API_TARGET_MAX_MINUTES=limit
+    )
+    assert out.splitlines() == [api_target_line(31, "api")]
+    if limit:
+        assert (
+            "BILLING_MONITOR_API_TARGET_MAX_MINUTES is not a positive integer of at most 5 digits; "
+            "using 30"
+        ) in err
+
+
 # --- 日志写入过快并进 disk 维度（spec §95 log volume growth；AIH-TASK-252）------------
 
 

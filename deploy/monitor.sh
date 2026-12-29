@@ -18,6 +18,9 @@
 #   5. 某个服务的日志写入过快 —— json-file 按大小轮转，刷屏时事故前的历史在每天一次的外送
 #      之前就被顶掉，而磁盘水位要很久之后才会动（spec §95 的 log volume growth；AIH-TASK-252）：
 #      disk 维度逐个服务读最近一小时的日志量，快到轮转容量撑不过外送周期时报 P2
+#   6. 部署没做完，只剩一个接口在接流量 —— 两个接口容器都 healthy、请求全部成功，但 nginx 被
+#      临时文件固定在其中一个上，那个再坏 AI 就断（设计闸门 #916 §5；AIH-TASK-293）：services 维度
+#      在队列积压之后再看 deploy/nginx/runtime/api-target.inc，存在超过 30 分钟报 P2
 #
 # ⚠️ **TLS 与时钟为什么并进 disk、而不是各自一个检查**：Healthchecks 免费档的 20 个检查已经用满。
 # disk 很少变红，并在它里面被别的问题遮住的概率最低。代价是第 1 条取舍要避免的那种：
@@ -28,6 +31,10 @@
 # 已用满（2026-10-17 Kelvin 定：不再新增检查，新的巡检项一律并进已有维度）。它并进 services
 # 是因为两者是同一件事 ——「异步链路的那几个容器在不在干活」，复核时随 check_services 一起重跑。
 # 代价同上：services 已经红着时，积压不会再单独通知。
+#
+# ⚠️ **部署残留的临时文件为什么并进 services、而不是新开一个检查**：同一个理由，免费档 20 个已用满
+# （2026-10-17 Kelvin 定）。它并进 services 是因为两者是同一件事 ——「接口容器还有没有备份」，
+# 复核时随 check_services 一起重跑。代价同上：services 已经红着时，残留不会再单独通知。
 #
 # ⚠️ **日志写入过快为什么并进 disk、而不是新开一个检查**：同一个理由，免费档 20 个已用满
 # （2026-10-17 Kelvin 定）。它并进 disk 是因为日志撑爆磁盘、日志被轮转顶掉都是宿主机层面的事，
@@ -91,6 +98,14 @@ CELERY_QUEUE=celery
 # 淘汰**，那时队列反而变短。这条告警必须在那之前响 —— 调高它只会让告警来得更晚。
 CELERY_QUEUE_WARN_DEFAULT=500
 CELERY_QUEUE_WARN="${BILLING_MONITOR_CELERY_QUEUE_WARN:-$CELERY_QUEUE_WARN_DEFAULT}"
+
+# 部署固定流量用的临时文件（deploy/lib/edge.sh 写、相对部署目录）。平时没有这个文件：它存在就说明
+# nginx 被固定在一个接口上，正常部署一两分钟就会删掉（设计闸门 #916 §2.2）。
+API_TARGET_FILE="${BILLING_MONITOR_API_TARGET_FILE:-deploy/nginx/runtime/api-target.inc}"
+# 存在多少分钟算「部署没做完」。⚠️ 部署最坏约 27 分钟（§5 时间上限，SSH 上限 21 分钟），
+# 30 分钟还在就不是部署在跑。调高它只会让告警来得更晚。
+API_TARGET_MAX_MINUTES_DEFAULT=30
+API_TARGET_MAX_MINUTES="${BILLING_MONITOR_API_TARGET_MAX_MINUTES:-$API_TARGET_MAX_MINUTES_DEFAULT}"
 
 # 日志写入速度的告警线 = 每容器的轮转容量 ÷ 这个小时数（AIH-TASK-252）。
 #
@@ -178,13 +193,53 @@ check_services() {
         if [ "$state" != "running" ]; then
             echo "$sev $svc state=$state"
         elif [ "$health" != "healthy" ]; then
-            # ⚠️ 只认 healthy 一种通过：health 字段空了同样要报出来（compose 里七个
+            # ⚠️ 只认 healthy 一种通过：health 字段空了同样要报出来（compose 里八个
             # 服务**都**配了 healthcheck，空的意思是有人把它删了）。
             echo "$sev $svc health=${health:-none}"
         fi
     done
     # 队列积压并在这个维度里（免费档已用满，见文件头）；复核时随 check_services 一起重跑。
     check_celery_queue
+    # 部署残留的临时文件同样并在这里（AIH-TASK-293，见文件头）。
+    check_api_target
+}
+
+check_api_target() {
+    local limit="$API_TARGET_MAX_MINUTES" file="$API_TARGET_FILE" mtime now age content target
+    # ⚠️ 只收 1 至 5 位、不以 0 开头的正整数：`030` 在 bash 算术里是八进制，位数防的是算术溢出。
+    if ! [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]]; then
+        log "BILLING_MONITOR_API_TARGET_MAX_MINUTES is not a positive integer of at most 5 digits; using ${API_TARGET_MAX_MINUTES_DEFAULT}" >&2
+        limit="$API_TARGET_MAX_MINUTES_DEFAULT"
+    fi
+    # 没有文件就是两个都接，这是正常状态。
+    [ -e "$file" ] || return 0
+    # ⚠️ 时间读不到或在未来时**不报警**：算不出存在多久，报出来的分钟数是假的。走 stderr。
+    mtime="$(date -r "$file" +%s 2>/dev/null || true)"
+    now="$(date +%s)"
+    case "$mtime" in
+        '' | *[!0-9]*)
+            log "the modification time of $file is unavailable; skipping the api target check" >&2
+            return 0
+            ;;
+    esac
+    if [ "$mtime" -gt "$now" ]; then
+        log "the modification time of $file is in the future; skipping the api target check" >&2
+        return 0
+    fi
+    # ⚠️ 按秒比较，写出来的是整分钟（向下取整）：30 分 30 秒已经超过 30 分钟，写作 30 min。
+    age=$((now - mtime))
+    [ "$age" -gt $((limit * 60)) ] || return 0
+    # 内容只认 edge.sh 写出的两种常量（命令替换去掉了结尾换行）；认不出照样报。
+    # `$(<)` 是内建的读法，读失败按认不出。
+    { content="$(< "$file")"; } 2>/dev/null || content=""
+    case "$content" in
+        $'set $billing_api http://api:8000;\nset $billing_target api;') target=api ;;
+        $'set $billing_api http://api-b:8000;\nset $billing_target api-b;') target=api-b ;;
+        *) target=unrecognized ;;
+    esac
+    echo "P2 deploy did not finish: $file has existed for $((age / 60)) min (limit ${limit} min);" \
+        "the file pins traffic to: ${target} (as written in the file; what nginx answers on /nginx-target is what counts);" \
+        "see docs/runbook.md section 部署中断或只剩一个接口"
 }
 
 check_celery_queue() {
@@ -380,7 +435,7 @@ check_log_rate() {
     [ "$warn" -ge 1 ] || warn=1
     for svc in $SERVICES_P1 $SERVICES_P2; do
         # ⚠️ `head -c <告警线 + 1>`：只要知道「到没到线」，读满就停。刷屏的服务一小时能写几十 MB，
-        # 不截断的话巡检自己要把它整个读一遍，每 5 分钟一次、七个服务。
+        # 不截断的话巡检自己要把它整个读一遍，每 5 分钟一次、八个服务。
         # ⚠️ `timeout 10`：docker 卡住时 compose logs 会一直等，整轮巡检就拖过下一个 cron 周期。
         # 命令替换输出两行：读到的字节数、compose（经 timeout）的退出码。
         result="$({
