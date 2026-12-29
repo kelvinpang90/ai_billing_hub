@@ -16514,7 +16514,7 @@ tasks:
     title: 部署时的数据库、缓存与边缘代理：没变不碰，变了只在手动放行时重建
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11） §2.4 第 3 至 5 步里关于 MySQL、Redis、边缘 nginx 的部分，做成独立的脚本函数与测试，先不接进部署脚本。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-287
     acceptance_criteria:
