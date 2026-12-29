@@ -16896,7 +16896,7 @@ tasks:
     title: 让按秒的用量能生成、暂存、记日志和补录，查模型时区分供应商
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.4、§2.5：AI 模块的用量代码现在只认 token，补上按秒的一种；没有路由，也不改表结构。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-281
     acceptance_criteria:
