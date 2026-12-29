@@ -109,6 +109,35 @@ def test_the_ai_standard_settings_have_upper_bounds() -> None:
         Settings(ai_standard_large_request_wait_seconds=5.01)
 
 
+def test_the_transcription_settings_default_to_the_approved_design_values() -> None:
+    settings = Settings()
+
+    assert settings.ai_openai_key_file == ""
+    assert settings.ai_transcription_max_request_bytes == 17_825_792
+    assert settings.ai_transcription_max_audio_seconds == 300
+
+
+def test_the_transcription_limits_must_be_positive() -> None:
+    for field in ("ai_transcription_max_request_bytes", "ai_transcription_max_audio_seconds"):
+        for bad in (0, -1):
+            with pytest.raises(ValidationError):
+                Settings(**{field: bad})
+    assert Settings(ai_transcription_max_request_bytes=1).ai_transcription_max_request_bytes == 1
+    assert Settings(ai_transcription_max_audio_seconds=1).ai_transcription_max_audio_seconds == 1
+
+
+def test_the_transcription_limits_have_upper_bounds() -> None:
+    body = Settings(ai_transcription_max_request_bytes=17_825_792)
+    assert body.ai_transcription_max_request_bytes == 17_825_792
+    with pytest.raises(ValidationError):
+        Settings(ai_transcription_max_request_bytes=17_825_793)
+
+    audio = Settings(ai_transcription_max_audio_seconds=1_500)
+    assert audio.ai_transcription_max_audio_seconds == 1_500
+    with pytest.raises(ValidationError):
+        Settings(ai_transcription_max_audio_seconds=1_501)
+
+
 def test_the_large_request_threshold_must_not_exceed_the_body_limit() -> None:
     fits = Settings(
         ai_standard_max_request_bytes=2_000_000, ai_standard_large_request_bytes=2_000_000
