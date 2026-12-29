@@ -45,7 +45,7 @@ ARCHIVE_CAP_MB="${BILLING_LOG_ARCHIVE_CAP_MB:-512}"
 MAX_WINDOW_HOURS="${BILLING_LOG_MAX_WINDOW_HOURS:-168}"
 DEFAULT_WINDOW_HOURS="${BILLING_LOG_WINDOW_HOURS:-24}"
 
-SERVICES="${BILLING_LOG_SERVICES:-mysql redis api celery-worker celery-beat frontend billing_nginx}"
+SERVICES="${BILLING_LOG_SERVICES:-mysql redis api api-b celery-worker celery-beat frontend billing_nginx}"
 STATE_FILE="${ARCHIVE_DIR}/.last-success"
 
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }

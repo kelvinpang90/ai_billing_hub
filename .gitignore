@@ -53,6 +53,8 @@ Thumbs.db
 /.last-good-deploy
 /.last-good-deploy-history
 /.last-good-deploy.tmp
+# 部署时指定流量只走哪个接口的临时文件（deploy/lib/edge.sh）。也是主机上的状态。
+/deploy/nginx/runtime/
 
 # 日志归档（deploy/log_ship.sh 的产出）。同样是加密的，同样不进仓库 ——
 # 里面是脱敏之后仍能拼出业务轮廓的东西（租户、路径、时间线）。

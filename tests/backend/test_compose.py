@@ -30,12 +30,13 @@ NGINX_HEADERS = REPO_ROOT / "deploy" / "nginx" / "billing-proxy-headers.inc"
 # ⚠️ 改这个数字，宿主机上主密钥文件的属主必须同步改（ADR-0004）。
 APP_UID = "10001"
 
-# spec §99 的服务清单，七个到齐（T0.7 补上 frontend）。
+# spec §99 的服务清单（七个），加上第二个接口容器 api-b（设计闸门 #916）。
 # 写死而不是「至少包含」：多一个服务也要是一次有意识的改动。
 EXPECTED_SERVICES = {
     "mysql",
     "redis",
     "api",
+    "api-b",
     "celery-worker",
     "celery-beat",
     "frontend",
@@ -151,7 +152,8 @@ RUNTIME_DATABASE_URL = (
     "set BILLING_MYSQL_RUNTIME_PASSWORD in .env (copy .env.example)}"
     "@mysql:3306/${BILLING_MYSQL_DATABASE:-billing}?charset=utf8mb4"
 )
-BACKEND_SERVICES = ("api", "celery-worker", "celery-beat")
+APIS = ("api", "api-b")
+BACKEND_SERVICES = (*APIS, "celery-worker", "celery-beat")
 
 
 def test_backend_services_connect_as_the_runtime_account(compose: dict) -> None:
@@ -281,16 +283,16 @@ def test_every_credential_file_setting_is_wired_into_compose(compose: dict) -> N
             assert Settings.model_fields[field].default == "", f"Settings.{field} 缺省应为空"
             continue
         if field in api_only:
-            api = compose["services"]["api"]
-            value = str(api["environment"][key])
-            assert value.startswith("/run/secrets/"), f"{key} 应当指向挂载进来的 secret"
-            name = value.removeprefix("/run/secrets/")
-            assert name in compose["secrets"], f"{key} 指向 {name}，但 secrets: 里没有它"
-            assert name in api["secrets"], f"{name} 没有只挂给 api"
+            for api in (compose["services"][name] for name in APIS):
+                value = str(api["environment"][key])
+                assert value.startswith("/run/secrets/"), f"{key} 应当指向挂载进来的 secret"
+                name = value.removeprefix("/run/secrets/")
+                assert name in compose["secrets"], f"{key} 指向 {name}，但 secrets: 里没有它"
+                assert name in api["secrets"], f"{name} 没有只挂给接口"
             mounted_elsewhere = {
                 service_name
                 for service_name, service in compose["services"].items()
-                if service_name != "api" and name in service.get("secrets", [])
+                if service_name not in APIS and name in service.get("secrets", [])
             }
             assert mounted_elsewhere == set()
             continue
@@ -305,7 +307,7 @@ def test_every_credential_file_setting_is_wired_into_compose(compose: dict) -> N
     assert enabled_by_admin == {"stripe_secret_key_file", "stripe_webhook_secret_file"}
 
 
-def test_the_anthropic_key_is_mounted_only_for_api(compose: dict) -> None:
+def test_the_anthropic_key_is_mounted_only_for_the_apis(compose: dict) -> None:
     api = compose["services"]["api"]
 
     assert (
@@ -316,7 +318,7 @@ def test_the_anthropic_key_is_mounted_only_for_api(compose: dict) -> None:
     assert all(
         "billing_anthropic_key" not in service.get("secrets", [])
         for service_name, service in compose["services"].items()
-        if service_name != "api"
+        if service_name not in APIS
     )
 
 
@@ -938,16 +940,17 @@ def test_the_api_gets_at_least_one_cpu(compose: dict) -> None:
     assert float(default.group(1)) >= 1.0, f"api cpus default={default.group(1)}"
 
 
-def test_only_the_api_mounts_tmp_as_tmpfs(compose: dict) -> None:
+def test_only_the_apis_mount_tmp_as_tmpfs(compose: dict) -> None:
     """设计闸门 #753 §2「tmpfs」：openpyxl 生成 xlsx 时先把工作表写进 /tmp 的临时文件。
 
     ⚠️ 少了这一项，导出照样成功 —— 只是客户的计费明细明文落到了宿主机磁盘。
-    只挂给 api：写进 `x-backend` 锚点会让两个 celery 服务也继承它。
+    只挂给两个接口：写进 `x-backend` 锚点会让两个 celery 服务也继承它。
     """
     services = compose["services"]
-    assert services["api"]["tmpfs"] == ["/tmp:size=128m,mode=1777"]
+    for name in APIS:
+        assert services[name]["tmpfs"] == ["/tmp:size=128m,mode=1777"]
     for name, service in services.items():
-        if name == "api":
+        if name in APIS:
             continue
         tmpfs = service.get("tmpfs") or []
         if isinstance(tmpfs, str):
@@ -1086,7 +1089,7 @@ def test_production_backends_send_secure_cookies(compose: dict, prod_override: d
         for name, service in compose["services"].items()
         if "BILLING_SESSION_COOKIE_SECURE" in (service.get("environment") or {})
     }
-    assert backends == {"api", "celery-worker", "celery-beat"}
+    assert backends == {"api", "api-b", "celery-worker", "celery-beat"}
     for name in backends:
         environment = prod_override["services"][name]["environment"]
         assert environment["BILLING_SESSION_COOKIE_SECURE"] == "true", name
@@ -1156,24 +1159,84 @@ def test_the_stack_subnet_is_pinned() -> None:
     assert STACK_SUBNET.startswith("10.")
 
 
-def test_only_the_api_answers_to_the_shared_name() -> None:
-    """设计闸门 #916：`billing_api` 是以后两个接口共用的名字，先只有 api 有。
+def merged_services(compose: dict, override: dict) -> dict:
+    """基础文件叠加生产覆盖。覆盖里只用到映射，按 compose 的规则逐键合并。"""
+    merged = {name: dict(service) for name, service in compose["services"].items()}
+    for name, service in override["services"].items():
+        for key, value in service.items():
+            if isinstance(value, dict):
+                value = merged[name].get(key, {}) | value
+            merged[name][key] = value
+    return merged
 
-    nginx 还按服务名 `api` 转发：这一步只让名字能解析，不改流量走向。
+
+def test_the_two_apis_are_identical_except_for_their_names(
+    compose: dict, prod_override: dict
+) -> None:
+    """设计闸门 #916 §2.1：流量轮流派给它们，有一项不同就是「有时好有时坏」。
+
+    ⚠️ 只看基础文件不够：生产覆盖漏掉 api-b 时，一半的会话 cookie 不带 Secure。
     """
-    services = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+    for services in (compose["services"], merged_services(compose, prod_override)):
+        assert services["api"] == services["api-b"]
+
+
+def test_only_the_apis_answer_to_the_shared_name(compose: dict, prod_override: dict) -> None:
+    """设计闸门 #916 §2.1：`billing_api` 恰好是两个接口，只在本栈的网络里，不发布端口。"""
+    services = merged_services(compose, prod_override)
     named = {
         name: service["networks"]["default"]["aliases"]
         for name, service in services.items()
         if isinstance(service.get("networks"), dict)
         and (service["networks"].get("default") or {}).get("aliases")
     }
-    assert named == {"api": ["billing_api"]}
-    # 只在本栈的网络里，不接 proxy_net
-    assert set(services["api"]["networks"]) == {"default"}
-    conf = NGINX_CONF.read_text(encoding="utf-8")
-    assert "http://api:8000" in conf
-    assert "http://billing_api" not in conf
+    assert named == {"api": ["billing_api"], "api-b": ["billing_api"]}
+    for name in APIS:
+        assert set(services[name]["networks"]) == {"default"}
+        assert "ports" not in services[name]
+
+
+def test_the_edge_does_not_depend_on_the_second_api(compose: dict) -> None:
+    """⚠️ 加进 depends_on 会改掉 billing_nginx 的配置哈希，部署就得重建它、AI 断一次（#916 §8）。"""
+    assert set(compose["services"]["billing_nginx"]["depends_on"]) == {"api", "frontend"}
+
+
+def test_the_edge_picks_an_api_by_the_shared_name_or_the_pinned_one() -> None:
+    """设计闸门 #916 §2.2：平时按共用的名字，部署时由 runtime/ 里的临时文件改成只走一个。
+
+    include 必须在两个 `set` 之后，否则临时文件里的值会被盖掉，流量固定不住。
+    """
+    conf = instructions(NGINX_CONF)
+    default = conf.index("set $billing_api http://billing_api:8000;")
+    target = conf.index("set $billing_target both;")
+    include = conf.index("include /etc/nginx/conf.d/runtime/*.inc;")
+    assert max(default, target) < include < conf.index("location ")
+    assert conf.count("set $billing_api ") == 1
+    ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "/deploy/nginx/runtime/" in ignored
+
+
+def test_a_request_is_never_replayed_on_the_other_api() -> None:
+    """⚠️ 加了 non_idempotent，一次 AI 请求就可能调两次模型、收两次费（#916 §2.2）。"""
+    conf = instructions(NGINX_CONF)
+    assert re.findall(r"^\s*proxy_next_upstream\w*\s+[^;]+;", conf, re.M) == [
+        "    proxy_next_upstream error timeout;",
+        "    proxy_next_upstream_tries 2;",
+        "    proxy_next_upstream_timeout 5s;",
+    ]
+    assert "non_idempotent" not in conf
+
+
+def test_the_traffic_target_is_only_readable_from_loopback() -> None:
+    """⚠️ 按真实的连接来源判断；`$remote_addr` 是 X-Forwarded-For 还原出来的，可以伪造。
+
+    也不能写成 deny 加 return：return 先执行，等于没有限制。
+    """
+    block = nginx_location_block("= /nginx-target")
+    guard = block.index('if ($realip_remote_addr !~ "^127\\.") {')
+    assert guard < block.index("return 403;") < block.index('return 200 "$billing_target\\n";')
+    assert "allow" not in block and "deny" not in block
+    assert "$remote_addr" not in block
 
 
 def test_the_app_only_trusts_its_own_stack_network() -> None:

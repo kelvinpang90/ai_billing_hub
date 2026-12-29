@@ -134,7 +134,7 @@ x-backend: &backend
     BILLING_AI_MAX_OUTPUT_TOKENS: ${BILLING_AI_MAX_OUTPUT_TOKENS:-4000}
     BILLING_AI_HELD_BUFFER_MAX: ${BILLING_AI_HELD_BUFFER_MAX:-1000}
     BILLING_AI_HELD_RETRY_SECONDS: ${BILLING_AI_HELD_RETRY_SECONDS:-30}
-    BILLING_AI_INGEST_BASE_URL: ${BILLING_AI_INGEST_BASE_URL:-http://api:8000}
+    BILLING_AI_INGEST_BASE_URL: ${BILLING_AI_INGEST_BASE_URL:-http://billing_api:8000}
     BILLING_AI_DELIVERY_SWEEP_SECONDS: ${BILLING_AI_DELIVERY_SWEEP_SECONDS:-10}
     BILLING_AI_DELIVERY_BATCH: ${BILLING_AI_DELIVERY_BATCH:-20}
     BILLING_AI_DELIVERY_LEASE_SECONDS: ${BILLING_AI_DELIVERY_LEASE_SECONDS:-60}
@@ -159,6 +159,47 @@ x-backend: &backend
   depends_on:
     - mysql
     - redis
+
+# 两个接口容器 api 与 api-b 共用的定义（设计闸门 #916 §2.1）：除服务名外逐项相同，部署时逐个更换，
+# AI 不断。⚠️ 要改接口就改这里，不要只给其中一个加东西 —— 流量会轮流派给它们，不一样的那一项
+# 就成了「有时好有时坏」。tests/backend/test_compose.py 比对两份文件合并后的结果。
+x-api: &api
+  <<: *backend
+  # Excel 导出（设计闸门 #753 §2「tmpfs」）：openpyxl 生成 xlsx 时总是先把工作表写进
+  # /tmp 下的临时文件。挂内存文件系统，客户数据就不落宿主机磁盘，容器重启即清空。
+  # ⚠️ 只挂给两个接口（只有它们生成导出），所以写在这里而不是 x-backend 锚点里。
+  # ⚠️ tmpfs 的页计入上面的 mem_limit：128m 是上限不是预留，最坏多占约 60 MB、只在生成的几秒里。
+  tmpfs:
+    - /tmp:size=128m,mode=1777
+  environment:
+    <<: *backend-environment
+    BILLING_AI_ANTHROPIC_KEY_FILE: /run/secrets/billing_anthropic_key
+  secrets:
+    - billing_jwt_key
+    - billing_master_key
+    - billing_smtp_password
+    - billing_monitor_token
+    - billing_anthropic_key
+  # 两个接口容器共用的名字，边缘 nginx 按它转发（设计闸门 #916 §2.1）。只在本栈网络里：
+  # 不接 proxy_net，也不发布端口。
+  networks:
+    default:
+      aliases:
+        - billing_api
+  stop_grace_period: 100s
+  healthcheck:
+    # ⚠️ 探的必须是 /healthz，**绝不能是 /readyz**。/readyz 在数据库不可用时
+    # 返回 503，用它做容器健康检查会让一次可恢复的数据库故障变成 API 的
+    # 滚动重启 —— 正是 app/api/health.py 里那段注释要防的事。
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request as u,sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
 
 services:
   mysql:
@@ -245,43 +286,9 @@ services:
       timeout: 3s
       retries: 5
 
-  api:
-    <<: *backend
-    # Excel 导出（设计闸门 #753 §2「tmpfs」）：openpyxl 生成 xlsx 时总是先把工作表写进
-    # /tmp 下的临时文件。挂内存文件系统，客户数据就不落宿主机磁盘，容器重启即清空。
-    # ⚠️ 只挂给 api（只有它生成导出），所以写在这里而不是 x-backend 锚点里。
-    # ⚠️ tmpfs 的页计入上面的 mem_limit：128m 是上限不是预留，最坏多占约 60 MB、只在生成的几秒里。
-    tmpfs:
-      - /tmp:size=128m,mode=1777
-    environment:
-      <<: *backend-environment
-      BILLING_AI_ANTHROPIC_KEY_FILE: /run/secrets/billing_anthropic_key
-    secrets:
-      - billing_jwt_key
-      - billing_master_key
-      - billing_smtp_password
-      - billing_monitor_token
-      - billing_anthropic_key
-    # 两个接口容器将来共用的名字（设计闸门 #916）。nginx 现在仍按服务名 api 转发；先让这个名字
-    # 能解析，nginx 配置换成它之后，nginx 什么时候重启都不会找不到上游。
-    networks:
-      default:
-        aliases:
-          - billing_api
-    stop_grace_period: 100s
-    healthcheck:
-      # ⚠️ 探的必须是 /healthz，**绝不能是 /readyz**。/readyz 在数据库不可用时
-      # 返回 503，用它做容器健康检查会让一次可恢复的数据库故障变成 API 的
-      # 滚动重启 —— 正是 app/api/health.py 里那段注释要防的事。
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request as u,sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 20s
+  api: *api
+
+  api-b: *api
 
   celery-worker:
     <<: *backend
@@ -428,7 +435,7 @@ services:
       timeout: 3s
       retries: 3
 
-# spec §99 的七个服务到齐（T0.7 补上 frontend）。
+# spec §99 的七个服务，加上第二个接口容器 api-b（设计闸门 #916）。
 # tests/backend/test_compose.py 的 EXPECTED_SERVICES 钉住这份清单。
 
 secrets:

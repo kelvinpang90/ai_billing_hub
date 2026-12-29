@@ -200,7 +200,7 @@ def edge_config(
     )
     text = _replace_once(
         text,
-        "set $billing_api http://api:8000;",
+        "set $billing_api http://billing_api:8000;",
         f"set $billing_api http://{LOOPBACK}:{upstream_port};",
     )
     text = _replace_once(
