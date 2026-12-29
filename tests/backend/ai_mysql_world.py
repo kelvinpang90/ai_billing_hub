@@ -165,6 +165,27 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC).replace(tzinfo=None)
 
 
+def _receipt_text(body: bytes) -> str | None:
+    """The receipt's `data.status` when accepted, otherwise the error's `code`.
+
+    拒收（如 422）时 `data` 为 null，不能按受理的形状去读。
+    """
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    data = document.get("data")
+    if isinstance(data, dict) and isinstance(data.get("status"), str):
+        return data["status"]
+    error = document.get("error")
+    if isinstance(error, dict) and isinstance(error.get("code"), str):
+        return error["code"]
+    code = document.get("code")
+    return code if isinstance(code, str) else None
+
+
 def reply_bytes(model: str, usage: Mapping[str, int]) -> bytes:
     """A complete Anthropic message, as the mocked provider answers both interfaces."""
     return json.dumps(
@@ -508,7 +529,7 @@ class BillingHub:
             attempt_id=client_rules.new_ulid(),
         )
         response = self.client.post(client_rules.INGEST_PATH, content=body, headers=headers)
-        self.receipts.append((response.status_code, response.json().get("data", {}).get("status")))
+        self.receipts.append((response.status_code, _receipt_text(response.content)))
         return response.status_code, response.content
 
     def outbox(self) -> list[AiUsageOutbox]:
