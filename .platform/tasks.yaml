@@ -16955,7 +16955,7 @@ tasks:
     title: 转发语音给 OpenAI 的适配器：重拼表单、限时、按是否可能已收费分类错误
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.2、§2.4、§2.6、§2.8 里的配置项：新增调用 OpenAI 的适配器与配置，还没有路由。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-294
     acceptance_criteria:
