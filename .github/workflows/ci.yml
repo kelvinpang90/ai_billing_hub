@@ -169,6 +169,26 @@ jobs:
           docker logs ci-mysql
           docker logs ci-redis
           exit 1
+      - name: Install the Docker Compose version production runs
+        # tests/backend/test_deploy_network.py 验的是 compose 自己的行为（改了网络定义时预演说什么、
+        # 真跑做什么），不同版本反应不同，所以必须与生产同一个版本。
+        # ⚠️ 版本与校验和只写在这里。生产升级 compose 时同步改这两个值并重跑（docs/deployment.md §9.6）。
+        # 装在用户目录，优先于 runner 自带的那一份。
+        env:
+          COMPOSE_PLUGIN_VERSION: "5.8.0"
+          COMPOSE_PLUGIN_SHA256: b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6
+        run: |
+          plugin="$HOME/.docker/cli-plugins/docker-compose"
+          mkdir -p "$(dirname "$plugin")"
+          curl -fsSL --retry 3 --max-time 120 -o "$plugin" \
+            "https://github.com/docker/compose/releases/download/v${COMPOSE_PLUGIN_VERSION}/docker-compose-linux-x86_64"
+          echo "${COMPOSE_PLUGIN_SHA256}  ${plugin}" | sha256sum -c -
+          chmod +x "$plugin"
+          installed="$(docker compose version --short)"
+          if [ "${installed#v}" != "$COMPOSE_PLUGIN_VERSION" ]; then
+            echo "::error::docker compose is $installed, expected $COMPOSE_PLUGIN_VERSION"
+            exit 1
+          fi
       - name: Backend tests
         # **CI 里一条都不许 skip。**迁移用例靠 BILLING_TEST_DATABASE_URL 决定
         # 跑不跑：没设这个变量时它们会安静地 skip，而 pytest 仍然绿 ——

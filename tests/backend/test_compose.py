@@ -685,6 +685,24 @@ def test_ci_mysql_matches_production_for_triggers() -> None:
     assert start < names.index("Wait for MySQL and Redis") < names.index("Backend tests")
 
 
+def test_ci_runs_the_backend_tests_on_a_pinned_compose() -> None:
+    """网络改动的真实 compose 测试只有跑在生产那个版本上才算数（设计闸门 #916 §10）。
+
+    版本与校验和写在 ci.yml 一处；下载要核对校验和，装完要核对版本，而且要赶在测试之前。
+    """
+    steps = _ci_jobs()["backend-tests"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    install = names.index("Install the Docker Compose version production runs")
+    assert install < names.index("Backend tests")
+    env, run = steps[install]["env"], steps[install]["run"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", env["COMPOSE_PLUGIN_VERSION"])
+    assert re.fullmatch(r"[0-9a-f]{64}", env["COMPOSE_PLUGIN_SHA256"])
+    # 校验和不对就不许往下走：核对要排在第一次执行这个程序之前
+    assert run.index("sha256sum -c") < run.index("docker compose version --short")
+    assert '!= "$COMPOSE_PLUGIN_VERSION"' in run
+    assert env["COMPOSE_PLUGIN_VERSION"] not in run
+
+
 @pytest.mark.parametrize("side", ["backend", "frontend"])
 def test_ci_gate_fails_when_any_of_its_jobs_fails(side: str) -> None:
     """分支保护只认名为 `backend` / `frontend` 的检查，而它们只是汇总 `<名字>-*` 各 job 的结果。
@@ -1136,6 +1154,26 @@ def test_the_stack_subnet_is_pinned() -> None:
     assert subnets == [STACK_SUBNET]
     # ⚠️ 必须落在 docker 默认分配池（172.17–172.31）之外，否则会和同机其它项目抢。
     assert STACK_SUBNET.startswith("10.")
+
+
+def test_only_the_api_answers_to_the_shared_name() -> None:
+    """设计闸门 #916：`billing_api` 是以后两个接口共用的名字，先只有 api 有。
+
+    nginx 还按服务名 `api` 转发：这一步只让名字能解析，不改流量走向。
+    """
+    services = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]
+    named = {
+        name: service["networks"]["default"]["aliases"]
+        for name, service in services.items()
+        if isinstance(service.get("networks"), dict)
+        and (service["networks"].get("default") or {}).get("aliases")
+    }
+    assert named == {"api": ["billing_api"]}
+    # 只在本栈的网络里，不接 proxy_net
+    assert set(services["api"]["networks"]) == {"default"}
+    conf = NGINX_CONF.read_text(encoding="utf-8")
+    assert "http://api:8000" in conf
+    assert "http://billing_api" not in conf
 
 
 def test_the_app_only_trusts_its_own_stack_network() -> None:

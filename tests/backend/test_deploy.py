@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "deploy.yml"
@@ -3122,14 +3123,37 @@ def test_the_host_lock_covers_the_whole_script() -> None:
 
 
 def test_the_deploy_jobs_are_bounded() -> None:
-    """D5：两个 job 合计不超过 30 分钟；deploy 的 17 分钟要容得下 5 分钟等锁加最坏的一次回滚。"""
+    """D5：两个 job 合计不超过 30 分钟；deploy 的 22 分钟含 5 分钟等锁（设计闸门 #916）。"""
     workflow = uncommented(WORKFLOW)
     build = workflow[workflow.index("  build:") : workflow.index("  deploy:")]
     deploy = workflow[workflow.index("  deploy:") :]
-    assert re.findall(r"^    timeout-minutes: (\d+)$", build, re.M) == ["12"]
-    assert re.findall(r"^    timeout-minutes: (\d+)$", deploy, re.M) == ["17"]
+    [build_minutes] = re.findall(r"^    timeout-minutes: (\d+)$", build, re.M)
+    [deploy_minutes] = re.findall(r"^    timeout-minutes: (\d+)$", deploy, re.M)
+    assert (build_minutes, deploy_minutes) == ("8", "22")
+    assert int(build_minutes) + int(deploy_minutes) <= 30
     # ssh-action 自己的 command_timeout 默认 10 分钟，比 job 超时先到；必须显式放宽到 job 之内
-    assert re.findall(r"^          command_timeout: (\d+)m$", deploy, re.M) == ["16"]
+    assert re.findall(r"^          command_timeout: (\d+)m$", deploy, re.M) == ["21"]
+
+
+def test_only_a_manual_deploy_may_interrupt_ai() -> None:
+    """设计闸门 #916 §2.5：合并触发的部署不许自带放行，手动触发才算人选好了时间。
+
+    ⚠️ 不加输入项：OpenClaw 自动收尾会核对触发器的形状，变了就拒绝合并。
+    """
+    workflow = uncommented(WORKFLOW)
+    lines = [line.strip() for line in workflow.splitlines() if "BILLING_ALLOW_OUTAGE" in line]
+    assert lines == [
+        "BILLING_ALLOW_OUTAGE='${{ github.event_name == 'workflow_dispatch' && '1' || '' }}' \\"
+    ]
+    # 与 deploy.sh 在同一条命令里，否则变量传不进去
+    command = workflow[workflow.index("BILLING_ALLOW_OUTAGE=") :]
+    command = command[: command.index("bash deploy/deploy.sh")]
+    assert all(line.endswith("\\") for line in command.rstrip().splitlines())
+    assert "BILLING_IMAGE_REPO='ghcr.io/${{ github.repository }}'" in command
+
+    triggers = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]
+    assert set(triggers) == {"push", "workflow_dispatch"}
+    assert set(triggers["workflow_dispatch"]["inputs"]) == {"ref"}
 
 
 # --- 部署配置快照（§98.1 备份四层的第三层；T0.9）------------------------------
