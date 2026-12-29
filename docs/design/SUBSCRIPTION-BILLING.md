@@ -1,10 +1,10 @@
-# 订阅计费设计：每月收固定费用，内含 AI 额度，超出部分从钱包扣（已批准 v8）
+# 订阅计费设计：每月收固定费用，内含 AI 额度，超出部分从钱包扣（已批准 v9）
 
-> **来源**：设计闸门 Issue #952。本文件是 `APPROVED: design v8` 那一版正文的**逐字副本**（只有标题加了批准标记，链接是仓库内的相对路径；下面的状态行是送审时的原文）。审查：v1 至 v8 都由 Claude Code 独立审查；v7 批准后因 Kelvin 改定「顾客不登录 Billing」而升版作废，v8 批准。
+> **来源**：设计闸门 Issue #952。本文件是 `APPROVED: design v9` 那一版正文的**逐字副本**（只有标题加了批准标记，链接是仓库内的相对路径；下面的状态行是送审时的原文）。审查：v1 至 v9 都由 Claude Code 独立审查；v7 批准后因 Kelvin 改定「顾客不登录 Billing」而升版作废，v8 批准后因任务预审发现一处前后矛盾而升版作废，v9 批准。
 > 放进仓库，是因为 OpenClaw Worker 在沙箱里不联网、读不到 GitHub Issue。
-> **实现以本文件为准**；与 Issue 不一致时，以 Issue #952 上被批准的 v8 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
+> **实现以本文件为准**；与 Issue 不一致时，以 Issue #952 上被批准的 v9 为准。设计要改，就回到 Issue 升版本、重新过闸门，不要直接改本文件。
 
-状态：`READY_FOR_REVIEW` · 设计版本：`v8` · 目标 PR：待开
+状态：`READY_FOR_REVIEW` · 设计版本：`v9` · 目标 PR：待开
 负责人：Claude
 对应需求：Kelvin 2026-12-29「AI Chatbot 按订阅计费」；acuven_hub `DECISIONS.md` F-07、F-12（套餐内含额度，超出另计）；spec §7、§8、§24
 
@@ -169,8 +169,9 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 - **管理端返回的订阅字段**：`subscription_id`、`project_id`、`status`、`monthly_fee`、`allowance_amount`、`allowance_available`、`cancel_at_period_end`、`next_charge_at`、`current_ends_at`、`shortfall_at`、`past_due_at`、`ended_at`、`created_at`。不返回幂等键、指纹与内部 id。账期：`sequence`、`starts_at`、`ends_at`、`usable_from`、`fee`、`allowance_granted`、`allowance_used`、`warned_at`、`exhausted_at`。
 - **审计动作**：`SUBSCRIPTION_OPENED`、`SUBSCRIPTION_TERMS_CHANGED`、`SUBSCRIPTION_CANCEL_REQUESTED`、`SUBSCRIPTION_CANCEL_WITHDRAWN`、`SUBSCRIPTION_STATUS_CHANGED`（扫描改状态，或取消欠费的订阅）、`SUBSCRIPTION_ALLOWANCE_CHANGED`（公布值变化）。一个动作一行；取消欠费的订阅只写 `SUBSCRIPTION_STATUS_CHANGED`。`entity_type` 为 `subscription`，`entity_id` 为订阅的 `public_id`；改前改后只含这次变化的字段；扫描写的行没有操作者，原因为空。
 
-- **动作作用于哪一份**：该项目未结束的那份。没有未结束的、但有过订阅：409 `SUBSCRIPTION_ENDED`。从没有过：404。
-- **管理端 GET**：返回未结束的那份；没有就返回最近一份（按 `id` 最大）；从没有过则为 null。账期列表只含这一份订阅的。
+- **动作作用于哪一份**：该项目未结束的那份。没有未结束的、但有过订阅：409 `SUBSCRIPTION_ENDED`。从没有过：404 `SUBSCRIPTION_NOT_FOUND`。
+- **改条款的请求**：月费、额度至少给一个，都没给 422 `VALIDATION_ERROR`；只给一个时另一个不变。给的值与现在相同是 200，不写库、不写审计。
+- **管理端 GET**：返回未结束的那份；没有就返回最近一份（按 `id` 最大）。响应为 `subscription`（对象或 null）与 `periods`；`periods` 只含这一份订阅的账期，按 `sequence` 从大到小，用现有的 `Page` 结构（`items`、`page`、`page_size`、`total`）。从没有过订阅时返回 200，`subscription` 为 null、`periods` 为空页，不是 404。
 
 ### 2.6 受影响的现有功能
 
@@ -218,7 +219,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 
 **通知的类型与存储**
 
-订阅相关的通知都由一种新的出站事件派生：`tenant.subscription_changed`（`aggregate_type` 为 `tenant`）。payload：`notice`（下表里除两个 `_PARTIAL` 以外的六种，或 null）、`project_id`（项目的 public_id）、`allowance_available`、`balance`（钱包锁内的余额）、`status_version`。通知的发生时刻沿用现有取法。`notice` 为 null 时照常结算，不出通知。每次额度公布值变化恰好写一行；不改公布值的通知（80%、续期钱不够）也用它，此时 `allowance_available` 与 `status_version` 都为 null：用量处理不读订阅行，拿不到这两个值。
+订阅相关的通知都由一种新的出站事件派生：`tenant.subscription_changed`（`aggregate_type` 为 `tenant`）。payload：`notice`（下表里除两个 `_PARTIAL` 以外的六种，或 null）、`project_id`（项目的 public_id）、`allowance_available`、`balance`（钱包锁内的余额）、`status_version`。通知的发生时刻沿用现有取法。`notice` 为 null 时照常结算，不出通知。每次额度公布值变化恰好写一行；不改公布值的通知（80%、续期钱不够）也用它，此时 `allowance_available` 与 `status_version` 都为 null：用量处理不读订阅行，拿不到这两个值。这两个键总是同时有值或同时为 null，由「这次有没有改公布值」决定，与 `notice` 是哪一种无关：例如 `SUBSCRIPTION_ENDED`，从有额度转来时有值，从欠费转来时为 null。消费方两种都接受，只有一个为 null 才算无效。
 
 | 类型 | 谁写 | 含义 |
 | --- | --- | --- |
@@ -299,7 +300,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 **开通的步骤**（一个事务，MySQL 上第一句设 `READ COMMITTED`，写法照 `app/services/usage_rebill.py`）
 
 1. 锁钱包、锁租户、锁项目。
-2. 普通读查幂等键与该项目未结束的订阅：同键同内容返回原结果；同键不同内容、已有未结束订阅，都是 409，不插入。
+2. 普通读查幂等键与该项目未结束的订阅：**先判幂等键**：同键同内容返回那份订阅现在的状态（200，哪怕它已经改过条款、已结束）；同键不同内容 409 `IDEMPOTENCY_CONFLICT`。没有这个键，再判已有未结束的订阅：409 `SUBSCRIPTION_ALREADY_OPEN`。都不插入。
 3. 判定「可收费」。
 4. 插入订阅与第 1 期，公布「有额度」，再扣月费，提交。
 
@@ -339,7 +340,7 @@ AI 请求    → 钱包为正，或本项目已公布为「有额度」→ 放�
 | 用量处理中途失败 | 无 | 额度、账本、事件一起回滚 | 是 | 现有退避重试 | 沿用现有 |
 | Redis 或 Celery 丢失 | 当前账期内不受影响 | 订阅行不变 | 是 | 恢复后扫描到期行 | 见下「告警」 |
 | 扫描停机跨过账期结束 | 放行状态保持不变；期间已处理的用量从钱包扣 | 恢复后按 §4 续期或转 `PAST_DUE` | 是 | 同上 | 同上 |
-| 重复请求 | 返回第一次的结果 | 不变 | — | 幂等键 | 无 |
+| 重复请求 | 返回那份订阅现在的状态（§2.5） | 不变 | — | 幂等键 | 无 |
 | 额度与事件对不上 | 无 | 不自动修 | 否 | 人工 | 核对发现即 P1 |
 
 **告警**：并入现有的 `wallet_negative_balance` 维度，不新增 Healthchecks 检查。全部从现有列算出，不另存「上一轮扫描」的时刻。只写数量，不写客户与金额。
@@ -509,3 +510,4 @@ S11、S12 都上线之后才开第一份订阅；第一个**真实客户**还要
 | v6 | 2026-12-29 | 月费为 0 时不看余额，有欠款也照发额度（Kelvin 定）；补钱包为负的用例；改正一条过时的并发测试描述 | v5 审查的 1 条阻断项 |
 | v7 | 2026-12-29 | 写明通知的类型、事件与存储（`notifications` 加项目列、放宽类型 CHECK）；租户级出站事件不读订阅；告警改为全部从现有列算出、并入现有维度；任务拆细；按任务预审补齐：改条款与各动作的状态行和错误码、欠费起算点、停用期间仍公布额度、完全抵扣时也核对关户、对账单与毛利的字段和口径、客户接口的取值、低余额邮件 | 登记任务前核对代码与逐任务预审：通知表的 CHECK 只收三种类型，v6 的新通知写不进去；`effective_status` 的写入方与「扣款事务不读订阅」矛盾 |
 | v8 | 2026-12-29 | 去掉客户订阅接口与客户订阅页面；现有门户只补文案；任务 S10、S12 随之调整。数据库、扣费、额度、续期、通知判定都不变 | Kelvin 定：Billing 只向接入的项目提供接口，不给顾客登录；顾客在各自的项目里操作订阅与充值 |
+| v9 | 2026-12-29 | 统一重发开通请求的返回：都是订阅现在的状态，先判幂等键；补管理端查看接口的响应形状、404 错误码、改条款请求的校验；写明通知事件里两个键何时为 null。规则与数据库都不变 | 任务预审发现 §2.5 与 §4、§5 对重发请求的说法不一致 |
