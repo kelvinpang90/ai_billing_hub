@@ -16840,7 +16840,7 @@ tasks:
     title: 语音请求的校验：在内存里拆表单，认出音频格式，量出大致长度
     purpose: >-
       按 docs/design/AI-TRANSCRIPTION.md（设计闸门 #927 已批准 v3） §2.2、§2.3：新增语音转写请求的纯规则，没有路由、没有数据库、没有网络。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-281
     acceptance_criteria:
