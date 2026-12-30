@@ -436,7 +436,7 @@ Redis 自己的定义变了不用手动：重建它几秒，AI 照常。
 | 迁移写法 | 单元 | 新迁移改 AI 路径的表 | 没写明算法就失败 |
 | 时间上限 | 单元 | 现有 `test_the_deploy_jobs_are_bounded` | 改成新数值，合计 ≤ 30 分钟 |
 
-集成测试全程要起容器，只在改到 `deploy/`、`Dockerfile`、compose 或 nginx 配置时运行，按场景分片并行，单片 15 分钟以内。
+集成测试全程要起容器，只在改到 `deploy/`、`Dockerfile`、compose 或 nginx 配置时运行（2026-12-30 Kelvin 定：`app/main.py` 与 `app/ai_api/anthropic_provider.py` 也触发，清单以 `scripts/ci_scope.py` 为准），按场景分片并行，单片 15 分钟以内。
 
 ## 8. 上线
 
