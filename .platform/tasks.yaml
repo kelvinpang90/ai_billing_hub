@@ -19611,7 +19611,7 @@ tasks:
     title: 部署测试的环境：用真实容器跑整份部署脚本，先验证首次与正常部署不断 AI
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项的第一部分：搭好环境，覆盖首次部署与正常部署；接进 CI 是 AIH-TASK-344。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-292
     acceptance_criteria:
