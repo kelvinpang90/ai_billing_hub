@@ -105,7 +105,7 @@ _TRIGGERS = {
     "trg_fx_fetch_attempts_before_delete",
 }
 # Migration 0016 (AIH-TASK-045): the lock tables' BEFORE UPDATE. Downgrading to 0014 drops them
-# too — the fx one with its table, the pricing one by 0016's downgrade.
+# too — both by 0016's downgrade, which runs before 0015's drops the fx tables.
 _TRIGGERS_0016 = {"trg_pricing_rule_locks_before_update", "trg_fx_rate_locks_before_update"}
 # Migration 0017 (AIH-TASK-029): the usage event tables and the conflict table's append-only
 # triggers. Downgrading to 0014 drops them too (the triggers with their table).
@@ -1201,8 +1201,9 @@ def _tables_triggers_and_locks() -> tuple[set[str], set[str], list[int] | None]:
 def test_upgrade_and_downgrade(alembic_config: Config) -> None:
     """Downgrading to 0014 drops the three tables and their triggers, 0016's two lock table
     triggers, 0017's two tables with their two triggers, 0018's three triggers on `usage_events`,
-    0020's delivery table, 0021's two tables and 0022's two tables with their six triggers, and
-    nothing else; upgrading again builds them with exactly one lock row. Measured from 0030:
+    0020's delivery table, 0021's two tables, 0022's two tables with their six triggers, 0028's
+    notification table and 0029's two reconciliation tables, and nothing else; upgrading again
+    builds them with exactly one lock row. Measured from 0030:
     0031's downgrade (it swaps a provider price trigger back) is not the part under observation."""
     try:
         command.downgrade(alembic_config, "0030_pricing_rule_project_scope")
