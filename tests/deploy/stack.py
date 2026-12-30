@@ -39,13 +39,14 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 import provider
 import yaml
 from load import Load, Result, Target, ask
-from versions import API_ROLE_VARIABLE, LABEL, Version, Versions, run
+from versions import API_ROLE_VARIABLE, LABEL, REPO_ROOT, Version, Versions, run
 
 HERE = Path(__file__).resolve().parent
 OVERRIDE = "deploy-test.yml"
@@ -56,6 +57,13 @@ MODEL = "claude-haiku-5-5"
 DEPLOY_TIMEOUT_SECONDS = 900
 APIS = ("api", "api-b")
 ALIAS = "billing_api"  # 两个接口容器共用的名字，边缘 nginx 按它转发
+PINNED = "deploy/nginx/runtime/api-target.inc"  # 部署途中固定流量指向的临时文件
+EDGE_CONFIG = "deploy/nginx/billing.conf"
+RELOAD = "^compose exec -T billing_nginx nginx -s reload "
+
+# 部署日志里每确认一次 reload 生效写一行，指向是脚本从运行中的 nginx 读到的
+_CONFIRMED = re.compile(r"the reload took effect: .* /nginx-target answers (\S+)")
+_RECREATED = re.compile(r"^compose up .*--force-recreate (.+?) ?$")
 
 _WRAPPER = """\
 #!/usr/bin/env bash
@@ -317,6 +325,25 @@ class Event:
     at: float  # epoch 秒
 
 
+def edge_config(name: str, *, other_key: bool) -> dict[str, str]:
+    """The nginx configuration for a version; a running nginx tells its `name` when asked.
+
+    `other_key` 换掉标准 AI 接口那个限流区的 key，大小不变：`nginx -t` 能过，reload 命令也返回 0，
+    但运行中的主进程会拒绝整份新配置（设计 §2.2）。`name` 写在一个多加的地址里，看它的回答就知道
+    内存里跑的是哪一份，见 `Stack.edge_config_in_use`。
+    """
+    text = (REPO_ROOT / EDGE_CONFIG).read_text(encoding="utf-8")
+    zone = "limit_req_zone $binary_remote_addr zone=billing_ai_standard:"
+    place = "    location = /nginx-target {\n"
+    assert text.count(zone) == text.count(place) == 1
+    if other_key:
+        text = text.replace(zone, zone.replace("$binary_remote_addr", "$remote_addr"))
+    marker = (
+        f'    location = /deploy-test-config {{\n        return 200 "config {name}\\n";\n    }}\n\n'
+    )
+    return {EDGE_CONFIG: text.replace(place, marker + place)}
+
+
 class Events:
     """The stop signals and exits of the stack's containers, as docker reports them."""
 
@@ -349,6 +376,36 @@ class Outcome:
     commands: tuple[str, ...]  # 脚本发出的 docker 命令，按顺序
     seconds: float
     problems: tuple[str, ...] = ()  # `On` 的动作出的错，或没等到的命令
+    began: float = 0.0  # epoch 秒
+
+    @property
+    def targets(self) -> list[str]:
+        """Where traffic went, in order, according to the confirmed reloads.
+
+        连着几次 reload 指向同一个算一项：回滚会把第 5 步重做一遍，流量没有变。
+        """
+        return [target for target, _ in groupby(_CONFIRMED.findall(self.log))]
+
+    @property
+    def recreated(self) -> list[str]:
+        """The services of every `up --force-recreate`, in order."""
+        return [match[1] for line in self.commands if (match := _RECREATED.match(line))]
+
+    def confirmed(self, nth: int = 1) -> float:
+        """From when on the nth confirmed reload certainly holds, in epoch seconds."""
+        return self.logged(_CONFIRMED.pattern, nth) + 1
+
+    def logged(self, pattern: str, nth: int = 1) -> float:
+        """When the nth log line matching `pattern` was written, in epoch seconds.
+
+        日志只写到秒，这里给的是那一秒的开头：真正的时刻在它之后不到一秒。
+        """
+        lines = [line for line in self.log.splitlines() if re.search(pattern, line)]
+        assert len(lines) >= nth, f"{len(lines)} log lines match {pattern!r}, wanted {nth}"
+        hours, minutes, seconds = map(int, lines[nth - 1][:8].split(":"))
+        day = 86_400
+        at = self.began // day * day + hours * 3600 + minutes * 60 + seconds
+        return at if at >= int(self.began) else at + day  # 过了零点（UTC）
 
 
 @dataclass(frozen=True)
@@ -452,7 +509,7 @@ class Stack:
                 "DEPLOY_TEST_KILL_PATTERN": kill.pattern,
                 "DEPLOY_TEST_KILL_NTH": str(kill.nth),
             }
-        began = time.monotonic()
+        began, clock = time.monotonic(), time.time()
         with output.open("wb") as sink:
             process = subprocess.Popen(
                 command,
@@ -479,15 +536,18 @@ class Stack:
             tuple(_read(commands).splitlines()),
             time.monotonic() - began,
             problems,
+            clock,
         )
 
     def start_by_hand(self, version: Version) -> None:
         """Bring `version` up with plain docker compose, the way an older layout got there.
 
         不经过部署脚本。栈里已经有东西时，把应用、前端与边缘 nginx 按这一版重建，多出来的服务删掉，
-        数据库与 Redis 留着。最后写下部署脚本成功后会留的两样东西：钉在 `.env` 里的镜像与成功记录。
+        数据库与 Redis 留着，上次部署留下的固定指向也清掉。最后写下部署脚本成功后会留的两样东西：
+        钉在 `.env` 里的镜像与成功记录。
         """
         self.checkout(version)
+        (self.directory / PINNED).unlink(missing_ok=True)
         env_file = self.directory / ".env"
         images = {
             "BILLING_IMAGE": version.image,
@@ -559,12 +619,15 @@ class Stack:
     def api_at(self, address: str) -> str | None:
         """Which api has this address now; the provider reports where a request came from."""
         for service in APIS:
-            container = self.container(service)
-            if container is not None and address in {
-                network["IPAddress"] for network in self._networks(container.id).values()
-            }:
+            if self.container(service) is not None and address in self.addresses(service):
                 return service
         return None
+
+    def addresses(self, service: str) -> set[str]:
+        """The addresses of a service's container; one per network it is on."""
+        container = self.container(service)
+        assert container is not None, service
+        return {network["IPAddress"] for network in self._networks(container.id).values()}
 
     def _networks(self, container: str) -> dict[str, Any]:
         state = json.loads(self._docker_output("inspect", container))[0]
@@ -598,7 +661,7 @@ class Stack:
             process.wait()
 
     def signal_api(self, service: str, command: str) -> str:
-        """`docker stop` or `docker kill` one api; returns the id of its container."""
+        """`docker stop`, `kill` or `pause` one api; returns the id of its container."""
         container = self.container(service)
         assert container is not None and container.status == "running", service
         self._docker_output(command, container.id)
@@ -639,6 +702,23 @@ class Stack:
             *("exec", "-T", "billing_nginx", "wget", "-q", "-O", "-"),
             "http://127.0.0.1/nginx-target",
         ).strip()
+
+    def wait_for_nginx_target(self, target: str, seconds: float = 10) -> None:
+        """`nginx -s reload` only sends a signal; the answer changes a moment later."""
+        deadline = time.monotonic() + seconds
+        while (answer := self.nginx_target()) != target:
+            assert time.monotonic() < deadline, f"nginx sends traffic to {answer}, not {target}"
+            time.sleep(0.2)
+
+    def edge_config_in_use(self) -> str:
+        """The name given to `edge_config`, as answered by the running edge proxy."""
+        answer = self.compose(
+            *("exec", "-T", "billing_nginx", "wget", "-q", "-T", "5", "-O", "-"),
+            "http://127.0.0.1/deploy-test-config",
+        ).strip()
+        # 没有这个地址的配置会把请求交给前端，回的是页面
+        assert answer.startswith("config "), answer[:200]
+        return answer.removeprefix("config ")
 
     def compose(
         self,
