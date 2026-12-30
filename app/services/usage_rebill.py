@@ -10,6 +10,12 @@ app/services/rebill_pricing.py 与 app/repositories/usage_rebills.py，预览与
 `_compute`：选事件 → 当前有效状态 → 校验更正版本 → 重算 → 指纹，只有差额不为 0 的事件进明细，
 合计与 `event_count` 只按它们算（设计 v9）。
 
+⚠️ **用过订阅额度的事件不重算**（设计闸门 #952 v9 §2.6「Rebill 重算」，AIH-TASK-306）：重算拿完整
+价格与 `billable_cost` 比，会把额度抵掉的部分重新收一遍。显式事件里有一个就整体 409
+`REBILL_EVENT_ALLOWANCE_COVERED`；条件选择在仓储的查询里排除（先于上限判断），预览给出被排除的
+条数 `allowance_covered_excluded`。确认在锁内照常重新选、沿用现有的指纹比对。
+这类事件用手工调账更正。
+
 ⚠️ **预览**：一个只读事务，不加锁、不写库、不写审计。没有可入账的差额时照常返回，
 `ledger_type` / `ledger_amount` 为 `None`（设计 v7）。
 
@@ -145,6 +151,23 @@ class UsageEventNotRebillable(AppError):
         self.usage_event_id = usage_event_id
 
 
+class RebillEventAllowanceCovered(AppError):
+    """An explicit event paid (partly) from a subscription allowance. Names the event only.
+
+    设计闸门 #952 v9 §2.6「Rebill 重算」：重算拿完整价格与 `billable_cost` 比，会把额度抵掉的部分
+    重新收一遍；这类事件用手工调账更正。
+    """
+
+    def __init__(self, usage_event_id: str) -> None:
+        super().__init__(
+            f"Usage event {usage_event_id} was covered by a subscription allowance and cannot be"
+            " rebilled; correct it with a manual adjustment.",
+            code="REBILL_EVENT_ALLOWANCE_COVERED",
+            http_status=409,
+        )
+        self.usage_event_id = usage_event_id
+
+
 class RebillSelectionTooLarge(AppError):
     """More matching events than one rebill takes; the count is in the message (设计 §2)."""
 
@@ -234,6 +257,8 @@ class RebillPreview:
     # 只含差额不为 0 的事件，按事件 `id` 升序。
     lines: tuple[RebillLineView, ...]
     unchanged_count: int
+    # 条件选择时因用过订阅额度而排除的事件数；显式事件时恒为 0（设计闸门 #952 v9 §2.6）。
+    allowance_covered_excluded: int
     # 下面四个只按差额不为 0 的事件算，与 `usage_rebills` 的同名列一致（设计 v9）。
     event_count: int
     previous_total: Decimal
@@ -298,6 +323,7 @@ class _Computation:
     price_version: ProviderPriceVersion | None
     lines: tuple[_Line, ...]
     unchanged_count: int
+    allowance_covered_excluded: int
     previous_total: Decimal
     corrected_total: Decimal
     difference: Decimal
@@ -371,12 +397,16 @@ def _explicit_events(session: Session, tenant_id: int, public_ids: list[str]) ->
     for event in found.events:
         if not _rebillable(event):
             raise UsageEventNotRebillable(event.public_id)
+    # 只要有一个用过额度，整个请求 409（设计闸门 #952 v9 §2.6）。
+    for event in found.events:
+        if event.allowance_covered_amount > 0:
+            raise RebillEventAllowanceCovered(event.public_id)
     return found.events
 
 
 def _criteria_events(
     session: Session, tenant_id: int, selection: Mapping[str, object]
-) -> list[UsageEvent]:
+) -> tuple[list[UsageEvent], int]:
     project_id: int | None = None
     project_public_id = selection["project_id"]
     if project_public_id is not None:
@@ -396,19 +426,22 @@ def _criteria_events(
         provider_code=provider if isinstance(provider, str) else None,
         model_code=model if isinstance(model, str) else None,
     )
+    # 仓储已排除用过额度的事件：上限与「没有可重算的事件」都只按剩下的判。
     if found.match_count > MAX_EVENT_COUNT:
         raise RebillSelectionTooLarge(found.match_count)
     if found.match_count == 0:
         raise NothingToRebill
-    return found.events
+    return found.events, found.allowance_covered_excluded
 
 
-def _select(session: Session, tenant_id: int, selection: Mapping[str, object]) -> list[UsageEvent]:
-    """The selected events, `id` ascending."""
+def _select(
+    session: Session, tenant_id: int, selection: Mapping[str, object]
+) -> tuple[list[UsageEvent], int]:
+    """The selected events, `id` ascending, and how many were excluded as allowance-covered."""
     if SELECTION_EVENT_IDS in selection:
         ids = selection[SELECTION_EVENT_IDS]
         assert isinstance(ids, list)
-        return _explicit_events(session, tenant_id, ids)
+        return _explicit_events(session, tenant_id, ids), 0
     return _criteria_events(session, tenant_id, selection)
 
 
@@ -426,7 +459,7 @@ def _compute(
     全部是普通读（仓储与 rebill_pricing 都不加锁）。任一不适用的事件让整个请求失败。
     """
     rule, version = _correctives(session, request)
-    events = _select(session, tenant.id, selection)
+    events, excluded = _select(session, tenant.id, selection)
     inputs = RepricingInputs(session)
     states = effective_state(session, events)
     check_corrections(session, events, version, rule, inputs=inputs)
@@ -502,6 +535,7 @@ def _compute(
         price_version=version,
         lines=lines,
         unchanged_count=len(events) - len(lines),
+        allowance_covered_excluded=excluded,
         previous_total=previous_total,
         corrected_total=corrected_total,
         difference=difference,
@@ -610,6 +644,7 @@ def preview_rebill(
             customer_id=tenant.public_id,
             lines=_line_views(session, computed.lines),
             unchanged_count=computed.unchanged_count,
+            allowance_covered_excluded=computed.allowance_covered_excluded,
             event_count=len(computed.lines),
             previous_total=computed.previous_total,
             corrected_total=computed.corrected_total,
@@ -940,6 +975,7 @@ __all__ = [
     "ENTITY_USAGE_REBILL",
     "NothingToRebill",
     "RebillConflict",
+    "RebillEventAllowanceCovered",
     "RebillLineView",
     "RebillNetZero",
     "RebillNotPrepaid",

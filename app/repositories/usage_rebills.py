@@ -5,7 +5,8 @@ spec §19「Rebill / Reprocess」；Invariant 6、8、10。预览与确认（AIH
 
 - 选事件：按客户与显式 `public_id`（`find_explicit_events`），或按客户与条件
   （`select_events`，只选 `PROCESSED` 的预付事件，`occurred_at ∈ [from, to)`，按 `id` 升序；
-  另用一条 COUNT 得到准确的匹配数，超过上限时不再取行）；
+  排除用过订阅额度的事件（设计闸门 #952 v9 §2.6，AIH-TASK-306）；另用一条 COUNT 得到准确的
+  匹配数与被排除数，超过上限时不再取行）；
 - 当前有效状态的输入：每个事件最近一条明细（`latest_lines`，明细 `id` 最大）；
 - 用量事件详情的更正历史（`event_history`）；
 - 幂等查重（`get_by_idempotency_key`）、Rebill 列表（游标分页，按 `id` 倒序）与详情；
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
 
-from sqlalchemy import ColumnElement, Select, func, select
+from sqlalchemy import ColumnElement, Select, case, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.models.ai_catalog import AiModel, AiProvider
@@ -106,11 +107,14 @@ class CriteriaSelection:
     """The exact number of matching events and, when it is within the limit, the events.
 
     `match_count > limit` 时 `events` 为空（不取行），匹配数原样交给服务写进 422 的消息。
+    用过订阅额度的事件不算匹配（设计闸门 #952 v9 §2.6），只计入 `allowance_covered_excluded`。
     """
 
     match_count: int
     # 按 `id` 升序。
     events: list[UsageEvent]
+    # 条件都符合、但 `allowance_covered_amount > 0` 而被排除的事件数。
+    allowance_covered_excluded: int
 
 
 def _criteria(
@@ -159,20 +163,27 @@ def select_events(
     """The customer's PROCESSED prepaid events in `[occurred_from, occurred_to)`. Plain reads.
 
     `project_id` 是项目的内部 id（服务已按客户校验归属）；`provider_code` / `model_code` 比目录
-    的 `code`。先 COUNT，匹配数不超过 `limit` 才取行。
+    的 `code`。用过额度的事件（`allowance_covered_amount > 0`）在查询里排除，**先于**上限判断：
+    一条 COUNT 同时数出匹配数与被排除数，匹配数不超过 `limit` 才取行。
     """
     conditions = _criteria(
         tenant_id, occurred_from, occurred_to, project_id, provider_code, model_code
     )
-    count = session.execute(
-        select(func.count()).select_from(UsageEvent).where(*conditions)
-    ).scalar_one()
+    covered = UsageEvent.allowance_covered_amount > 0
+    total, excluded = session.execute(
+        select(func.count(), func.coalesce(func.sum(case((covered, 1), else_=0)), 0))
+        .select_from(UsageEvent)
+        .where(*conditions)
+    ).one()
+    count = int(total) - int(excluded)
     if count > limit:
-        return CriteriaSelection(int(count), [])
+        return CriteriaSelection(count, [], int(excluded))
     events = list(
-        session.execute(select(UsageEvent).where(*conditions).order_by(UsageEvent.id)).scalars()
+        session.execute(
+            select(UsageEvent).where(*conditions, ~covered).order_by(UsageEvent.id)
+        ).scalars()
     )
-    return CriteriaSelection(int(count), events)
+    return CriteriaSelection(count, events, int(excluded))
 
 
 # --- 明细 -----------------------------------------------------------------------------

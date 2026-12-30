@@ -3942,12 +3942,19 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 `selection` 的两种形状：
 
 - **显式事件** `{"usage_event_ids": [...]}`：1 到 1000 个**不重复**的事件 `public_id`。任一不存在 404 `USAGE_EVENT_NOT_FOUND`；任一不属于
-  该客户、不是 `PROCESSED`、或处理时不是预付，409 `USAGE_EVENT_NOT_REBILLABLE`（消息带它的 `public_id`）。
+  该客户、不是 `PROCESSED`、或处理时不是预付，409 `USAGE_EVENT_NOT_REBILLABLE`（消息带它的 `public_id`）。其余都可重算时，只要有一个
+  **用过订阅额度**（`allowance_covered_amount > 0`），整个请求 409 `REBILL_EVENT_ALLOWANCE_COVERED`（消息带它的 `public_id`），什么都不写。
 - **条件** `{"occurred_from", "occurred_to", "project_id"?, "provider"?, "model"?}`：按 `occurred_at` 取 `[occurred_from, occurred_to)`（含起点、
   不含终点，UTC 比较）。两个时间都必填，RFC 3339、**必须带时区**，小数秒至多 6 位（到微秒），换成 UTC；`occurred_from` 必须早于
   `occurred_to`。`project_id` 是该客户的项目 `public_id`（不属于该客户 404 `PROJECT_NOT_FOUND`）；`provider` / `model` 与**目录的
-  `code`** 比较（不是上报的原始字符串）。只选该客户的、`PROCESSED` 的、处理时是预付的事件，按事件 id 升序。匹配数超过 1000 → 422
-  `REBILL_SELECTION_TOO_LARGE`（消息 `Selection matches <N> usage events; at most 1000.`，不截断）；为 0 → 409 `NOTHING_TO_REBILL`。
+  `code`** 比较（不是上报的原始字符串）。只选该客户的、`PROCESSED` 的、处理时是预付的事件，按事件 id 升序；**用过订阅额度的事件
+  排除在外**，条数在预览的 `allowance_covered_excluded` 里。匹配数（排除之后）超过 1000 → 422 `REBILL_SELECTION_TOO_LARGE`（消息
+  `Selection matches <N> usage events; at most 1000.`，不截断）；为 0（含全部被排除）→ 409 `NOTHING_TO_REBILL`。
+
+**用过订阅额度的事件不能重算**（设计闸门 #952 `APPROVED: design v9`，[design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)
+§2.6「Rebill 重算」）：这类事件的 `billable_cost` 只是钱包实际扣的部分，完整客户价是 `billable_cost + allowance_covered_amount`；重算拿
+新的完整价格与 `billable_cost` 比，会把额度抵掉的部分重新收一遍。显式指定时 409，按条件选时排除。需要更正这类事件时用
+[手工调账](#管理端手工调账)。
 
 两种都给、都不给、混用（显式事件加任何一个条件字段）、时间不带时区 / 超过 6 位小数 / 不是合法时间、`occurred_from` 不早于
 `occurred_to`、列表为空 / 超过 1000 个 / 有重复：422 `VALIDATION_ERROR`（只列字段名，不回显值）。
@@ -3972,6 +3979,7 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 | --- | --- |
 | `lines` | 差额不为 0 的事件，按事件 id 升序；每项见下表「明细」 |
 | `unchanged_count` | 选中但差额为 0 的事件数 |
+| `allowance_covered_excluded` | 条件选择时因用过订阅额度而排除的事件数（不在 `lines`、`unchanged_count` 与合计里）；没有、或显式事件时为 `0`。这些事件用[手工调账](#管理端手工调账)更正 |
 | `event_count` / `previous_total` / `corrected_total` / `difference` | 只按 `lines` 里的事件（见「口径」） |
 | `ledger_type` / `ledger_amount` | 确认后将写的账本类型与金额（`= −difference`）；**没有可入账的差额**（`lines` 为空或 `difference` 为 0）时两者都为 `null`，页面据此禁用确认 |
 | `balance` / `balance_after` | 当前余额与 `balance − difference`（只作提示，确认时以锁内的余额为准） |
@@ -3994,7 +4002,7 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 `NOTHING_TO_REBILL`（没有可展示的事件）。
 
 **预览指纹** `preview_token` 是下列内容的规范 JSON 的 sha256（64 位十六进制）：客户、两个更正版本、规范化的 `selection`，以及按事件
-id 升序的每个选中事件（包括差额为 0 的）的 `[事件 public_id, eff(e), new(e), 最近明细 id]`。它不是秘密，只用来比较：确认时服务端在
+id 升序的每个选中事件（包括差额为 0 的，不含因用过订阅额度被排除的）的 `[事件 public_id, eff(e), new(e), 最近明细 id]`。它不是秘密，只用来比较：确认时服务端在
 钱包锁内用同样的输入重算，不一致就 409 `REBILL_PREVIEW_STALE`。
 
 ### `POST /api/v1/admin/rebills` —— 确认
@@ -4065,7 +4073,8 @@ id 升序的每个选中事件（包括差额为 0 的）的 `[事件 public_id,
 | 404 | `REBILL_NOT_FOUND` | 详情的 `rebill_id` 查不到 |
 | 409 | `REBILL_NOT_PREPAID` | 客户是内部计量（`INTERNAL_METERED_ONLY`） |
 | 409 | `USAGE_EVENT_NOT_REBILLABLE` | 显式事件属于别的客户、不是 `PROCESSED`、或处理时不是预付 |
-| 409 | `NOTHING_TO_REBILL` | 条件匹配为 0（预览与确认）；仅确认：没有差额不为 0 的事件 |
+| 409 | `REBILL_EVENT_ALLOWANCE_COVERED` | 显式事件里有用过订阅额度的（`allowance_covered_amount > 0`，预览与确认），什么都不写；用[手工调账](#管理端手工调账)更正 |
+| 409 | `NOTHING_TO_REBILL` | 条件匹配为 0（含全部因用过额度被排除；预览与确认）；仅确认：没有差额不为 0 的事件 |
 | 409 | `REBILL_NET_ZERO` | 仅确认：补退与补扣相抵为 0（需要时分两次做） |
 | 409 | `REBILL_PREVIEW_STALE` | 仅确认：预览之后数据或参数变了，重新预览 |
 | 409 | `REBILL_CONFLICT` | 仅确认：同一幂等键已用于不同的请求 |

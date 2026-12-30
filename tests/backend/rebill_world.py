@@ -15,7 +15,8 @@ xdist 换库名（conftest 的 `pytest_configure`）之后才有最终值。
   别的客户、别的项目、FIXED_RATE 缺分量与溢出；
 - 事件由 `add_event` 一次写成终态：已计费的计费额由 `reprice_from_snapshot` 按快照（`V_BASE`、
   汇率、`R_GLOBAL`，或指定的规则）算出，大于 0 时先经 `post_transaction` 写 `AI_USAGE` 行；
-  计费额为 0 的没有账本行；内部计量的计费额 0、参考价是按快照算出的计费额；
+  计费额为 0 的没有账本行；内部计量的计费额 0、参考价是按快照算出的计费额；`covered` 的事件
+  挂在项目的订阅账期上（`allowance_period` 直接写一份订阅与它的第一期），钱包只扣剩下的；
 - `add_rebill` 直接写一次 Rebill（`REBILL_*` 账本行经 `post_transaction`）与它的明细，
   `previous_*` 取写入时的当前有效状态；`add_statement` 写一份已定稿的对账单。
 
@@ -66,6 +67,7 @@ from app.models.integration import CredentialStatus, IntegrationCredential
 from app.models.pricing_rules import PricingRule, PricingScope, PricingStrategy
 from app.models.provider_prices import ProviderPriceVersion
 from app.models.statements import MonthlyStatement, StatementStatus
+from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
 from app.models.tax_policy import (
     TaxJurisdiction,
     TaxPolicyStatus,
@@ -90,6 +92,8 @@ OTHER_MODEL_CODE: Final = "claude-other"
 METER_CODE: Final = "LLM_TOKEN"
 FX_RATE: Final = Decimal("4.5")
 FX_FROM: Final = dt.datetime(2026, 11, 1, 0, 0, 0)
+# `allowance_period` 的账期 `[starts_at, ends_at)`：盖住用例的全部事件时刻。
+ALLOWANCE_PERIOD: Final = (dt.datetime(2026, 11, 1, 0, 0, 0), dt.datetime(2026, 12, 1, 0, 0, 0))
 
 A: Final = "A"
 B: Final = "B"
@@ -403,6 +407,8 @@ class RebillWorld:
     rules: dict[str, int]
     tax_version_id: int | None = None
     _numbers: Iterator[int] = field(default_factory=lambda: itertools.count(1))
+    # 项目名 → 它的订阅账期的内部 id（`allowance_period`）。
+    _periods: dict[str, int] = field(default_factory=dict)
 
     @property
     def admin_id(self) -> int:
@@ -483,6 +489,58 @@ class RebillWorld:
         )
         return values
 
+    def allowance_period(self, project: str) -> int:
+        """The project's subscription period (`ALLOWANCE_PERIOD`), inserted on first use.
+
+        只写行（写它们的服务是别的任务的）：一份 `ACTIVE` 订阅与它的第一期，不写月费账本行。
+        """
+        if project in self._periods:
+            return self._periods[project]
+        ref = self.projects[project]
+        starts_at, ends_at = ALLOWANCE_PERIOD
+        with self.factory() as session:
+            subscription = ProjectSubscription(
+                public_id=zero_uuid(self.number()),
+                tenant_id=ref.tenant_id,
+                project_id=ref.project_id,
+                status=SubscriptionStatus.ACTIVE,
+                monthly_fee=Decimal("30"),
+                allowance_amount=Decimal("10"),
+                anchor_at=starts_at,
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=ends_at,
+                next_charge_at=ends_at - dt.timedelta(days=1),
+                cancel_at_period_end=False,
+                idempotency_key=zero_uuid(self.number()),
+                request_fingerprint="0" * 64,
+                allowance_available=True,
+                created_by=None,
+                created_at=starts_at,
+                updated_at=starts_at,
+            )
+            session.add(subscription)
+            session.flush()
+            period = SubscriptionPeriod(
+                public_id=zero_uuid(self.number()),
+                subscription_id=subscription.id,
+                tenant_id=ref.tenant_id,
+                project_id=ref.project_id,
+                sequence=1,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                usable_from=starts_at,
+                fee=Decimal("30"),
+                allowance_granted=Decimal("10"),
+                allowance_used=Decimal(0),
+                warned_at=None,
+                exhausted_at=None,
+            )
+            session.add(period)
+            session.commit()
+            self._periods[project] = int(period.id)
+        return self._periods[project]
+
     def add_event(
         self,
         *,
@@ -492,11 +550,15 @@ class RebillWorld:
         tokens: tuple[int, int, int, int] = DEFAULT_TOKENS,
         rule: str = R_GLOBAL,
         ledger_at: dt.datetime | None = None,
+        covered: str | None = None,
     ) -> EventRef:
         """One usage event in its final state; a billed one gets its `AI_USAGE` row first.
 
         账本行的 `created_at` 默认是 `occurred_at` 截到整秒（准时入账）；`ledger_at` 给晚到的。
+        `covered`：完整价格里由项目订阅额度抵掉的部分（设计闸门 #952 v9 §2.3），`billable_cost`
+        只剩钱包扣的那部分；全部抵掉时没有账本行。
         """
+        period_id = self.allowance_period(project) if covered is not None else None
         with self.factory() as session:
             values = self._event_values(
                 session,
@@ -506,6 +568,13 @@ class RebillWorld:
                 tokens=tokens,
                 rule=rule,
             )
+            if covered is not None:
+                amount = Decimal(covered)
+                assert status is UsageEventStatus.PROCESSED
+                assert 0 < amount <= values["billable_cost"]
+                values["billable_cost"] -= amount
+                values["subscription_period_id"] = period_id
+                values["allowance_covered_amount"] = amount
             billable = values.get("billable_cost")
             if billable is not None and billable > 0:
                 posted = post_transaction(
@@ -947,8 +1016,9 @@ def count_rows(factory: sessionmaker[Session], model: Any) -> int:
 def clean(engine: Engine) -> None:
     """MySQL only. ⚠️ 库是共享的，每个用例前后都清场。
 
-    两张 Rebill 表、对账单与税务政策版本拒绝 DELETE（触发器），关掉外键检查后 TRUNCATE；
-    账本与钱包交给 `clean_wallets`，其余交给 provider_cost_world 的 `clean`（同一个邮箱域）。
+    两张 Rebill 表、对账单、税务政策版本与订阅账期拒绝 DELETE（触发器），订阅行引用清场要删的
+    租户与项目：关掉外键检查后 TRUNCATE；账本与钱包交给 `clean_wallets`，其余交给
+    provider_cost_world 的 `clean`（同一个邮箱域）。
     """
     with engine.begin() as connection:
         connection.execute(text("SET FOREIGN_KEY_CHECKS = 0"))
@@ -958,6 +1028,9 @@ def clean(engine: Engine) -> None:
                 "usage_rebills",
                 "monthly_statements",
                 "tax_policy_versions",
+                "subscription_allowance_changes",
+                "subscription_periods",
+                "project_subscriptions",
             ):
                 connection.execute(text(f"TRUNCATE TABLE {name}"))
         finally:
