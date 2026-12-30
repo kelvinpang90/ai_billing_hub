@@ -12,6 +12,9 @@
 总有三十多秒以上；上传每隔 5 秒起一个，切走之前十来秒里总有几个。只有一路长请求时，剩余时间碰巧
 很短就看不到失败（实测过）。
 
+另有两种由用例控制何时结束的请求（AIH-TASK-345）：`SlowUpload` 上传到剩最后一段时停住，
+`SlowDownload` 慢慢读一个导出，都到用例说可以了才一口气做完。
+
 并发不超过现有限额：nginx 每个来源每秒 10 个、可突发 120 个；应用每个进程同时处理 2 个大请求，
 慢速上传先由 nginx 收齐才转给应用，占名额的时间很短，错开之后不会排队。
 """
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -29,6 +33,8 @@ PATH = "/anthropic/v1/messages"
 FEATURE = "customer_service.reply"
 SHORT, LONG, UPLOAD = "short", "long", "upload"
 KINDS = (SHORT, LONG, UPLOAD)
+
+EXPORT_PATH = "/api/v1/customer/usage-events/export"
 
 # 比应用的总时限（75 秒）加慢速上传都长：客户端自己不先放弃。
 CLIENT_TIMEOUT_SECONDS = 150
@@ -68,6 +74,192 @@ class Result:
     @property
     def ok(self) -> bool:
         return self.status == 200 and not self.error
+
+
+def ask(
+    target: Target,
+    request_id: str,
+    delay: float,
+    *,
+    kind: str = SHORT,
+    padding: int = 1,
+    send: Callable[[http.client.HTTPConnection, bytes], None] | None = None,
+) -> Result:
+    """One request, never retried. `send` decides how the body goes out; at once by default."""
+    body = json.dumps(
+        {
+            "model": target.model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": f"{request_id} {delay} {'x' * padding}"}],
+        }
+    ).encode()
+    headers = {
+        "X-Api-Key": target.token,
+        "X-Acuven-Client-Id": target.client_id,
+        "anthropic-version": "2023-06-01",
+        "X-Acuven-Feature": FEATURE,
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+    }
+    started = time.time()
+    status, error = 0, ""
+    connection = http.client.HTTPConnection(
+        target.host, target.port, timeout=CLIENT_TIMEOUT_SECONDS
+    )
+    try:
+        connection.putrequest("POST", PATH)
+        for name, value in headers.items():
+            connection.putheader(name, value)
+        connection.endheaders()
+        if send is None:
+            connection.send(body)
+        else:
+            send(connection, body)
+        response = connection.getresponse()
+        answer = response.read()
+        status = response.status
+        if status != 200:
+            error = answer[:200].decode("utf-8", "replace")
+        elif json.loads(answer)["content"][0]["text"] != request_id:
+            error = "the answer belongs to another request"
+    except (OSError, http.client.HTTPException, ValueError, LookupError) as exc:
+        error = repr(exc)
+    finally:
+        connection.close()
+    return Result(request_id, kind, started, time.time(), status, error)
+
+
+class SlowUpload:
+    """A 6 MB request that is complete except for its end until `finish()` is called.
+
+    等的时候每秒发一个字节：nginx 两次收到数据之间最多等 60 秒。
+    """
+
+    HELD_BACK = 1000
+
+    def __init__(self, target: Target, request_id: str, *, size: int = 6_000_000) -> None:
+        self.request_id = request_id
+        self._arguments = (target, request_id, 0.0)
+        self._size = size
+        self._waiting = threading.Event()
+        self._finish = threading.Event()
+        self._result: Result | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, seconds: float = 30) -> None:
+        """Returns once only the end is missing."""
+        self._thread.start()
+        assert self._waiting.wait(seconds), f"{self.request_id} is not under way within {seconds}s"
+
+    def finish(self) -> None:
+        self._finish.set()
+
+    def result(self, seconds: float = CLIENT_TIMEOUT_SECONDS) -> Result:
+        self._thread.join(seconds)
+        assert self._result is not None, f"{self.request_id} was not answered within {seconds}s"
+        return self._result
+
+    def _run(self) -> None:
+        self._result = ask(*self._arguments, kind=UPLOAD, padding=self._size, send=self._hold)
+
+    def _hold(self, connection: http.client.HTTPConnection, body: bytes) -> None:
+        sent = len(body) - self.HELD_BACK
+        connection.send(body[:sent])
+        self._waiting.set()
+        while not self._finish.wait(1) and sent < len(body) - 1:
+            connection.send(body[sent : sent + 1])
+            sent += 1
+        self._finish.wait()
+        connection.send(body[sent:])
+
+
+class SlowDownload:
+    """A CSV export read slowly until `finish()`, then to its end as fast as it comes.
+
+    每个接口同时只做一个导出：被占用（503 `EXPORT_BUSY`）就隔一会再试，直到有一个接口接下。
+    """
+
+    BYTES_PER_SECOND = 50_000
+
+    def __init__(self, target: Target, name: str, query: str, token: str) -> None:
+        self.name = name
+        self.busy = 0  # 被拒了几次
+        self.received = 0
+        self.length = 0
+        self.lines = 0
+        self.error = ""
+        self.finished = 0.0  # epoch 秒
+        self._target = target
+        self._path = f"{EXPORT_PATH}?{query}"
+        self._token = token
+        self._begun = threading.Event()
+        self._finish = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, seconds: float = 60) -> None:
+        """Returns once the export is on its way."""
+        self._thread.start()
+        assert self._begun.wait(seconds), f"{self.name} did not begin within {seconds}s"
+        assert not self.error, f"{self.name}: {self.error}"
+
+    @property
+    def running(self) -> bool:
+        return self._begun.is_set() and self._thread.is_alive()
+
+    @property
+    def complete(self) -> bool:
+        return not self.error and 0 < self.length == self.received
+
+    def finish(self) -> None:
+        self._finish.set()
+
+    def join(self, seconds: float = 60) -> None:
+        self._thread.join(seconds)
+        assert not self._thread.is_alive(), f"{self.name} did not end within {seconds}s"
+
+    def summary(self) -> str:
+        state = "complete" if self.complete else f"NOT complete {self.error}"
+        return (
+            f"  {self.name}: {state}, {self.received} of {self.length} bytes, {self.lines} lines,"
+            f" refused {self.busy} times before it began"
+        )
+
+    def _run(self) -> None:
+        try:
+            while not self._try():
+                self.busy += 1
+                time.sleep(0.5)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            self.error = repr(exc)
+        self.finished = time.time()
+        self._begun.set()
+
+    def _try(self) -> bool:
+        target = self._target
+        connection = http.client.HTTPConnection(target.host, target.port)
+        # 收得少，数据才留在接口那边；接收缓冲要在连接之前改
+        connection.sock = socket.socket()
+        connection.sock.settimeout(CLIENT_TIMEOUT_SECONDS)
+        connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
+        connection.sock.connect((target.host, target.port))
+        try:
+            headers = {"Authorization": f"Bearer {self._token}"}
+            connection.request("GET", self._path, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                answer = response.read(300).decode("utf-8", "replace")
+                if response.status == 503 and "EXPORT_BUSY" in answer:
+                    return False
+                raise ValueError(f"{response.status} {answer}")
+            self.length = int(response.headers["Content-Length"])
+            self._begun.set()
+            while chunk := response.read(self.BYTES_PER_SECOND // 10):
+                self.received += len(chunk)
+                self.lines += chunk.count(b"\n")
+                self._finish.wait(0.1)
+            return True
+        finally:
+            connection.close()
 
 
 class Load:
@@ -165,51 +357,17 @@ class Load:
 
     def _send(self, kind: str, number: str, delay: float) -> None:
         request_id = f"{self.name}-{kind}-{number}"
-        padding = "x" * (self.profile.upload_bytes if kind == UPLOAD else 1)
-        body = json.dumps(
-            {
-                "model": self.target.model,
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": f"{request_id} {delay} {padding}"}],
-            }
-        ).encode()
-        started = time.time()
-        status, error = 0, ""
-        connection = http.client.HTTPConnection(
-            self.target.host, self.target.port, timeout=CLIENT_TIMEOUT_SECONDS
-        )
-        try:
-            connection.putrequest("POST", PATH)
-            for name, value in self._headers(len(body)).items():
-                connection.putheader(name, value)
-            connection.endheaders()
-            if kind == UPLOAD:
-                self._trickle(connection, body)
-            else:
-                connection.send(body)
-            response = connection.getresponse()
-            answer = response.read()
-            status = response.status
-            if status != 200:
-                error = answer[:200].decode("utf-8", "replace")
-            elif json.loads(answer)["content"][0]["text"] != request_id:
-                error = "the answer belongs to another request"
-        except (OSError, http.client.HTTPException, ValueError, LookupError) as exc:
-            error = repr(exc)
-        finally:
-            connection.close()
+        if kind == UPLOAD:
+            result = ask(
+                *(self.target, request_id, delay),
+                kind=kind,
+                padding=self.profile.upload_bytes,
+                send=self._trickle,
+            )
+        else:
+            result = ask(self.target, request_id, delay, kind=kind)
         with self._lock:
-            self._results.append(Result(request_id, kind, started, time.time(), status, error))
-
-    def _headers(self, length: int) -> dict[str, str]:
-        return {
-            "X-Api-Key": self.target.token,
-            "X-Acuven-Client-Id": self.target.client_id,
-            "anthropic-version": "2023-06-01",
-            "X-Acuven-Feature": FEATURE,
-            "Content-Type": "application/json",
-            "Content-Length": str(length),
-        }
+            self._results.append(result)
 
     def _trickle(self, connection: http.client.HTTPConnection, body: bytes) -> None:
         steps = max(1, round(self.profile.upload_seconds * 2))
