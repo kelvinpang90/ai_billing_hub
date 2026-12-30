@@ -19605,3 +19605,405 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+
+  - id: AIH-TASK-343
+    title: 部署测试的环境：用真实容器跑整份部署脚本，先验证首次与正常部署不断 AI
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项的第一部分：搭好环境，覆盖首次部署与正常部署；接进 CI 是 AIH-TASK-344。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-292
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「部署中断 AI」「测试本身有效」「空环境首次部署」三行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果。一处已知偏离：长请求用 45 秒而不是 60 秒，因为服务自己的上游时限会在约 52 秒时返回 AI_PROVIDER_TIMEOUT（AIH-TASK-292 演练测得），与部署无关；PR 里写明'
+      - '新增 tests/deploy/stack.py 与 conftest.py：用仓库真实的 docker-compose.yml 加一份运行时生成的覆盖文件起整栈，执行原样的 deploy/deploy.sh，设 BILLING_IMAGE_REPO 走真实拉镜像路径，仓库是回环地址上的临时 registry。同一时间只起一个栈，网段沿用 compose 里钉死的那一段（nginx 的访问名单与可信代理都按它写），被占用时直接报错说明；以后要换网段的场景，从 nginx 访问名单放行的共享代理网段里挑没被占用的一小段。覆盖文件只改端口、供应商容器，并给两个接口各加一个写明自己是 api 还是 api-b 的测试环境变量，在文件头逐项写明'
+      - '版本由临时 git 仓库里的提交产生，镜像标签是该提交的完整 SHA；文件内容默认取自当前检出，也能指定某几个文件取自历史提交。应用镜像与前端镜像各只完整构建一次，每个版本在应用镜像上加一层薄层，前端只加一层标签。供应商地址在薄层里直接改写镜像内的那个常量；多加的迁移同时提交进临时仓库，因为兼容检查从 git 读；故障也只在薄层里做。应用代码不加测试开关；故障可以限定只在 api 或只在 api-b 上发生（薄层读上面那个环境变量），种类有起不来、/healthz/ai 返回 503'
+      - '经 PATH 上的 docker 包装按顺序记录脚本发出的全部 docker 命令并转发，image prune 只记录不转发，免得清掉开发机上别的镜像。部署脚本在自己的进程组里跑；包装能在第 N 条匹配的命令返回后，对整个进程组发 SIGKILL，包括它自己，这样主机锁随之释放。主机锁与部署状态文件用测试自己的临时路径'
+      - '新增 tests/deploy/provider.py（模拟 Anthropic：按请求编号计数、可拖慢）与 tests/deploy/load.py（每秒 5 个短请求，同时不间断地跑长请求与约 6 MB、用时约 40 秒的慢速上传，都走 /anthropic/v1/messages，并发不超过 nginx 与应用现有的限额；长请求与上传可以单独关掉；逐个记录编号、起止时间与结果）。租户、接入密钥、模型与价格在测试库里现造'
+      - '新增 tests/deploy/test_normal.py：空环境首次部署后全部服务都存在且健康；随后持续请求中部署下一版，请求全部成功，供应商每个编号恰好收到一次，outbox 排空后用量事件条数与请求数相同，两个接口都是新版，MySQL、Redis、边缘 nginx 的容器编号不变，流量指向依次是 api、api-b、两个都接；另一条用例在 deploy/lib/rollout.sh 的临时副本里去掉「等旧工作进程退出」，同样的负载必须能看到失败，看不到就加大压力，不许放宽断言'
+      - '结束时无论成败只清理测试自己的容器、网络、卷、镜像与 registry；失败时先打印部署日志与各容器日志，不含口令。tests/deploy 不进 pyproject.toml 的 testpaths，要点名才跑；没有 docker 或不是 Linux 时跳过并写明原因，在文件头写明 Windows 上怎样在容器里跑。PR 里贴出连跑三次的结果'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/conftest.py
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/provider.py
+      - tests/deploy/load.py
+      - tests/deploy/test_normal.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-344
+    title: 部署测试接进 CI：改到部署相关文件时才跑，不过就不能合并
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项的第二部分：把 tests/deploy 接进 CI。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-343
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7 表后关于何时运行、怎么分片的一句；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果'
+      - '.github/workflows/ci.yml 加 deploy-tests：矩阵由 changes 按 tests/deploy/test_*.py 自动列出，每个文件一片，以后加文件不用再改工作流；一个文件都列不出来时 changes 直接失败；检出完整历史；单片目标 15 分钟以内，timeout-minutes 20；一片失败不取消其他片；有 skipped 就失败；权限仍只有 contents: read'
+      - '只在 PR 改到 deploy/、根目录与 frontend/ 下的 Dockerfile 和 .dockerignore、docker-compose*.yml、tests/deploy/、.github/workflows/ci.yml、scripts/ci_scope.py、frontend/nginx.conf 时运行。判定写在 scripts/ci_scope.py，用现有的 --no-renames 列表；判定缺失或异常时照跑。推到 main 不跑：分支保护要求 PR 分支最新，合并后的内容就是测过的内容'
+      - '必需检查 backend 的汇总把 deploy-tests 算进去：判定要跑时必须 success，判定不跑时必须 skipped，changes 没成功就不过。这样不用改分支保护。scripts/codex-review.ps1 的可跳过名单与 docs/WORKFLOW.md §4、§7 同步写上它'
+      - 'compose 插件的版本与校验和仍只写一处，backend-tests 与 deploy-tests 共用（例如提到工作流顶层的 env）；docs/deployment.md 里说它们写在哪一步的那句话同步改对'
+      - 'tests/test_ci_scope.py 覆盖要跑与不跑的路径；tests/backend/test_compose.py 覆盖矩阵、条件与汇总的各种组合，并断言现有各 job 的条件不变。PR 里给出 deploy-tests 真的跑过、且故意弄坏一次时 backend 变红的 CI 记录（弄坏的提交在合并前撤掉）'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时；改了 .github/workflows/，合并前先问 Kelvin'
+    allowed_change_paths:
+      - .github/workflows/ci.yml
+      - scripts/ci_scope.py
+      - tests/test_ci_scope.py
+      - tests/backend/test_compose.py
+      - scripts/codex-review.ps1
+      - docs/WORKFLOW.md
+      - docs/deployment.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-345
+    title: 部署测试：旧布局升级、慢请求拖过时限、容器中途退出时请求不丢不重
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：没有坏版本时，边界情况下的请求结果。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-344
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「旧布局升级」「摘流量超时」「重复调模型」「单个容器退出」四行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果'
+      - '只用 AIH-TASK-343 的 tests/deploy 夹具起环境；缺的能力补进 tests/deploy 下的公共模块，不另起一套。每个测试文件在 CI 里自动成为一片，实测每个文件 15 分钟以内：allowed_change_paths 里的测试文件名是上限，用不到的不建，场景可在这些文件之间调整；同一文件里能接着用已起好的栈就接着用，每个用例开始前先确认起始状态。不改 .github/'
+      - '「请求不失败」指：场景期间的持续请求全部成功，模拟供应商按请求编号计数每个恰好一次，等 outbox 排空后用量事件条数与成功请求数相同。明说允许失败的请求只要求供应商最多收到一次，条数按实际成功的算'
+      - '旧布局：起始版本的 docker-compose.yml 与 deploy/nginx/billing.conf 取自提交 c67e0ef6e7d1a50164ad0bd8340b6e0814effeb2（只有 api、没有别名、没有 /nginx-target），其余文件取自当前检出；用 docker compose 直接拉起并跑迁移，不用旧的部署脚本。持续请求中用现在的脚本部署新版，请求不失败，最后两个接口都有别名 billing_api、都接流量'
+      - '旧布局再测一次 api-b 换坏：部署非零退出、请求不失败，最后两个都是旧镜像、都有别名、都接流量'
+      - '摘流量超时，上传与下载都由包装记录的事件触发结束，不靠定时猜。换第一个接口时，上传到它的容器停下之后才传完：成功，模型只调一次。换第二个时，上传到旧容器已停、新容器还没开始监听时传完（由包装在重建命令执行期间按容器停止事件触发）：失败，模型没被调用。导出下载：每个接口同时只许一个导出，所以两个导出同时在下载就说明两个接口手上各有一个（遇到 EXPORT_BUSY 就重试到成立）；测换第二个时，改在流量固定到它期间开始下载；从把流量移走的那次 reload 起慢慢读约 100 秒再读完，也就是等满 85 秒之后、停机宽限用完之前，换第一个与第二个时都完整。三种情况部署都成功，日志里有到点继续的记录'
+      - '强杀与停掉这两个场景不跑长请求与慢速上传，只跑短请求；一个请求归哪个容器，按模拟供应商看到的来源地址认。请求已到供应商、还没返回时强杀正在处理它的容器：该请求失败，供应商只收到一次。停掉一个接口后持续请求 30 秒：停掉之后发出的新请求全部成功，只允许停的那一刻在它手上的请求失败'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/load.py
+      - tests/deploy/provider.py
+      - tests/deploy/test_old_layout.py
+      - tests/deploy/test_slow_upload.py
+      - tests/deploy/test_slow_download.py
+      - tests/deploy/test_container_exit.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-346
+    title: 部署测试：新版本是坏的、或开始时就有接口不健康，AI 照常可用
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：换坏与不健康。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-344
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「新版本坏」「第二个换坏」「开始时一个不健康」「只起来一个」「重新部署同一版」「reload 返回 0 但没生效」六行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果'
+      - '只用 AIH-TASK-343 的 tests/deploy 夹具起环境；缺的能力补进 tests/deploy 下的公共模块，不另起一套。每个测试文件在 CI 里自动成为一片，实测每个文件 15 分钟以内：allowed_change_paths 里的测试文件名是上限，用不到的不建，场景可在这些文件之间调整；同一文件里能接着用已起好的栈就接着用，每个用例开始前先确认起始状态。不改 .github/'
+      - '「请求不失败」指：场景期间的持续请求全部成功，模拟供应商按请求编号计数每个恰好一次，等 outbox 排空后用量事件条数与成功请求数相同。明说允许失败的请求只要求供应商最多收到一次，条数按实际成功的算'
+      - '换坏：新镜像起不来；起得来但 /healthz/ai 返回 503；第一个换好、第二个换坏（故障只在 api 上发生）。三种都断言请求不失败、部署非零退出、两个接口都回到旧镜像并都接流量'
+      - '开始时不健康：api 卡死（docker pause）而 api-b 正常；反过来；api 的 /healthz/ai 返回 503 而 /healthz 正常；两个都卡死。起始状态直接用 docker compose 起出来，不经部署脚本。前三种从第 5 步的 reload 确认生效起（时刻取部署日志里确认生效那一行，下同）发出的新请求全部成功，在那之前发出的允许失败；流量指向从不切给不可用的那个。都卡死时照常部署，结束后恢复，第一个新接口开始接流量之前发出的请求允许失败，之后的全部成功。四种都以两个接口都是新版、都接流量结束。另测 api 卡死时重新部署同一个提交：两个接口的容器编号都变了并恢复'
+      - '只起来一个：两个接口都没在跑，新镜像只有一个通过检查，另一个的 /healthz/ai 返回 503。脚本把流量固定到通过的那个并确认生效之后，到回滚把另一个换好、验过为止，流量只走它，部署非零退出；有回滚版本时最后两个都是回滚版本，没有回滚版本时保留通过的那个在接'
+      - 'reload 没生效：把 limit_req_zone 的 key 换掉、大小不变。合并触发时部署失败、没有接口被重建、请求不失败；手动触发时边缘 nginx 被重建、新配置生效、部署成功，重建那几秒的请求允许失败。nginx 内存里还留着只走 api 时各再测一次，结果相同，且 api 在接流量期间没有被重建'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/load.py
+      - tests/deploy/test_bad_version.py
+      - tests/deploy/test_bad_second.py
+      - tests/deploy/test_unhealthy_one.py
+      - tests/deploy/test_unhealthy_both.py
+      - tests/deploy/test_only_one_starts.py
+      - tests/deploy/test_reload_merge.py
+      - tests/deploy/test_reload_manual.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-347
+    title: 部署测试：部署在任何一步被切断，再部署一次都能恢复
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：中途断开。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-344
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「中途断开」一行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果'
+      - '只用 AIH-TASK-343 的 tests/deploy 夹具起环境；缺的能力补进 tests/deploy 下的公共模块，不另起一套。每个测试文件在 CI 里自动成为一片，实测每个文件 15 分钟以内：allowed_change_paths 里的测试文件名是上限，用不到的不建，场景可在这些文件之间调整；同一文件里能接着用已起好的栈就接着用，每个用例开始前先确认起始状态。不改 .github/'
+      - '「请求不失败」指：场景期间的持续请求全部成功，模拟供应商按请求编号计数每个恰好一次，等 outbox 排空后用量事件条数与成功请求数相同。明说允许失败的请求只要求供应商最多收到一次，条数按实际成功的算'
+      - '切断用夹具的进程组强杀，时机是那条命令返回后、控制权回到脚本之前。用例范围是 §2.8 第一张表的每一行至少一次，加上正常部署里的每一次 nginx -s reload：换两个接口各自分开；worker、beat、前端是同一条命令，算一处；MySQL 与边缘 nginx 的 up 在它们先停着时切；只读的 nginx -t 与预演合成一个用例；回滚途中的切断测一次（新版换坏后，回滚的第一次重建接口之后；第二次部署的是修好的下一个版本）'
+      - '正常部署一次，把记录到的会动容器的命令与 reload 按种类和对象归类（reload 按执行时临时指向文件的内容区分固定、切换与取消固定），和用例清单比对，脚本以后多出一类而没有用例时失败'
+      - 'AI 没断的切断点：从切断到第二次部署结束请求不失败；第二次按合并触发部署同一个版本、成功，两个接口、worker、beat、前端都是目标版本，两个接口都接流量，临时指向文件已删除'
+      - '停整栈与删容器、两个接口一起起、重建边缘 nginx、MySQL 或边缘 nginx 本来停着这几处，只断言再部署一次能恢复、具名卷里的数据还在：AI 已经断着时合并触发也行。停整栈停到一半、AI 还在，由包装造出：收到脚本的 stop 命令时只停 celery-beat 就切断；此时合并触发被拒绝且什么都没动，手动触发能恢复'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/load.py
+      - tests/deploy/test_cut_prepare.py
+      - tests/deploy/test_cut_first_api.py
+      - tests/deploy/test_cut_switch.py
+      - tests/deploy/test_cut_second_api.py
+      - tests/deploy/test_cut_rest.py
+      - tests/deploy/test_cut_rollback.py
+      - tests/deploy/test_cut_both_down.py
+      - tests/deploy/test_cut_network.py
+      - tests/deploy/test_cut_edge.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-348
+    title: 部署测试：线上两个接口版本不一致时，能部署的部署、不能的提前拒绝
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：版本不一致与迁移兼容检查的整体验证。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-344
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「版本不一致时部署另一版」「版本不一致时部署失败」「回滚之后再删列」三行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果'
+      - '只用 AIH-TASK-343 的 tests/deploy 夹具起环境；缺的能力补进 tests/deploy 下的公共模块，不另起一套。每个测试文件在 CI 里自动成为一片，实测每个文件 15 分钟以内：allowed_change_paths 里的测试文件名是上限，用不到的不建，场景可在这些文件之间调整；同一文件里能接着用已起好的栈就接着用，每个用例开始前先确认起始状态。不改 .github/'
+      - '「请求不失败」指：场景期间的持续请求全部成功，模拟供应商按请求编号计数每个恰好一次，等 outbox 排空后用量事件条数与成功请求数相同。明说允许失败的请求只要求供应商最多收到一次，条数按实际成功的算'
+      - '测试迁移只加在版本薄层与临时仓库里，down_revision 在运行时读当前唯一的 head：N-1 建一张测试专用的表、带一个列；N 没有新迁移；N+1 的删除迁移删这个列，SAFE_AFTER 写 N 的完整 SHA。不碰产品的表'
+      - '起始状态用真实流程造：N-1 在跑，部署 N，在流量切给 api-b 的那次 reload 之后切断；此时 api 是 N-1、api-b 是 N。本任务的持续请求只跑短请求，长请求与慢速上传已由 AIH-TASK-343 覆盖'
+      - '从这个状态部署没有删除迁移的 N+1：成功，请求不失败，两个接口都是 N+1。部署带删除迁移的 N+1：在迁移之前被拒绝，数据库版本与结构、所有容器编号都没变，请求不失败；随后完整部署 N，再部署这个 N+1 成功。部署一个起不来的 N+1：部署非零退出，请求不失败，两个接口、worker、beat、前端最后都是同一个回滚版本'
+      - '回滚之后：部署的 N 只在 api 上有故障，所以 api-b 换好后才失败并回滚到 N-1；再部署带删除迁移的 N+1，在迁移之前被拒绝，结构与容器都没变，请求不失败'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/load.py
+      - tests/deploy/test_mixed_deploys.py
+      - tests/deploy/test_mixed_removal.py
+      - tests/deploy/test_mixed_bad_version.py
+      - tests/deploy/test_removal_after_rollback.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-349
+    title: 部署测试：会中断的改动合并时被拦下，手动放行后整栈能恢复
+    purpose: >-
+      按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：网络、边缘 nginx 的定义变化与整栈恢复，跑整份部署脚本。由会话实现，不交给 Worker。
+    status: ready
+    depends_on:
+      - AIH-TASK-344
+    acceptance_criteria:
+      - '实现与 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11）逐条一致，本任务对应 §7「网络定义变化，合并触发」「网络定义变化，放行」「手动放行后整栈恢复」「新网络建不出来」「换网络后迁移失败」「边缘 nginx 定义变化」六行；设计与本契约冲突时以设计文件为准（本契约点名写出的偏离除外），发现设计或 deploy.sh 本身有问题时停下并在 PR 里说明，不自行改设计，也不改断言去凑结果。函数一级已由 AIH-TASK-291 的 tests/backend/test_deploy_network.py 验过，这里只验整份 deploy.sh 的走向，不重复四种网络字段的组合'
+      - '只用 AIH-TASK-343 的 tests/deploy 夹具起环境；缺的能力补进 tests/deploy 下的公共模块，不另起一套。每个测试文件在 CI 里自动成为一片，实测每个文件 15 分钟以内：allowed_change_paths 里的测试文件名是上限，用不到的不建，场景可在这些文件之间调整；同一文件里能接着用已起好的栈就接着用，每个用例开始前先确认起始状态。不改 .github/。「请求不失败」指：场景期间的持续请求全部成功，模拟供应商按请求编号计数每个恰好一次，等 outbox 排空后用量事件条数与成功请求数相同。明说允许失败的请求只要求供应商最多收到一次，条数按实际成功的算'
+      - '改网段后合并触发：部署非零退出，所有容器的编号、启动时间与网络都没变，没有执行迁移，请求不失败。网络上挂着一个外来容器时放行：被拒绝，什么都没动'
+      - '改网段后手动放行：网络是新的，全部服务健康、按服务名互相解析，两个接口都接流量，MySQL 数据还在；AI 已经断着时合并触发，结果相同。再测放行后新接口起不来：部署非零退出，Redis、边缘 nginx 与旧版接口都在跑、AI 请求成功'
+      - '放行一个与主机上另一个网络重叠的网段：部署非零退出，没有执行迁移与回滚，日志有恢复办法，数据卷还在；随后部署旧定义，全部服务恢复、按名字互相解析'
+      - '改网段并放行，新版带一条必定失败的迁移：一次在第一条就失败，一次前一条已写入版本；再测开始时整栈停着、网络没变、迁移失败。三种都是部署非零退出，全部服务用回滚版本在跑且健康，两个接口都接流量，AI 请求成功，记录里回滚过程没有执行迁移。每种都用新的数据卷起栈，不接着用迁移做了一半的库'
+      - '手动放行改边缘 nginx 的端口：容器按新定义重建，重建它的那一步没有动两个接口，部署成功；同样的改动合并触发时被拒绝且什么都没动'
+      - '本任务由会话实现，不交给 Worker：它要起真实容器。只改本任务 allowed_change_paths 里的文件，不改 deploy/、compose 与 nginx 配置；不登录生产主机、不对生产数据库执行任何命令；不改 .platform/；复选框只允许 [ ] / [x]；skipped 如实报告且不算 passed；以 Draft PR 交付。PR 正文的「设计闸门」写 #916，贴出每个场景的请求数、失败数与耗时'
+    allowed_change_paths:
+      - tests/deploy/stack.py
+      - tests/deploy/versions.py
+      - tests/deploy/load.py
+      - tests/deploy/test_network_refused.py
+      - tests/deploy/test_network_allowed.py
+      - tests/deploy/test_network_bad_version.py
+      - tests/deploy/test_network_overlap.py
+      - tests/deploy/test_network_migration.py
+      - tests/deploy/test_down_migration.py
+      - tests/deploy/test_edge_definition.py
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
