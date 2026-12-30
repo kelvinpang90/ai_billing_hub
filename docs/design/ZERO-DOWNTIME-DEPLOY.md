@@ -237,7 +237,7 @@ Redis 自己的定义变了不用手动：重建它几秒，AI 照常。
   - 标签不是完整 SHA，或 git 里找不到该提交，按不满足处理。唯一例外是本地演练模式（没设 `BILLING_IMAGE_REPO`，镜像没有提交标签）：跳过这项检查并打警告。生产的 workflow 一定设了它，用测试钉住。没有任何后端容器、也没有回滚版本时不用检查。
   - 通过检查就保证：迁移之后，线上每个版本和回滚版本都能用新结构。所以开始时两个接口版本不同也可以继续，不必先统一；部署成功后都是新版本，失败后都是回滚版本。
 - **等锁上限 3 秒**：MySQL 的 `lock_wait_timeout` 默认是一年。一条 `ALTER TABLE` 等在某个长事务后面时，后来的查询全排在它后面，AI 鉴权也会卡住。迁移连接设为 3 秒，低于 AI 读写库的 5 秒时限。等不到就失败，旧版本继续跑。
-- **AI 请求路径用到的表不许用重建整表的方式改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、`ai_models`、`ai_model_aliases`、`ai_usage_outbox`。改这些表的迁移必须显式写 `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`，做不到时 MySQL 会直接报错而不是悄悄锁表。新迁移用测试检查，历史迁移不追溯。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，只改元数据，不要求写；前两种照样要 `SAFE_AFTER`。`TRUNCATE` 不许用在这些表上。
+- **AI 请求路径用到的表不许用重建整表的方式改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、`ai_models`、`ai_model_aliases`、`ai_usage_outbox`、`project_subscriptions`（2026-12-30 随迁移 0044 加入，设计闸门 #952 v9 §8）。改这些表的迁移必须显式写 `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`，做不到时 MySQL 会直接报错而不是悄悄锁表。新迁移用测试检查，历史迁移不追溯。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，只改元数据，不要求写；前两种照样要 `SAFE_AFTER`。`TRUNCATE` 不许用在这些表上。
 - MySQL 的 DDL 不能回滚。一个迁移里有几条 DDL、在中间失败，会留下改了一半的结构。所以上述表的迁移一个只放一条 DDL。
 
 ### 2.7 跑两份会不会出错

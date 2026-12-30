@@ -301,6 +301,20 @@ _EXPECTED_TRIGGERS_0042 = {
     "trg_usage_rebill_lines_before_delete": ("usage_rebill_lines", "BEFORE", "DELETE"),
 }
 
+# 0044_subscriptions（AIH-TASK-302，设计闸门 #952 v9）建的三张表与它们的四个触发器：从 head 降级到
+# 它之前时随之删掉（空表）。迁移本身由 test_subscriptions_migration.py 验。
+_SUBSCRIPTION_TABLES = {
+    "project_subscriptions",
+    "subscription_periods",
+    "subscription_allowance_changes",
+}
+_EXPECTED_TRIGGERS_0044 = {
+    "trg_subscription_periods_before_update",
+    "trg_subscription_periods_before_delete",
+    "trg_subscription_allowance_changes_before_update",
+    "trg_subscription_allowance_changes_before_delete",
+}
+
 
 # ---------------------------------------------------------------------------
 # 0021_ai_module（AIH-TASK-056，设计闸门 #281 v23）
@@ -1000,7 +1014,8 @@ def test_0006_keys_indexes_checks_and_triggers(alembic_config: Config) -> None:
         # 对账单的两个由 0035 建，在 test_monthly_statements_migration.py 里验；收据的两个由 0039
         # 建，在 test_payment_receipts_migration.py 里验；供应商成本对账的两个由 0041 建，在
         # test_provider_cost_reconciliations_migration.py 里验；Rebill 两张表的四个由 0042 建，在
-        # test_usage_rebills_migration.py 里验。
+        # test_usage_rebills_migration.py 里验；订阅两张表的四个由 0044 建，在
+        # test_subscriptions_migration.py 里验。
         ledger_tables = {"wallets", "wallet_transactions"}
         ours = {name: row for name, row in triggers.items() if row[0] in ledger_tables}
         assert ours == _EXPECTED_TRIGGERS
@@ -1018,6 +1033,7 @@ def test_0006_keys_indexes_checks_and_triggers(alembic_config: Config) -> None:
             *_EXPECTED_TRIGGERS_0039,
             *_EXPECTED_TRIGGERS_0041,
             *_EXPECTED_TRIGGERS_0042,
+            *_EXPECTED_TRIGGERS_0044,
         }
         assert set(triggers) == expected
     finally:
@@ -2027,7 +2043,7 @@ def test_0010_downgrade_drops_only_the_two_triggers(alembic_config: Config) -> N
         later |= {_DELIVERIES_TABLE} | _AI_TABLES_0021 | _TABLES_0022 | {_NOTIFICATIONS_TABLE}
         later |= _RECONCILIATION_TABLES | {_STATEMENTS_TABLE} | _PAYMENTS_TABLES
         later |= {_PAYMENT_SETTINGS_TABLE} | _RECEIPTS_TABLES | {_PROVIDER_COST_TABLE}
-        later |= _REBILL_TABLES
+        later |= _REBILL_TABLES | _SUBSCRIPTION_TABLES
         assert _table_names() == tables - later
         assert _column_names("audit_logs") == columns
         # 触发器没了，UPDATE / DELETE 又能执行（事务回滚，不留行）。
@@ -2129,7 +2145,7 @@ def test_0011_indexes_exist_at_head_and_downgrade_drops_only_them(
         later |= {_DELIVERIES_TABLE} | _AI_TABLES_0021 | _TABLES_0022 | {_NOTIFICATIONS_TABLE}
         later |= _RECONCILIATION_TABLES | {_STATEMENTS_TABLE} | _PAYMENTS_TABLES
         later |= {_PAYMENT_SETTINGS_TABLE} | _RECEIPTS_TABLES | {_PROVIDER_COST_TABLE}
-        later |= _REBILL_TABLES
+        later |= _REBILL_TABLES | _SUBSCRIPTION_TABLES
         assert _table_names() == tables - later
         assert _column_names("audit_logs") == columns
         assert _audit_triggers() == _EXPECTED_TRIGGERS_0010

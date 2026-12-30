@@ -2,7 +2,7 @@
 
 > spec §136 要求维护的文档之一，Phase 1 起按表逐步补。
 > 本文件记**已裁决的表结构**与裁决理由；字段语义以 spec 为准（§74–§79），冲突时以 spec 为准并走勘误。
-> 最后更新：2026-11-24
+> 最后更新：2026-12-30
 
 ---
 
@@ -22,7 +22,8 @@
   `unit_quantity`（多少个计量单位）同一精度；`payments` 的 `expected_amount`、`wallet_credit_amount`、`tax_amount`、
   `confirmed_amount`、`gateway_fee` 也是，`payment_receipts.amount` 也是，`provider_cost_reconciliations` 的 `source_total`、
   `reconciled_cost_myr`、`estimated_source_cost`、`estimated_cost_myr` 也是，`usage_rebills` 的三个合计与 `usage_rebill_lines`
-  的三个计费额与 `corrected_estimated_provider_cost_myr` 也是。汇率不是金额：`fx_rate_versions.rate` 是 `DECIMAL(24,10)`（设计闸门
+  的三个计费额与 `corrected_estimated_provider_cost_myr` 也是，`project_subscriptions` 的 `monthly_fee`、`allowance_amount` 与
+  `subscription_periods` 的 `fee`、`allowance_granted`、`allowance_used` 也是。汇率不是金额：`fx_rate_versions.rate` 是 `DECIMAL(24,10)`（设计闸门
   #183 §2），`provider_cost_reconciliations.fx_rate_applied` 同精度，同样不用浮点
 - **枚举列**：非原生 enum，`VARCHAR` 宽度写死（理由见 `app/models/auth.py` 的 `_ENUM_LENGTH`）
 
@@ -2075,6 +2076,103 @@ Rebill），不删触发器。
   直接拒绝、不输出 `DROP`。
 - **有了 Rebill 之后 0042 不可降级**：逐事件的金额、新旧版本与原交易引用是 spec §19 要求的审计链，账本里的 `REBILL_*` 行离开它们就
   无法解释。生产只回滚应用镜像（新表对旧代码无害：旧代码不读它们），不得手工删除这两张表的行，也不得为了降级而清表。
+
+---
+
+## 订阅：`project_subscriptions`、`subscription_periods`、`subscription_allowance_changes`（设计闸门 #952 v9 §2.1；AIH-TASK-302，迁移 `0044_subscriptions`）
+
+每月收固定费用、内含 AI 额度，超出部分从钱包扣。**额度不是钱**：单独记在账期上，不进钱包余额，到期作废不需要扣款。模型在
+`app/models/subscriptions.py`。三张表都只放编号、时间与金额，没有个人数据。
+
+### `project_subscriptions`（一份订阅一行）
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| `id` | BIGINT | 主键，自增 |
+| `public_id` | CHAR(36) | 非空，唯一（`uq_project_subscriptions_public_id`）；uuid4，对外 id |
+| `tenant_id`、`project_id` | BIGINT | 非空；复合外键 `(project_id, tenant_id)` → `projects(id, tenant_id)`（`fk_project_subscriptions_project`，INV-8） |
+| `status` | VARCHAR(16) | 非空，`CHECK IN ('ACTIVE','PAST_DUE','ENDED')`（`ck_project_subscriptions_status`）；`ENDED` 是终态 |
+| `monthly_fee` | DECIMAL(20,8) | 非空，`>= 0`（`ck_project_subscriptions_monthly_fee`）；含税 MYR，下一次续期按它收 |
+| `allowance_amount` | DECIMAL(20,8) | 非空，`> 0`（`ck_project_subscriptions_allowance_amount`）；同上 |
+| `anchor_at`、`anchor_index` | DATETIME、INT | 非空；计费起点，以及当前账期是起点之后的第几个月 |
+| `last_sequence`、`current_ends_at` | INT、DATETIME | 非空；最近一个账期的序号与结束时刻 |
+| `next_charge_at` | DATETIME | 可空；下次收费时刻。`ENDED` 时必须为空（`ck_project_subscriptions_ended_not_charged`） |
+| `cancel_at_period_end` | TINYINT(1) | 非空；已申请取消 |
+| `idempotency_key` | VARCHAR(128)，`utf8mb4_0900_bin` | 非空，全局唯一（`uq_project_subscriptions_idempotency_key`）；区分大小写。自助接口的键带项目编号前缀，所以比别处宽 |
+| `request_fingerprint` | CHAR(64) | 非空；租户、项目、月费、额度与原因的 SHA-256 |
+| `allowance_available` | TINYINT(1) | 非空；已公布的「本项目有没有额度」。`status = 'ACTIVE' OR allowance_available = 0`（`ck_project_subscriptions_allowance_available`）：欠费或已结束的订阅不可能是「有额度」 |
+| `shortfall_sequence`、`shortfall_at` | INT、DATETIME | 可空；因余额不足没续成的是第几期、首次发生的时刻 |
+| `past_due_at`、`ended_at` | DATETIME | 可空；转 `PAST_DUE` 的时刻（恢复时清空）、结束的时刻 |
+| `created_by` | BIGINT | 可空；外键 → `users(id)`（`fk_project_subscriptions_created_by`） |
+| `created_at`、`updated_at` | DATETIME | 非空 |
+| `open_slot` | BIGINT | 生成列（STORED）：未结束时等于 `project_id`，结束后为空；唯一（`ux_project_subscriptions_open_slot`），一个项目至多一份未结束的订阅 |
+
+其余索引：唯一 `uq_project_subscriptions_id_scope (id, tenant_id, project_id)`（供下面两张表的复合外键引用）、
+`ix_project_subscriptions_project (project_id, tenant_id)`、`ix_project_subscriptions_created_by`（两个外键各自的索引）。
+
+⚠️ **这张表在 AI 请求路径上**（放行要读 `allowance_available`）：以后改它只许在线改，见
+[deployment.md](deployment.md)「AI 请求路径用到的表只许在线改」。
+
+### `subscription_periods`（一个账期一行）
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| `id` | BIGINT | 主键，自增 |
+| `public_id` | CHAR(36) | 非空，唯一（`uq_subscription_periods_public_id`）；也是月费那一行账本的 `reference_id`，所以这里不存账本行的 id |
+| `subscription_id`、`tenant_id`、`project_id` | BIGINT | 非空；复合外键 → `project_subscriptions(id, tenant_id, project_id)`（`fk_subscription_periods_subscription`） |
+| `sequence` | INT | 非空；`(subscription_id, sequence)` 唯一（`uq_subscription_periods_sequence`），同一期只收一次 |
+| `starts_at`、`ends_at` | DATETIME | 非空；左闭右开，UTC |
+| `usable_from` | DATETIME | 非空；从何时起可以动用 |
+| `fee`、`allowance_granted` | DECIMAL(20,8) | 非空；收费当时的快照 |
+| `allowance_used` | DECIMAL(20,8) | 非空，`0 <= 已用 <= allowance_granted`（`ck_subscription_periods_allowance_used`） |
+| `warned_at`、`exhausted_at` | DATETIME | 可空；用到 80%、用完的时刻，各只写一次 |
+
+其余索引：唯一 `uq_subscription_periods_id_scope (id, tenant_id, project_id)`（供后续任务的用量事件引用）、
+`ix_subscription_periods_project_ends (project_id, ends_at)`（按项目查可用的账期）、
+`ix_subscription_periods_subscription (subscription_id, tenant_id, project_id)`（外键的索引）。
+
+### `subscription_allowance_changes`（「有 ↔ 无额度」每变一次一行，只追加）
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| `id` | BIGINT | 主键，自增 |
+| `subscription_id`、`tenant_id`、`project_id` | BIGINT | 非空；复合外键 → `project_subscriptions(id, tenant_id, project_id)`（`fk_subscription_allowance_changes_subscription`，索引 `ix_subscription_allowance_changes_subscription`） |
+| `status_version` | BIGINT | 非空；这次变化推进之后的 `tenants.status_version`；`(subscription_id, status_version)` 唯一（`uq_subscription_allowance_changes_version`） |
+| `available` | TINYINT(1) | 非空；变化之后有没有额度 |
+| `created_at` | DATETIME | 非空 |
+
+三张表的外键都是 `RESTRICT`，都没有服务端默认值：每一列由写入方给出。
+
+### 谁写、谁读
+
+**现在没有写入方，也没有读取方**，AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务交付：
+
+| 表 | 将来谁写 | 将来谁读 |
+| --- | --- | --- |
+| `project_subscriptions` | 开通、改条款、取消与恢复、到期扫描、关户 | AI 放行与有效状态、管理端与自助接口、扫描 |
+| `subscription_periods` | 开通与续期插入；用量计费只改 `allowance_used`、`warned_at`、`exhausted_at` | 用量计费、扫描、接口 |
+| `subscription_allowance_changes` | 改变 `allowance_available` 的同一事务 | 通知判定「状态版本 v 那一刻有没有额度」 |
+
+### 触发器（迁移 0044 建，只在 MySQL 上）
+
+| 触发器 | 时机 | 作用 |
+| --- | --- | --- |
+| `trg_subscription_periods_before_update` | BEFORE UPDATE | 只许改 `allowance_used`（只增不减）、`warned_at`、`exhausted_at`（只许由空变为非空）；改别的列就 `SIGNAL SQLSTATE '45000'` |
+| `trg_subscription_periods_before_delete` | BEFORE DELETE | 无条件拒绝 |
+| `trg_subscription_allowance_changes_before_update` | BEFORE UPDATE | 无条件拒绝 |
+| `trg_subscription_allowance_changes_before_delete` | BEFORE DELETE | 无条件拒绝 |
+
+`project_subscriptions` 没有触发器：它的状态与条款本来就要改。SQLite（单元测试）没有这些触发器。
+
+### 迁移与回滚（设计 §8）
+
+- 0044 只建这三张新表与四个触发器，不改任何已有表、不回填；只支持 MySQL。先建父表，再建两张子表，最后四条 `CREATE TRIGGER`，
+  缺什么建什么，所以中断在任何一步都可以直接重跑。
+- 发 DDL 之前先检查：已在的表逐项比形状（列的顺序、类型、可空性与生成列表达式，幂等键的排序规则，主键、索引、外键与删除规则，
+  生效中的 CHECK 及其条件），已在的触发器比所在表、时机、事件与主体。任何一项不同就报错、点名不同之处、不发 DDL。
+- 触发器的前置条件（`log_bin_trust_function_creators`）与 0042 相同，只在有东西要建时检查。
+- **回滚只回滚代码**：旧代码不读这三张表。降级只由人手工、在线执行，先停掉写入方；任一张表有行就拒绝、不发 DDL，都为空时一条
+  `DROP TABLE` 删掉三张。`--sql` 离线模式判断不了有没有行，直接拒绝。
 
 ---
 

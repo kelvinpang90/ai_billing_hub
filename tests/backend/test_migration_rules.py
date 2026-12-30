@@ -125,6 +125,7 @@ AI_PATH_TABLES = frozenset(
         "ai_models",
         "ai_model_aliases",
         "ai_usage_outbox",
+        "project_subscriptions",
     }
 )
 
@@ -766,6 +767,7 @@ def test_the_ai_path_tables_exist() -> None:
     from app.ai_api import models as _ai_client_keys  # noqa: F401
     from app.ai_api import outbox as _ai_outbox  # noqa: F401
     from app.models import ai_catalog as _ai_catalog  # noqa: F401
+    from app.models import subscriptions as _subscriptions  # noqa: F401
     from app.models import tenancy as _tenancy  # noqa: F401
     from app.models.base import Base
 
@@ -1306,6 +1308,13 @@ AI_TABLE_VIOLATIONS = {
             pass
         """,
         "foreign_key_checks",
+    ),
+    "project_subscriptions_without_an_algorithm": (
+        """
+        def upgrade():
+            op.execute("ALTER TABLE project_subscriptions ADD COLUMN note TEXT")
+        """,
+        "needs ALGORITHM=INSTANT",
     ),
     "add_foreign_key": (
         """
