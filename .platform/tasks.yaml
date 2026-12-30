@@ -17351,7 +17351,7 @@ tasks:
     title: 订阅第二层：用量事件表记下用了哪个账期、抵扣了多少额度
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S2b：迁移 0045，给 usage_events 加两列，没有写入方。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-302
     acceptance_criteria:
