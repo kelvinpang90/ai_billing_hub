@@ -315,6 +315,22 @@ _EXPECTED_TRIGGERS_0044 = {
     "trg_subscription_allowance_changes_before_delete",
 }
 
+# 0045_usage_allowance（AIH-TASK-303，设计闸门 #952 v9）给 usage_events 加的两列、外键与三条 CHECK。
+# 迁移本身由 test_usage_allowance_migration.py 验。
+_EXPECTED_0045_COLUMNS = {"subscription_period_id": True, "allowance_covered_amount": False}
+_EXPECTED_FOREIGN_KEYS_0045 = {
+    "fk_usage_events_subscription_period": (
+        ["subscription_period_id", "tenant_id", "project_id"],
+        "subscription_periods",
+        ["id", "tenant_id", "project_id"],
+    ),
+}
+_EXPECTED_CHECKS_0045 = {
+    "ck_usage_events_allowance_covered",
+    "ck_usage_events_allowance_period",
+    "ck_usage_events_unprocessed_allowance",
+}
+
 
 # ---------------------------------------------------------------------------
 # 0021_ai_module（AIH-TASK-056，设计闸门 #281 v23）
@@ -4379,7 +4395,7 @@ def test_0017_checks_are_the_ones_the_models_declare() -> None:
         for name, (table, condition) in migration._CHECKS.items()
     }
     # 0018 加在 usage_events 上的七条由 test_0018_checks_are_the_ones_the_model_declares 比对。
-    later = set(_load_0018()._CHECKS) | set(_load_0019()._EVENT_CHECKS)
+    later = set(_load_0018()._CHECKS) | set(_load_0019()._EVENT_CHECKS) | _EXPECTED_CHECKS_0045
     declared = {name: check for name, check in _usage_checks().items() if name not in later}
 
     assert from_migration == declared
@@ -4518,10 +4534,14 @@ def test_0017_column_shape(alembic_config: Config) -> None:
         columns = {table: inspector.get_columns(table) for table in _EXPECTED_0017_COLUMNS}
         # NOT NULL column by column (design v6): composite keys and CHECKs hold only then.
         # At head `usage_events` also has 0018's columns (test_0018_column_shape), 0019's
-        # and 0021's nullable `feature`.
+        # 0021's nullable `feature`, and 0045's.
         for table, expected in _EXPECTED_0017_COLUMNS.items():
             at_head = (
-                expected | _EXPECTED_0018_COLUMNS | _EXPECTED_0019_COLUMNS | {"feature": True}
+                expected
+                | _EXPECTED_0018_COLUMNS
+                | _EXPECTED_0019_COLUMNS
+                | {"feature": True}
+                | _EXPECTED_0045_COLUMNS
                 if table == "usage_events"
                 else expected
             )
@@ -4579,7 +4599,7 @@ def test_0017_keys_foreign_keys_indexes_checks_and_triggers(alembic_config: Conf
     engine = create_engine(TEST_DATABASE_URL)
     try:
         inspector = inspect(engine)
-        # At head `usage_events` also has 0018's unique key and foreign keys.
+        # At head `usage_events` also has 0018's unique key, and 0018's and 0045's foreign keys.
         for table, expected in _EXPECTED_UNIQUE_0017.items():
             later_unique = _EXPECTED_UNIQUE_0018 if table == "usage_events" else set()
             assert _unique_sets(table) == expected | later_unique, table
@@ -4591,7 +4611,11 @@ def test_0017_keys_foreign_keys_indexes_checks_and_triggers(alembic_config: Conf
                 )
                 for fk in inspector.get_foreign_keys(table)
             }
-            later_keys = _EXPECTED_FOREIGN_KEYS_0018 if table == "usage_events" else {}
+            later_keys = (
+                _EXPECTED_FOREIGN_KEYS_0018 | _EXPECTED_FOREIGN_KEYS_0045
+                if table == "usage_events"
+                else {}
+            )
             assert foreign_keys == _EXPECTED_FOREIGN_KEYS_0017[table] | later_keys, table
 
         indexes = {i["name"]: i["column_names"] for i in inspector.get_indexes("usage_events")}
@@ -4603,7 +4627,7 @@ def test_0017_keys_foreign_keys_indexes_checks_and_triggers(alembic_config: Conf
             checks = set(connection.execute(_USAGE_CHECKS_QUERY).scalars())
         # ⚠️ RESTRICT: events and conflicts are never deleted, nor what they point at.
         names = {name for keys in _EXPECTED_FOREIGN_KEYS_0017.values() for name in keys}
-        names |= set(_EXPECTED_FOREIGN_KEYS_0018)
+        names |= set(_EXPECTED_FOREIGN_KEYS_0018) | set(_EXPECTED_FOREIGN_KEYS_0045)
         assert delete_rules == dict.fromkeys(names, "RESTRICT")
         # The models declare 0017's and 0018's checks; both are at head.
         assert checks == set(_usage_checks())

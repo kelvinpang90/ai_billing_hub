@@ -427,6 +427,8 @@ _MONEY_COLUMNS = [
     UsageEvent.__table__.c.provider_source_cost,
     UsageEvent.__table__.c.estimated_provider_cost_myr,
     UsageEvent.__table__.c.billable_cost,
+    # 订阅额度抵掉的金额（AIH-TASK-303）。
+    UsageEvent.__table__.c.allowance_covered_amount,
     # 订阅的条款与账期快照（AIH-TASK-302）：月费、额度、已用额度。
     ProjectSubscription.__table__.c.monthly_fee,
     ProjectSubscription.__table__.c.allowance_amount,

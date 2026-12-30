@@ -649,6 +649,8 @@ def test_0026_round_trip_drops_and_recreates_only_the_two_indexes(
         _assert_design_shapes(engine)
         shapes = _index_shapes(engine)
         for index in UsageEvent.__table__.indexes:
+            if index.name == "ix_usage_events_subscription_period":
+                continue  # 0045 adds it with its column (test_usage_allowance_migration.py).
             declared = ([column.name for column in index.columns], bool(index.unique), None)
             assert shapes.get(str(index.name)) == declared, index.name
 

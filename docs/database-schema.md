@@ -1248,6 +1248,27 @@ lease_expires_at)`（卡住回收），以及三个快照外键在子表上的�
 `ix_usage_events_pricing_rule_id`、`ix_usage_events_fx_rate_version_id`（显式建出来，不让 MySQL 自动起名）；
 `wallet_transaction_id` 的唯一约束同时服务它的外键。
 
+### 订阅额度（设计闸门 #952 v9 §2.1；AIH-TASK-303，迁移 `0045_usage_allowance`）
+
+**完整客户价 = `billable_cost + allowance_covered_amount`**：前者是钱包实际扣款（含义不变），后者是订阅额度抵掉的部分。
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| `subscription_period_id` | BIGINT | 可空；这个事件用了哪个账期的额度，没用额度时为空，一个事件只用一个账期。复合外键 `(subscription_period_id, tenant_id, project_id)` → `subscription_periods(id, tenant_id, project_id)` `RESTRICT`（`fk_usage_events_subscription_period`）：**数据库拒绝把一个项目的用量挂到另一个项目或另一个客户的账期上**（INV-8） |
+| `allowance_covered_amount` | DECIMAL(20,8) | 非空，默认 0；额度抵掉的金额，含税 MYR，不从钱包扣 |
+
+- `ck_usage_events_allowance_covered`：`allowance_covered_amount >= 0`；
+- `ck_usage_events_allowance_period`：抵扣额大于 0 当且仅当账期非空；
+- `ck_usage_events_unprocessed_allowance`：`status = 'PROCESSED' OR subscription_period_id IS NULL`（未处理 ⇒ 没有用过额度）；
+- 索引 `ix_usage_events_subscription_period (subscription_period_id, tenant_id, project_id)`：外键的索引，也供按账期汇总抵扣额。
+
+**现在没有写入方，也没有读取方**，由后续任务交付：计费事务与事件快照一起写，对账单、毛利、Rebill 与额度核对来读。下面三个触发器都
+没有改：`trg_usage_events_processed_immutable` 自然覆盖这两列，已处理事件的账期与抵扣额不可改（INV-6）。
+
+迁移与回滚：0045 用一条原子的 `ALTER TABLE` 加上全部东西，不回填，已有行取默认值；期间 `usage_events` 可读不可写（MySQL 重建表），
+只让用量入账变慢，上线前按生产行数实测耗时（设计 §8）。中断后可直接重跑；表被手工改成别的样子时报错点名、不发 DDL。回滚只回滚代码；
+降级只由人手工、在线执行，任何一行用过额度就拒绝，`--sql` 离线模式直接拒绝。
+
 ### 触发器（迁移 0018 建，只在 MySQL 上）
 
 写法与权限预检照迁移 0006。三个都是 `usage_events` 的 BEFORE UPDATE（MySQL 8 允许同一时机多个触发器，按创建顺序
@@ -2127,7 +2148,7 @@ Rebill），不删触发器。
 | `allowance_used` | DECIMAL(20,8) | 非空，`0 <= 已用 <= allowance_granted`（`ck_subscription_periods_allowance_used`） |
 | `warned_at`、`exhausted_at` | DATETIME | 可空；用到 80%、用完的时刻，各只写一次 |
 
-其余索引：唯一 `uq_subscription_periods_id_scope (id, tenant_id, project_id)`（供后续任务的用量事件引用）、
+其余索引：唯一 `uq_subscription_periods_id_scope (id, tenant_id, project_id)`（供 `usage_events` 的复合外键引用）、
 `ix_subscription_periods_project_ends (project_id, ends_at)`（按项目查可用的账期）、
 `ix_subscription_periods_subscription (subscription_id, tenant_id, project_id)`（外键的索引）。
 

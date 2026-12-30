@@ -29,6 +29,10 @@ AIH-TASK-032（设计闸门 #181 v2 §2「数据库」，迁移 0018）给 `usag
 app/services/usage_requeue.py（重新入队）。⚠️ `PROCESSED` 是终态：MySQL 上由迁移 0018 的触发器
 拒绝对它的任何 UPDATE；事件与账本行的对应、「重新入队时账本无行」同样由触发器保证。
 
+AIH-TASK-303（设计闸门 #952 v9 §2.1，迁移 0045）加了 `subscription_period_id` 与
+`allowance_covered_amount`：用了哪个订阅账期、额度抵了多少。`billable_cost` 仍是钱包实际扣款，
+完整客户价 = `billable_cost + allowance_covered_amount`。现在没有写入方，由后续任务交付。
+
 ⚠️ 条件文本与迁移 0017 / 0018 逐字一致（空白除外），test_migrations.py 比对两边。
 """
 
@@ -61,6 +65,7 @@ from app.models import fx_rates as _fx_rate_models  # noqa: F401
 from app.models import integration as _integration_models  # noqa: F401
 from app.models import pricing_rules as _pricing_rule_models  # noqa: F401
 from app.models import provider_prices as _provider_price_models  # noqa: F401
+from app.models import subscriptions as _subscription_models  # noqa: F401
 from app.models import tenancy as _tenancy_models  # noqa: F401
 from app.models import wallet as _wallet_models  # noqa: F401
 from app.models.ai_catalog import (
@@ -217,6 +222,15 @@ INTERNAL_MODE_CHECK: Final = (
 PREPAID_REFERENCE_CHECK: Final = (
     "billing_mode_snapshot <> 'PREPAID' OR reference_customer_price IS NULL"
 )
+# --- 迁移 0045（AIH-TASK-303，设计闸门 #952 v9 §2.1）---------------------------------------
+ALLOWANCE_COVERED_CHECK: Final = "allowance_covered_amount >= 0"
+# 抵扣额大于 0 当且仅当账期非空。写成两组条件，不用布尔等式。
+ALLOWANCE_PERIOD_CHECK: Final = (
+    "(allowance_covered_amount > 0 AND subscription_period_id IS NOT NULL)"
+    " OR (allowance_covered_amount <= 0 AND subscription_period_id IS NULL)"
+)
+# 未处理 ⇒ 没有用过额度。
+UNPROCESSED_ALLOWANCE_CHECK: Final = "status = 'PROCESSED' OR subscription_period_id IS NULL"
 
 
 class UsageEvent(Base):
@@ -326,6 +340,14 @@ class UsageEvent(Base):
     claim_token: Mapped[str | None] = mapped_column(CHAR(CLAIM_TOKEN_LENGTH), nullable=True)
     claimed_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
     lease_expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # --- 订阅额度（设计闸门 #952 v9 §2.1；迁移 0045）。处理成功时写入，之后不再变。
+    # 用了哪个账期的额度；没用额度时为空。一个事件只用一个账期。
+    subscription_period_id: Mapped[int | None] = mapped_column(_ForeignKeyInt, nullable=True)
+    # 额度抵掉的金额（含税 MYR），不从钱包扣。默认值只由数据库给：不写这一列的 INSERT 不带上它。
+    allowance_covered_amount: Mapped[Decimal] = mapped_column(
+        Numeric(MONEY_PRECISION, MONEY_SCALE, asdecimal=True), nullable=False, server_default="0"
+    )
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -472,6 +494,28 @@ class UsageEvent(Base):
             "reference_customer_price IS NULL OR reference_customer_price >= 0",
             name="ck_usage_events_reference_price",
         ),
+        # --- 迁移 0045 ---
+        # 账期必须属于事件自己的租户与项目（INV-8）。
+        ForeignKeyConstraint(
+            ["subscription_period_id", "tenant_id", "project_id"],
+            [
+                "subscription_periods.id",
+                "subscription_periods.tenant_id",
+                "subscription_periods.project_id",
+            ],
+            name="fk_usage_events_subscription_period",
+            ondelete="RESTRICT",
+        ),
+        # 外键的索引，也供按账期汇总抵扣额。
+        Index(
+            "ix_usage_events_subscription_period",
+            "subscription_period_id",
+            "tenant_id",
+            "project_id",
+        ),
+        CheckConstraint(ALLOWANCE_COVERED_CHECK, name="ck_usage_events_allowance_covered"),
+        CheckConstraint(ALLOWANCE_PERIOD_CHECK, name="ck_usage_events_allowance_period"),
+        CheckConstraint(UNPROCESSED_ALLOWANCE_CHECK, name="ck_usage_events_unprocessed_allowance"),
     )
 
 
