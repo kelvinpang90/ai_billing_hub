@@ -709,9 +709,29 @@ def test_ci_runs_the_backend_tests_on_a_pinned_compose() -> None:
     assert env["COMPOSE_PLUGIN_VERSION"] not in run
 
 
+def test_ci_runs_the_deploy_tests_on_the_same_pinned_compose() -> None:
+    """两处装的必须是同一步：版本与校验和只写一处，改了一边另一边不会落下。"""
+    jobs = _ci_jobs()
+    name = "Install the Docker Compose version production runs"
+    installs = {
+        job: [step for step in jobs[job]["steps"] if step.get("name") == name]
+        for job in ("backend-tests", "deploy-tests")
+    }
+    assert len(installs["deploy-tests"]) == 1
+    assert installs["deploy-tests"] == installs["backend-tests"]
+    names = [step.get("name", "") for step in jobs["deploy-tests"]["steps"]]
+    assert names.index(name) < names.index("Deploy tests")
+    ci = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    text = ci.read_text(encoding="utf-8")
+    for value in installs["backend-tests"][0]["env"].values():
+        assert text.count(value) == 1
+
+
 @pytest.mark.parametrize("side", ["backend", "frontend"])
 def test_ci_gate_fails_when_any_of_its_jobs_fails(side: str) -> None:
     """分支保护只认名为 `backend` / `frontend` 的检查，而它们只是汇总 `<名字>-*` 各 job 的结果。
+
+    `backend` 另外汇总 `deploy-tests`：这样它不过就不能合并，又不用改分支保护。
 
     ⚠️ 汇总 job 少了 `if: always()`，上游一失败它就被标成 skipped，而分支保护把 skipped 的
     必需检查当成通过 —— 测试红着也能合并，而且没有任何东西变红。
@@ -721,6 +741,8 @@ def test_ci_gate_fails_when_any_of_its_jobs_fails(side: str) -> None:
     upstream = {name for name in jobs if name.startswith(f"{side}-")} | {"changes"}
 
     assert upstream == {"changes", f"{side}-tests", f"{side}-build"}
+    if side == "backend":
+        upstream.add("deploy-tests")
     assert gate["name"] == side
     assert set(gate["needs"]) == upstream
     assert "always()" in gate["if"]
@@ -728,6 +750,9 @@ def test_ci_gate_fails_when_any_of_its_jobs_fails(side: str) -> None:
     for name in upstream:
         assert f"${{{{ needs.{name}.result }}}}" in env.values(), name
     assert env["CODE_CHANGED"] == "${{ needs.changes.outputs.code }}"
+    if side == "backend":
+        assert env["DEPLOY_CHANGED"] == "${{ needs.changes.outputs.deploy }}"
+        assert env["DEPLOY_RESULT"] == "${{ needs.deploy-tests.result }}"
 
 
 def _ci_jobs() -> dict:
@@ -748,6 +773,54 @@ def test_ci_code_checks_skip_only_on_an_explicit_docs_only_verdict() -> None:
         assert jobs[name]["if"] == "needs.changes.outputs.code != 'false'", name
     for name in ("docs", "scripts", "policy", "secret-scan", "changes"):
         assert "if" not in jobs[name], name
+
+
+def test_ci_deploy_tests_run_every_file_unless_changes_says_no(tmp_path: Path) -> None:
+    """部署集成测试：只有明确的 `deploy=false` 才跳过；每个测试文件一片，由 `changes` 自动列出。"""
+    jobs = _ci_jobs()
+    job, outputs = jobs["deploy-tests"], jobs["changes"]["outputs"]
+
+    assert job["needs"] == "changes"
+    assert job["if"] == "needs.changes.outputs.deploy != 'false'"
+    assert outputs["deploy"] == "${{ steps.scope.outputs.deploy }}"
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"] == {
+        "file": "${{ fromJSON(needs.changes.outputs.deploy-files) }}"
+    }
+    assert outputs["deploy-files"] == "${{ steps.deploy-files.outputs.files }}"
+    assert job["timeout-minutes"] == 20
+    # 不单独要权限：沿用工作流顶层的 contents: read
+    assert "permissions" not in job
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout"))
+    assert checkout["with"]["fetch-depth"] == 0
+    tests = next(step for step in job["steps"] if step.get("name") == "Deploy tests")
+    assert tests["env"] == {"TEST_FILE": "${{ matrix.file }}"}
+    assert 'pytest "$TEST_FILE"' in tests["run"]
+    assert "[0-9]+ skipped" in tests["run"]
+
+    # 真的执行「列出测试文件」那一步
+    step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "deploy-files")
+    bash = shutil.which("bash")
+    assert bash, "the CI step needs bash"
+    output = tmp_path / "github_output"
+    env = {**os.environ, "GITHUB_OUTPUT": output.as_posix()}
+
+    def list_files() -> int:
+        return subprocess.run(
+            [bash, "-e", "-c", step["run"]], cwd=tmp_path, env=env, capture_output=True
+        ).returncode
+
+    directory = tmp_path / "tests" / "deploy"
+    directory.mkdir(parents=True)
+    (directory / "conftest.py").touch()
+    assert list_files() != 0
+    assert not output.exists()
+    (directory / "test_b.py").touch()
+    (directory / "test_a.py").touch()
+    assert list_files() == 0
+    assert output.read_text(encoding="utf-8").strip() == (
+        'files=["tests/deploy/test_a.py", "tests/deploy/test_b.py"]'
+    )
 
 
 def test_ci_frontend_shards_cover_every_test_file() -> None:
@@ -823,7 +896,7 @@ def test_ci_changes_counts_both_sides_of_a_rename(
 
     subprocess.run([bash, "-e", "-c", step["run"]], cwd=repo, env=step_env, check=True)
 
-    assert output.read_text(encoding="utf-8") == "code=true\n"
+    assert output.read_text(encoding="utf-8").splitlines() == ["code=true", "deploy=false"]
 
 
 # (changes 的结果, 它输出的 code, *-tests 的结果, *-build 的结果, 汇总是否通过)
@@ -863,11 +936,54 @@ def test_ci_gate_accepts_a_skip_only_when_changes_asked_for_it(
         "CODE_CHANGED": code,
         "TESTS_RESULT": tests,
         "BUILD_RESULT": build,
+        # 另一个判定保持一致，这里只看代码检查这一半；`frontend` 不读这两个值
+        "DEPLOY_CHANGED": "false",
+        "DEPLOY_RESULT": "skipped",
     }
 
     result = subprocess.run([bash, "-e", "-c", step["run"]], env=env, capture_output=True)
 
     assert (result.returncode == 0) is passes, result.stdout
+
+
+@pytest.mark.parametrize(
+    ("deploy", "result", "passes"),
+    [
+        ("true", "success", True),
+        ("false", "skipped", True),
+        # 输出缺失按「改了部署」处理
+        ("", "success", True),
+        ("true", "failure", False),
+        ("true", "cancelled", False),
+        ("true", "skipped", False),
+        ("", "skipped", False),
+        ("false", "success", False),
+        ("false", "failure", False),
+    ],
+)
+@pytest.mark.parametrize("code", ["true", "false"])
+@pytest.mark.parametrize("changes", ["success", "failure"])
+def test_ci_backend_gate_needs_the_deploy_tests_when_changes_asked_for_them(
+    changes: str, code: str, deploy: str, result: str, passes: bool
+) -> None:
+    """后端那一半全对时，结论只取决于 deploy-tests；`changes` 没成功则一律不过。"""
+    step = _ci_jobs()["backend"]["steps"][0]
+    bash = shutil.which("bash")
+    assert bash, "the CI gate script needs bash"
+    upstream = "skipped" if code == "false" else "success"
+    env = {
+        **os.environ,
+        "CHANGES_RESULT": changes,
+        "CODE_CHANGED": code,
+        "TESTS_RESULT": upstream,
+        "BUILD_RESULT": upstream,
+        "DEPLOY_CHANGED": deploy,
+        "DEPLOY_RESULT": result,
+    }
+
+    done = subprocess.run([bash, "-e", "-c", step["run"]], env=env, capture_output=True)
+
+    assert (done.returncode == 0) is (passes and changes == "success"), done.stdout
 
 
 def test_the_edge_resolves_the_real_client_address() -> None:
