@@ -19722,7 +19722,7 @@ tasks:
     title: 部署测试：旧布局升级、慢请求拖过时限、容器中途退出时请求不丢不重
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：没有坏版本时，边界情况下的请求结果。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-344
     acceptance_criteria:
