@@ -182,8 +182,8 @@ def test_a_fully_covered_event_has_cost_and_allowance_but_no_revenue(rebill_worl
     # 没有月费行：订阅费收入为 0。
     assert income(world) == Decimal(0)
     if is_mysql(world):
-        assert str(totals.prepaid_allowance_covered_amount) == "4.50000000"
-        assert str(customer.prepaid_allowance_covered_amount) == "4.50000000"
+        assert format(totals.prepaid_allowance_covered_amount, "f") == "4.50000000"
+        assert format(customer.prepaid_allowance_covered_amount, "f") == "4.50000000"
     assert_groups_add_up(world)
 
 
@@ -236,8 +236,8 @@ def test_covered_and_overage_split_the_full_price_between_allowance_and_wallet(
     assert a1.prepaid_billable_cost + a1.prepaid_allowance_covered_amount == CHARGE
     if is_mysql(world):
         assert (
-            str(totals.prepaid_billable_cost),
-            str(totals.prepaid_allowance_covered_amount),
+            format(totals.prepaid_billable_cost, "f"),
+            format(totals.prepaid_allowance_covered_amount, "f"),
         ) == (
             "7.50000000",
             "6.00000000",
@@ -258,7 +258,7 @@ def test_the_fee_income_is_the_negated_sum_of_the_fee_rows_only(rebill_world) ->
     assert value == Decimal("42.5")
     assert isinstance(value, Decimal)
     if is_mysql(world):
-        assert str(value) == "42.50000000"
+        assert format(value, "f") == "42.50000000"
     # 月费不进分组与合计的任何用量数字。
     totals = totals_of(world)
     assert (totals.prepaid_billable_cost, totals.prepaid_allowance_covered_amount) == (
@@ -358,7 +358,10 @@ def test_rebill_differences_and_allowance_coexist_in_one_group(rebill_world) -> 
     assert ledger_rows(world, TransactionType.REBILL_DEBIT) == 1
     assert income(world) == Decimal("30")
     if is_mysql(world):
-        assert (str(a1.prepaid_billable_cost), str(a1.prepaid_allowance_covered_amount)) == (
+        assert (
+            format(a1.prepaid_billable_cost, "f"),
+            format(a1.prepaid_allowance_covered_amount, "f"),
+        ) == (
             "8.50000000",
             "1.50000000",
         )
@@ -379,5 +382,5 @@ def test_without_subscriptions_the_allowance_and_the_fee_income_are_zero(rebill_
         assert set(covered_by(world, group_by).values()) == {Decimal(0)}, group_by
     assert income(world) == Decimal(0)
     if is_mysql(world):
-        assert str(totals.prepaid_allowance_covered_amount) == "0.00000000"
+        assert format(totals.prepaid_allowance_covered_amount, "f") == "0.00000000"
     assert_groups_add_up(world)
