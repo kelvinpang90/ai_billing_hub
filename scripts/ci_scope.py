@@ -15,7 +15,11 @@ docs/runbook.md 与 docs/adr/ADR-0008-sst-tax-treatment.md，都不在清单里�
 （LINTED_SUFFIXES 与 pyproject.toml）也不跳过（Claude 审查 #731 发现）。
 
 `deploy`：部署集成测试（tests/deploy，每个文件约 7 到 15 分钟）跑不跑。
-PR 改到 DEPLOY_* 里的文件才跑。
+PR 改到 DEPLOY_* 里的文件才跑。应用代码只列两个：`app/main.py` 管启动与退出，
+`app/ai_api/anthropic_provider.py` 里的供应商地址由 tests/deploy/versions.py 改写，
+写法一变测试镜像就构建失败。
+`alembic/` 不列：测试里前后两版的迁移相同，查不出新迁移与旧代码不兼容，那由
+tests/backend/test_migration_rules.py 与部署时的兼容检查管。
 推到 main 不跑：分支保护要求 PR 分支最新，合并后的内容就是测过的内容。
 别的事件、或 PR 的改动列表是空的，说明判定不正常，照跑。
 """
@@ -41,6 +45,8 @@ DEPLOY_FILES = frozenset(
         "frontend/nginx.conf",
         ".github/workflows/ci.yml",
         "scripts/ci_scope.py",
+        "app/main.py",
+        "app/ai_api/anthropic_provider.py",
     }
 )
 DEPLOY_COMPOSE_FILE = re.compile(r"docker-compose[^/]*\.yml")

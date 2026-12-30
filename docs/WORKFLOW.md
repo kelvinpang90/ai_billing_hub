@@ -276,7 +276,7 @@ BILLING_TEST_REDIS_URL="redis://127.0.0.1:16379/0" python -m pytest
 
 **只改登记 / 收尾类文档的 PR 跳过代码检查。**PR 改动的文件全部落在 `.platform/`、`docs/TODO.md`、`docs/design/`、`docs/adr/README.md`（ruff 会检查的 `.py` / `.pyi` / `.ipynb` / `pyproject.toml` 除外）时，`changes` job 输出 `code=false`，`backend-tests`、`backend-build`、`frontend-tests`、`frontend-build` 都不跑。这时 `backend` 与 `frontend` 要求各自汇总的两类 job 都是 skipped，否则仍要求 success；`changes` 自己没成功，这两个汇总也不过。清单在 `scripts/ci_scope.py`，有测试开始读清单里的文件时要把它拿掉。推到 `main` 一律跑全量（`deploy-tests` 除外，见下一段）。
 
-**改到部署相关文件的 PR 才跑部署集成测试。**`deploy-tests` 用真实容器跑整份部署脚本，部署期间持续发 AI 请求，`tests/deploy/test_*.py` 每个文件一片，单片目标 15 分钟以内。只在 PR 改到这些文件时运行：`deploy/`、`tests/deploy/`、根目录与 `frontend/` 下的 `Dockerfile` 和 `.dockerignore`、`docker-compose*.yml`、`frontend/nginx.conf`、`.github/workflows/ci.yml`、`scripts/ci_scope.py`。`changes` 输出 `deploy=false` 时，`backend` 要求它是 skipped，否则要求 success。推到 `main` 不跑：分支保护要求 PR 分支最新，合并后的内容就是测过的内容。它不在上面的本地必跑清单里；本机怎么跑见 `tests/deploy/conftest.py` 文件头。
+**改到部署相关文件的 PR 才跑部署集成测试。**`deploy-tests` 用真实容器跑整份部署脚本，部署期间持续发 AI 请求，`tests/deploy/test_*.py` 每个文件一片，单片目标 15 分钟以内。只在 PR 改到这些文件时运行：`deploy/`、`tests/deploy/`、根目录与 `frontend/` 下的 `Dockerfile` 和 `.dockerignore`、`docker-compose*.yml`、`frontend/nginx.conf`、`.github/workflows/ci.yml`、`scripts/ci_scope.py`、`app/main.py`、`app/ai_api/anthropic_provider.py`。`changes` 输出 `deploy=false` 时，`backend` 要求它是 skipped，否则要求 success。推到 `main` 不跑：分支保护要求 PR 分支最新，合并后的内容就是测过的内容。它不在上面的本地必跑清单里；本机怎么跑见 `tests/deploy/conftest.py` 文件头。
 
 **这里是命令清单的唯一出处。**`CLAUDE.md`、`README.md`、PR 模板的自检行只链接到这里，不再各抄一份。
 

@@ -101,6 +101,8 @@ class DeployTestsNeededTest(unittest.TestCase):
             "frontend/nginx.conf",
             ".github/workflows/ci.yml",
             "scripts/ci_scope.py",
+            "app/main.py",
+            "app/ai_api/anthropic_provider.py",
         ):
             with self.subTest(path=path):
                 paths = ["docs/TODO.md", path]
@@ -110,7 +112,9 @@ class DeployTestsNeededTest(unittest.TestCase):
 
     def test_other_files_do_not(self) -> None:
         for path in (
-            "app/main.py",
+            "app/api/health.py",
+            "app/ai_api/models.py",
+            "alembic/versions/0044_x.py",
             "pyproject.toml",
             "frontend/src/main.tsx",
             "tests/backend/test_deploy_network.py",
@@ -124,6 +128,7 @@ class DeployTestsNeededTest(unittest.TestCase):
             "docs/docker-compose.yml",
             "docker-compose.md",
             "docker-compose/x.yml",
+            "tests/app/main.py",
             "nginx.conf",
         ):
             with self.subTest(path=path):
@@ -154,7 +159,7 @@ class MainTest(unittest.TestCase):
             "code=false\ndeploy=false\n",
         )
         self.assertEqual(
-            self.run_main("pull_request", "app/main.py\n"), "code=true\ndeploy=false\n"
+            self.run_main("pull_request", "app/config.py\n"), "code=true\ndeploy=false\n"
         )
         self.assertEqual(
             self.run_main("pull_request", "deploy/deploy.sh\n"), "code=true\ndeploy=true\n"
