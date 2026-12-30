@@ -1,4 +1,4 @@
-"""scripts/ci_scope.py（文档 PR 跳过代码检查的判定）的回归。"""
+"""scripts/ci_scope.py（跳过代码检查、跳过部署集成测试的判定）的回归。"""
 
 from __future__ import annotations
 
@@ -84,6 +84,63 @@ class CodeChecksNeededTest(unittest.TestCase):
         self.assertTrue(ci_scope.code_checks_needed("pull_request", ["", "  "]))
 
 
+class DeployTestsNeededTest(unittest.TestCase):
+    def test_files_the_deploy_depends_on_run_them(self) -> None:
+        for path in (
+            "deploy/deploy.sh",
+            "deploy/lib/rollout.sh",
+            "deploy/nginx/billing.conf",
+            "tests/deploy/test_normal.py",
+            "tests/deploy/stack.py",
+            "Dockerfile",
+            ".dockerignore",
+            "docker-compose.yml",
+            "docker-compose.prod.yml",
+            "frontend/Dockerfile",
+            "frontend/.dockerignore",
+            "frontend/nginx.conf",
+            ".github/workflows/ci.yml",
+            "scripts/ci_scope.py",
+        ):
+            with self.subTest(path=path):
+                paths = ["docs/TODO.md", path]
+                self.assertTrue(ci_scope.deploy_tests_needed("pull_request", paths))
+                # 部署相关文件都不在「只改文档」的清单里，两个判定不会互相矛盾
+                self.assertTrue(ci_scope.code_checks_needed("pull_request", [path]))
+
+    def test_other_files_do_not(self) -> None:
+        for path in (
+            "app/main.py",
+            "pyproject.toml",
+            "frontend/src/main.tsx",
+            "tests/backend/test_deploy_network.py",
+            "docs/deployment.md",
+            ".platform/tasks.yaml",
+            ".github/workflows/deploy.yml",
+            # 名字像，但不是那几个文件
+            "docs/deploy/x.md",
+            "deploy.md",
+            "docs/Dockerfile",
+            "docs/docker-compose.yml",
+            "docker-compose.md",
+            "docker-compose/x.yml",
+            "nginx.conf",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(ci_scope.deploy_tests_needed("pull_request", [path]))
+
+    def test_a_push_to_main_does_not(self) -> None:
+        self.assertFalse(ci_scope.deploy_tests_needed("push", []))
+        self.assertFalse(ci_scope.deploy_tests_needed("push", ["deploy/deploy.sh"]))
+
+    def test_an_unclear_input_runs_them(self) -> None:
+        self.assertTrue(ci_scope.deploy_tests_needed("pull_request", []))
+        self.assertTrue(ci_scope.deploy_tests_needed("pull_request", ["", "  "]))
+        for event in ("", "workflow_dispatch", "pull_request_target"):
+            with self.subTest(event=event):
+                self.assertTrue(ci_scope.deploy_tests_needed(event, ["docs/TODO.md"]))
+
+
 class MainTest(unittest.TestCase):
     def run_main(self, event: str, stdin: str) -> str:
         out = io.StringIO()
@@ -91,17 +148,26 @@ class MainTest(unittest.TestCase):
             self.assertEqual(ci_scope.main(["--event", event]), 0)
         return out.getvalue()
 
-    def test_prints_one_github_output_line(self) -> None:
+    def test_prints_one_github_output_line_per_decision(self) -> None:
         self.assertEqual(
-            self.run_main("pull_request", ".platform/tasks.yaml\ndocs/TODO.md\n"), "code=false\n"
+            self.run_main("pull_request", ".platform/tasks.yaml\ndocs/TODO.md\n"),
+            "code=false\ndeploy=false\n",
         )
-        self.assertEqual(self.run_main("pull_request", "app/main.py\n"), "code=true\n")
-        self.assertEqual(self.run_main("push", ""), "code=true\n")
+        self.assertEqual(
+            self.run_main("pull_request", "app/main.py\n"), "code=true\ndeploy=false\n"
+        )
+        self.assertEqual(
+            self.run_main("pull_request", "deploy/deploy.sh\n"), "code=true\ndeploy=true\n"
+        )
+        self.assertEqual(self.run_main("push", ""), "code=true\ndeploy=false\n")
 
     def test_tolerates_windows_line_endings(self) -> None:
         self.assertEqual(
             self.run_main("pull_request", ".platform/tasks.yaml\r\ndocs/TODO.md\r\n"),
-            "code=false\n",
+            "code=false\ndeploy=false\n",
+        )
+        self.assertEqual(
+            self.run_main("pull_request", "Dockerfile\r\n"), "code=true\ndeploy=true\n"
         )
 
 

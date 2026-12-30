@@ -1706,8 +1706,9 @@ compose 为了按新定义重建网络，**先停掉它要起的那个容器**�
 迁移仍然排在应用容器之前，顺序没变。
 
 **升级生产的 compose 之前先改 CI**：compose 遇到网络定义改动时怎么反应，各版本不同（设计闸门 #916 §2.5），
-`tests/backend/test_deploy_network.py` 用真实 compose 验证部署脚本的判断与换法。CI 装的是与生产相同的版本，
-版本号与校验和只写在 `.github/workflows/ci.yml` 的「Install the Docker Compose version production runs」一步。
+`tests/backend/test_deploy_network.py` 用真实 compose 验证部署脚本的判断与换法，`tests/deploy` 用它跑整份部署脚本。
+CI 装的是与生产相同的版本，版本号与校验和只写在 `.github/workflows/ci.yml` 的 `backend-tests` 里
+「Install the Docker Compose version production runs」一步，`deploy-tests` 用 YAML 锚点引用同一步。
 生产要升级 compose 时，先把那两个值改成新版本、开 PR 让测试重跑一遍，通过后再升级生产；没通过就先别升级。
 
 **这次真正值钱的地方**：这是新上线的巡检**第一次逮到真事故** ——

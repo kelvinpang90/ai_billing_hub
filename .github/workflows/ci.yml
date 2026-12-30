@@ -54,12 +54,14 @@ jobs:
 
   # 只改登记 / 收尾类文档的 PR 跳过代码检查（backend-tests、backend-build、frontend-tests、
   # frontend-build）。
-  # 判定与可跳过的文件清单在 scripts/ci_scope.py；推到 main 一律跑全量。
+  # 判定与可跳过的文件清单在 scripts/ci_scope.py；推到 main 一律跑全量（部署集成测试除外，见 deploy-tests）。
   changes:
     name: changes
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.scope.outputs.code }}
+      deploy: ${{ steps.scope.outputs.deploy }}
+      deploy-files: ${{ steps.deploy-files.outputs.files }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,7 +70,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Decide whether the code checks run
+      - name: Decide which checks run
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -84,12 +86,24 @@ jobs:
           fi
           cat "$RUNNER_TEMP/changed.txt"
           python scripts/ci_scope.py --event "$EVENT_NAME" < "$RUNNER_TEMP/changed.txt" | tee -a "$GITHUB_OUTPUT"
+      - name: List the deploy test files
+        # deploy-tests 每个文件一片，加文件不用改工作流。列不出来就在这里失败：空矩阵会让那个 job 不跑
+        id: deploy-files
+        run: |
+          files="$(python -c 'import json, pathlib; print(json.dumps(sorted(p.as_posix() for p in pathlib.Path("tests/deploy").glob("test_*.py"))))')"
+          if [ "$files" = "[]" ]; then
+            echo "::error::No tests/deploy/test_*.py found."
+            exit 1
+          fi
+          echo "files=$files" | tee -a "$GITHUB_OUTPUT"
 
-  # 后端检查拆成三类 job 并行，再由名为 `backend` 的汇总 job 给出一个结论：
+  # 后端检查拆成几类 job 并行，再由名为 `backend` 的汇总 job 给出一个结论：
   #   backend-tests（分片 × N）：pytest。每片有自己的 runner 与 MySQL / Redis，按用例轮流分配
   #   backend-build：lint、打包冒烟、compose 构建。不需要数据库，与测试同时跑
-  #   backend：只看 changes 与前两类的结果。分支保护与 scripts/codex-review.ps1 的准入名单都按这个名字找它
-  # 前两类只在 changes 明确判定 code=false 时跳过；输出缺失或异常一律照跑。
+  #   deploy-tests（每个文件一片）：用真实容器跑整份部署脚本。只在改到部署相关文件的 PR 里跑
+  #   backend：只看 changes 与前三类的结果。分支保护与 scripts/codex-review.ps1 的准入名单都按这个名字找它
+  # 前两类只在 changes 明确判定 code=false 时跳过，deploy-tests 只在明确判定 deploy=false 时跳过；
+  # 输出缺失或异常一律照跑。
   backend-tests:
     name: backend-tests (${{ matrix.shard }})
     needs: changes
@@ -169,7 +183,9 @@ jobs:
           docker logs ci-mysql
           docker logs ci-redis
           exit 1
-      - name: Install the Docker Compose version production runs
+      - &install-compose
+        name: Install the Docker Compose version production runs
+        # backend-tests 与 deploy-tests 共用这一步（YAML 锚点）。
         # tests/backend/test_deploy_network.py 验的是 compose 自己的行为（改了网络定义时预演说什么、
         # 真跑做什么），不同版本反应不同，所以必须与生产同一个版本。
         # ⚠️ 版本与校验和只写在这里。生产升级 compose 时同步改这两个值并重跑（docs/deployment.md §9.6）。
@@ -200,6 +216,43 @@ jobs:
         run: |
           set -o pipefail
           python -m pytest -ra -n auto --durations=30 | tee pytest-output.txt
+          if grep -qE '[0-9]+ skipped' pytest-output.txt; then
+            echo "::error::Tests were skipped in CI; every test must run here."
+            exit 1
+          fi
+
+  # 真起整套容器、跑整份部署脚本，部署期间持续发 AI 请求（设计闸门 #916 §7）。单片目标 15 分钟以内。
+  deploy-tests:
+    name: deploy-tests (${{ matrix.file }})
+    needs: changes
+    if: needs.changes.outputs.deploy != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.changes.outputs.deploy-files) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 测试从 git 取文件、部署脚本从 git 读迁移，浅克隆不够
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend and dev tooling
+        run: |
+          python -m pip install --disable-pip-version-check uv
+          python -m uv pip install --system -e ".[dev]"
+      - *install-compose
+      - name: Deploy tests
+        # 没有 docker 时整组会安静地 skip，所以与 backend-tests 一样把 skip 判成失败。
+        # -s：打出每个场景的请求数、失败数与耗时。
+        env:
+          TEST_FILE: ${{ matrix.file }}
+        run: |
+          set -o pipefail
+          python -m pytest "$TEST_FILE" -ra -s --durations=0 | tee pytest-output.txt
           if grep -qE '[0-9]+ skipped' pytest-output.txt; then
             echo "::error::Tests were skipped in CI; every test must run here."
             exit 1
@@ -246,26 +299,32 @@ jobs:
 
   backend:
     name: backend
-    needs: [changes, backend-tests, backend-build]
+    needs: [changes, backend-tests, backend-build, deploy-tests]
     # ⚠️ 必须 always()：不加的话上游一失败，这个 job 就被标成 skipped，而分支保护把
     # skipped 的必需检查当成通过 —— 测试红着也能合并。tests/backend/test_compose.py 钉住这一点。
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every backend job succeeded, or was skipped for a docs-only PR
+      - name: Every backend job succeeded, or was skipped because changes said so
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           TESTS_RESULT: ${{ needs.backend-tests.result }}
           BUILD_RESULT: ${{ needs.backend-build.result }}
+          DEPLOY_CHANGED: ${{ needs.changes.outputs.deploy }}
+          DEPLOY_RESULT: ${{ needs.deploy-tests.result }}
         # 判定 job 本身必须成功；只有它明确输出 code=false 时，两类后端 job 才必须是 skipped，
-        # 否则必须是 success。跳过与否以判定为准，不以上游的实际结果反推。
+        # 否则必须是 success。deploy-tests 对 deploy=false 同理。
+        # 跳过与否以判定为准，不以上游的实际结果反推。
         run: |
           echo "changes: $CHANGES_RESULT (code=$CODE_CHANGED), backend-tests: $TESTS_RESULT, backend-build: $BUILD_RESULT"
+          echo "deploy-tests: $DEPLOY_RESULT (deploy=$DEPLOY_CHANGED)"
           test "$CHANGES_RESULT" = success
           if [ "$CODE_CHANGED" = false ]; then expected=skipped; else expected=success; fi
           test "$TESTS_RESULT" = "$expected"
           test "$BUILD_RESULT" = "$expected"
+          if [ "$DEPLOY_CHANGED" = false ]; then expected=skipped; else expected=success; fi
+          test "$DEPLOY_RESULT" = "$expected"
 
   # 前端检查与后端同一套拆法：frontend-tests（分片 × N）跑 vitest，frontend-build 跑 lint、
   # 类型检查与构建，再由名为 `frontend` 的汇总 job 给出一个结论（分支保护按这个名字找它）。
