@@ -17290,7 +17290,7 @@ tasks:
     title: 订阅第一层：新建订阅、账期、额度变化三张表和防改触发器
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S2a：迁移 0044 与模型，没有写入方。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-301
     acceptance_criteria:
