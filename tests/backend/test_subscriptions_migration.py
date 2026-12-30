@@ -1,6 +1,6 @@
 """0044_subscriptions（设计闸门 #952 v9 §2.1 前三张表、§4「数据库约束」、§7、§8；AIH-TASK-302）.
 
-Without a database: the chain and the head; the migration's frozen literals and the model declare
+Without a database: the chain; the migration's frozen literals and the model declare
 the same columns, indexes, foreign keys and checks in the same order; the `--sql` upgrade is three
 tables and four triggers, and the offline downgrade refuses.
 
@@ -100,13 +100,12 @@ _ALL_HEADS = [
 # --- no database ---------------------------------------------------------------------------
 
 
-def test_0044_follows_0043_and_is_the_head() -> None:
+def test_0044_follows_0043() -> None:
     migration = _migration()
 
     assert (migration.revision, migration.down_revision) == (_REVISION, _DOWN_REVISION)
     # `alembic_version.version_num` is VARCHAR(32).
     assert len(migration.revision) <= 32
-    assert _scripts().get_current_head() == _REVISION
 
 
 def _model_column(column: sa.Column) -> tuple[str, str, str, str]:

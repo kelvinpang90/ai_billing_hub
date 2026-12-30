@@ -151,7 +151,7 @@
 13. 迁移含生产锁表、备份、失败处理分析。另按设计闸门 #916 v11 §2.6 核对三点（`tests/backend/test_migration_rules.py` 查得出的会让 CI 红，下面写明的那部分查不出、靠审查）：
     - **收紧约束也要写 `SAFE_AFTER`**：加 NOT NULL、加或收紧 CHECK、加唯一约束、加外键、改窄列类型或长度……线上正在跑的旧版本可能还在写不满足新约束的数据，和删列一样危险。静态测试只认得删列、删表、改名，**收紧查不出来**；收紧约束却没写 `SAFE_AFTER` 是阻断项
     - **删除类改动拆成两次部署**：删列、删表、改名、收紧约束，先合并并部署「不再用旧结构」的代码，再合并删除它的迁移。迁移文件模块级独占一行、顶格写 `SAFE_AFTER = "<40 位小写十六进制提交 SHA>"`（双引号、等号两边各一个空格、行尾不带注释，全文件别处不再出现这个名字），SHA 是前一次改动合并到 `main` 的提交；`deploy.sh` 按这一行原文检查线上每个版本都已包含它。同一个 PR 里既停用又删除是阻断项
-    - **AI 请求路径用到的表只许在线改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、`ai_models`、`ai_model_aliases`、`ai_usage_outbox`。改它们必须用 `op.execute` 的字面 SQL，写明 `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`；同一个迁移只许这一条 DDL（MySQL 的 DDL 不能回滚）。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，可以不写，但同样只许一条（前两种还要 `SAFE_AFTER`）。不许 `TRUNCATE`，不许关 `foreign_key_checks`，所以给这些表加外键、加 CHECK 目前做不了，要先升设计版本。按方言分支只认 `if op.get_bind().dialect.name == 'mysql':`，SQLite 分支可以用 op 方法
+    - **AI 请求路径用到的表只许在线改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、`ai_models`、`ai_model_aliases`、`ai_usage_outbox`、`project_subscriptions`。改它们必须用 `op.execute` 的字面 SQL，写明 `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`；同一个迁移只许这一条 DDL（MySQL 的 DDL 不能回滚）。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，可以不写，但同样只许一条（前两种还要 `SAFE_AFTER`）。不许 `TRUNCATE`，不许关 `foreign_key_checks`，所以给这些表加外键、加 CHECK 目前做不了，要先升设计版本。按方言分支只认 `if op.get_bind().dialect.name == 'mysql':`，SQLite 分支可以用 op 方法
 14. 有监控、告警归属、runbook 覆盖
 15. 量大的功能有性能与延迟目标验证
 
