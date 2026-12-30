@@ -56,7 +56,7 @@ WALLET_CURRENCY: Final = "MYR"
 
 
 class TransactionType(enum.StrEnum):
-    """spec §8 的九种。"""
+    """spec §8 的九种，加订阅月费（设计闸门 #952 v9 §2.1）。"""
 
     TOPUP = "TOPUP"
     AI_USAGE = "AI_USAGE"
@@ -68,6 +68,8 @@ class TransactionType(enum.StrEnum):
     REFUND_ADJUSTMENT = "REFUND_ADJUSTMENT"
     BONUS = "BONUS"
     SYSTEM_CORRECTION = "SYSTEM_CORRECTION"
+    # 一个账期的月费，扣款。月费为 0 时不写账本行。
+    SUBSCRIPTION_FEE = "SUBSCRIPTION_FEE"
 
 
 class ReferenceType(enum.StrEnum):
@@ -78,9 +80,11 @@ class ReferenceType(enum.StrEnum):
     ADMIN_ADJUSTMENT = "ADMIN_ADJUSTMENT"
     REBILL = "REBILL"
     SYSTEM = "SYSTEM"
+    # `reference_id` 是账期的 `public_id`：一个账期只收一次月费。
+    SUBSCRIPTION_PERIOD = "SUBSCRIPTION_PERIOD"
 
 
-# 类型 ↔ 符号。三组互不相交且覆盖全部九种（test_wallet_rules.py 钉住）。
+# 类型 ↔ 符号。三组互不相交且覆盖全部类型（test_wallet_rules.py 钉住）。
 CREDIT_TYPES: Final = frozenset(
     {
         TransactionType.TOPUP,
@@ -95,6 +99,7 @@ DEBIT_TYPES: Final = frozenset(
         TransactionType.ADJUSTMENT_DEBIT,
         TransactionType.REBILL_DEBIT,
         TransactionType.REFUND_ADJUSTMENT,
+        TransactionType.SUBSCRIPTION_FEE,
     }
 )
 # 系统更正可正可负，只要求非零。
@@ -111,6 +116,7 @@ REFERENCE_TYPE_FOR: Final = {
     TransactionType.REBILL_CREDIT: ReferenceType.REBILL,
     TransactionType.REBILL_DEBIT: ReferenceType.REBILL,
     TransactionType.SYSTEM_CORRECTION: ReferenceType.SYSTEM,
+    TransactionType.SUBSCRIPTION_FEE: ReferenceType.SUBSCRIPTION_PERIOD,
 }
 
 # 调账与系统更正：原因必填（spec §8、§60），并与一条审计同事务写入。
@@ -132,7 +138,8 @@ def _reference_check() -> str:
 
 
 # ⚠️ 数据库 CHECK 由上面这几组映射**生成**，repository 的校验读的也是它们 ——
-# 两层只有一份定义。迁移 0006 里是冻结的字面量，test_migrations.py 比对两边。
+# 两层只有一份定义。迁移 0006 里是冻结的字面量，test_migrations.py 比对两边；符号与来源两条由
+# 0046 换成现在的样子，test_subscription_ledger_migration.py 比对。
 SIGN_CHECK: Final = " OR ".join(
     f"(transaction_type IN ({_quoted(kinds)}) AND amount {operator} 0)"
     for kinds, operator in ((CREDIT_TYPES, ">"), (DEBIT_TYPES, "<"), (NONZERO_TYPES, "<>"))

@@ -1,6 +1,6 @@
 """0045_usage_allowance（设计闸门 #952 v9 §2.1「usage_events 加两列」、INV-6、INV-8；AIH-TASK-303）.
 
-Without a database: the chain and the head; the migration's frozen literals are what the model
+Without a database: the chain; the migration's frozen literals are what the model
 declares; the `--sql` upgrade is one statement and the offline downgrade refuses.
 
 On SQLite and MySQL: each check refuses the row it is there for, the edge rows next to them are
@@ -75,13 +75,12 @@ def _ddl(statements: list[str]) -> list[str]:
 # --- no database ---------------------------------------------------------------------------
 
 
-def test_0045_follows_0044_and_is_the_head() -> None:
+def test_0045_follows_0044() -> None:
     migration = _migration()
 
     assert (migration.revision, migration.down_revision) == (_REVISION, _DOWN_REVISION)
     # `alembic_version.version_num` is VARCHAR(32).
     assert len(migration.revision) <= 32
-    assert _scripts().get_current_head() == _REVISION
 
 
 def test_0045_declares_what_the_model_declares() -> None:

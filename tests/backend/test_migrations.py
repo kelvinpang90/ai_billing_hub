@@ -805,7 +805,11 @@ def test_0006_checks_are_the_ones_the_models_declare() -> None:
     later = set(_load_0009()._CHECKS) | {"ck_tenants_billing_mode"}
     model = {name: check for name, check in _model_checks().items() if name not in later}
 
-    assert from_migration == model
+    assert set(from_migration) == set(model)
+    # 0046 换掉了这两条，现在的条件由 test_subscription_ledger_migration.py 比对。
+    replaced = {"ck_wallet_transactions_sign", "ck_wallet_transactions_reference_type"}
+    for name in set(model) - replaced:
+        assert from_migration[name] == model[name], name
     # tenants 3 条、wallets 1 条、wallet_transactions 5 条。
     assert len(from_migration) == 9
 
