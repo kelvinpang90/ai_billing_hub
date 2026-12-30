@@ -19779,7 +19779,7 @@ tasks:
     title: 部署测试：新版本是坏的、或开始时就有接口不健康，AI 照常可用
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：换坏与不健康。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-344
     acceptance_criteria:
