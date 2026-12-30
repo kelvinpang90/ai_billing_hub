@@ -715,8 +715,8 @@ def test_a_closed_tenant_refuses_every_transaction_type(factory, kind: Transacti
     assert all_audit_count(factory) == audit_count
 
 
-def test_all_nine_transaction_types_are_covered() -> None:
-    assert len(TransactionType) == 9
+def test_all_ten_transaction_types_are_covered() -> None:
+    assert len(TransactionType) == 10
 
 
 def test_a_closed_tenant_still_replays_what_was_posted_before(factory) -> None:

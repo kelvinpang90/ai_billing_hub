@@ -54,7 +54,6 @@ from alembic import command
 from app.models.base import Base
 from app.models.notifications import (
     THRESHOLD_CHECK,
-    TYPE_CHECK,
     Notification,
     NotificationType,
 )
@@ -71,6 +70,22 @@ _REVISION = "0028_notifications"
 _DOWN_REVISION = "0027_wallet_tx_created_index"
 _MIGRATION = pathlib.Path("alembic/versions/20261028_0028_notifications.py")
 _TABLE = "notifications"
+
+# 0046_subscription_ledger (AIH-TASK-304) replaces the type check and adds these; they are left out
+# of every comparison here and tested in test_subscription_ledger_migration.py.
+_FROM_0046 = {
+    "project_id",
+    "ix_notifications_project",
+    "fk_notifications_project",
+    "ck_notifications_project",
+}
+# The three types of 0028, as its check has them.
+_TYPES_0028 = [
+    NotificationType.LOW_BALANCE,
+    NotificationType.SUSPENDED,
+    NotificationType.REACTIVATED,
+]
+TYPE_CHECK = "notification_type IN ('LOW_BALANCE', 'SUSPENDED', 'REACTIVATED')"
 
 # Design §2 "数据库".
 _DESIGN_COLUMNS = {
@@ -168,7 +183,8 @@ def _model_type_text(column: sqlalchemy.Column) -> str:
 
 
 def _model_shape() -> dict[str, object]:
-    """The model's columns, indexes, foreign key and check names, shaped like the migration's."""
+    """The model's columns, indexes, foreign key and check names, shaped like the migration's,
+    without what 0046 adds."""
     table = Notification.__table__
     indexes: dict[str, tuple[tuple[str, ...], bool]] = {}
     checks: set[str] = set()
@@ -188,11 +204,12 @@ def _model_shape() -> dict[str, object]:
         )
         for key in table.foreign_key_constraints
     }
+    columns = {c.name: (_model_type_text(c), bool(c.nullable)) for c in table.columns}
     return {
-        "columns": {c.name: (_model_type_text(c), bool(c.nullable)) for c in table.columns},
-        "indexes": indexes,
-        "foreign_keys": foreign_keys,
-        "checks": checks,
+        "columns": {name: c for name, c in columns.items() if name not in _FROM_0046},
+        "indexes": {name: i for name, i in indexes.items() if name not in _FROM_0046},
+        "foreign_keys": {name: k for name, k in foreign_keys.items() if name not in _FROM_0046},
+        "checks": checks - _FROM_0046,
     }
 
 
@@ -282,7 +299,7 @@ def test_0028_shape_is_the_design_and_the_models() -> None:
 
     assert migration._TABLE == Notification.__tablename__ == _TABLE
     assert migration._COLUMNS == _DESIGN_COLUMNS == model["columns"]
-    assert list(migration._COLUMNS) == [c.name for c in Notification.__table__.columns]
+    assert list(migration._COLUMNS) == list(model["columns"])
     assert migration._INDEXES == _DESIGN_INDEXES == model["indexes"]
     assert migration._FOREIGN_KEYS == _DESIGN_FOREIGN_KEYS == model["foreign_keys"]
     assert set(migration._CHECKS) == _DESIGN_CHECKS == model["checks"]
@@ -300,22 +317,20 @@ def test_0028_index_and_check_order_is_the_models() -> None:
         if isinstance(arg, UniqueConstraint | CheckConstraint | sqlalchemy.Index)
     ]
 
-    assert declared == [*migration._INDEXES, *migration._CHECKS]
+    kept = [name for name in declared if name not in _FROM_0046]
+    assert kept == [*migration._INDEXES, *migration._CHECKS]
 
 
 def test_0028_checks_are_the_ones_the_model_declares() -> None:
-    """Same conditions in the migration and on the model (whitespace aside); the type check
-    allows exactly the enum's three values; the threshold check is two OR'd branches."""
+    """Same threshold condition in the migration and on the model (whitespace aside), two OR'd
+    branches; the type check allows the first three values of the enum (0046 adds the others)."""
     migration = _load()
 
-    assert {name: _normalised(c) for name, c in migration._CHECKS.items()} == _model_check_texts()
-    assert [member.value for member in NotificationType] == [
-        "LOW_BALANCE",
-        "SUSPENDED",
-        "REACTIVATED",
-    ]
-    allowed = ", ".join(f"'{member.value}'" for member in NotificationType)
-    assert _normalised(TYPE_CHECK) == _normalised(f"notification_type IN ({allowed})")
+    from_migration = {name: _normalised(c) for name, c in migration._CHECKS.items()}
+    assert from_migration[_THRESHOLD_CHECK] == _model_check_texts()[_THRESHOLD_CHECK]
+    assert list(NotificationType)[:3] == _TYPES_0028
+    allowed = ", ".join(f"'{member.value}'" for member in _TYPES_0028)
+    assert from_migration[_TYPE_CHECK] == _normalised(f"notification_type IN ({allowed})")
     assert _normalised(THRESHOLD_CHECK) == _normalised(
         "(notification_type = 'LOW_BALANCE' AND threshold IS NOT NULL)"
         " OR (notification_type <> 'LOW_BALANCE' AND threshold IS NULL)"
@@ -767,7 +782,7 @@ def test_0028_sqlite_tables_get_the_indexes_and_the_foreign_key() -> None:
             str(unique["name"]): tuple(unique["column_names"])
             for unique in inspector.get_unique_constraints(_TABLE)
         }
-        [key] = inspector.get_foreign_keys(_TABLE)
+        [key] = [k for k in inspector.get_foreign_keys(_TABLE) if k["name"] not in _FROM_0046]
 
     assert indexes["ix_notifications_tenant_occurred"] == (("tenant_id", "source_outbox_id"), False)
     assert uniques == {

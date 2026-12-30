@@ -38,7 +38,11 @@ from test_usage_billing import TEST_DATABASE_URL, Tenancy, _mysql_factory
 from app.api import customer as customer_api
 from app.api.auth import CustomerPrincipal
 from app.models.auth import DomainOutbox
-from app.models.notifications import Notification, NotificationType
+from app.models.notifications import (
+    PROJECT_NOTIFICATION_TYPES,
+    Notification,
+    NotificationType,
+)
 from app.models.tenancy import AccountStatus, Tenant
 from app.models.wallet import REFERENCE_TYPE_FOR, TransactionType
 from app.repositories import wallet as wallet_repository
@@ -144,6 +148,7 @@ def add(
                 occurred_at=occurred_at,
                 created_at=created_at,
                 read_at=read_at,
+                project_id=tenant.project_id if kind in PROJECT_NOTIFICATION_TYPES else None,
             )
         )
         session.commit()
