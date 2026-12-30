@@ -14,7 +14,8 @@ compose 里钉死的那一段：nginx 的访问名单与应用的可信代理都
 
 脚本发出的 docker 命令都经过 PATH 上的一个包装：按顺序记录、转发；`image prune` 只记录不转发，免得
 清掉开发机上别的镜像。包装还能在第 N 条匹配的命令返回之后，对部署脚本的整个进程组（含它自己）发
-SIGKILL，用来模拟部署中途断开（`Kill`）。
+SIGKILL，用来模拟部署中途断开（`Kill`）。命令一开始就记下来，所以用例能在某条命令执行期间做事（`On`），
+再配合容器事件（`Stack.events`）知道容器是什么时候停下的。
 
 清理只按自己的项目名与标签删；口令、密钥都是这次运行现造的，打印日志前会抹掉。
 """
@@ -25,6 +26,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -32,15 +34,17 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import provider
 import yaml
-from load import Target
+from load import Load, Result, Target, ask
 from versions import API_ROLE_VARIABLE, LABEL, Version, Versions, run
 
 HERE = Path(__file__).resolve().parent
@@ -51,6 +55,7 @@ HOST = "127.0.0.1"
 MODEL = "claude-haiku-5-5"
 DEPLOY_TIMEOUT_SECONDS = 900
 APIS = ("api", "api-b")
+ALIAS = "billing_api"  # 两个接口容器共用的名字，边缘 nginx 按它转发
 
 _WRAPPER = """\
 #!/usr/bin/env bash
@@ -236,6 +241,47 @@ print("seeded")
 """
 
 
+# 客户门户的账号与一张访问令牌。令牌只有 10 分钟寿命，所以每次要用时现签。
+_CUSTOMER_TOKEN = """
+import datetime as dt
+
+from sqlalchemy import select
+
+from app.core.config import get_settings
+from app.core.database import create_database_engine, create_session_factory
+from app.core.tokens import issue_access_token
+from app.models.auth import User, UserRole, UserStatus
+from app.models.tenancy import Tenant
+
+settings = get_settings()
+now = dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0)
+with create_session_factory(create_database_engine(settings))() as session:
+    user = session.scalar(select(User).where(User.role == UserRole.CUSTOMER))
+    if user is None:
+        user = User(
+            email="customer@deploy-test.example.com",
+            password_hash="not-a-real-hash",
+            role=UserRole.CUSTOMER,
+            status=UserStatus.ACTIVE,
+            tenant_id=session.scalar(select(Tenant.id)),
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(user)
+        session.commit()
+    print(
+        issue_access_token(
+            settings,
+            user_id=user.id,
+            role=user.role.value,
+            session_id="deploy-test",
+            now=now,
+            password_version=user.password_version,
+        )
+    )
+"""
+
+
 class SubnetTaken(RuntimeError):
     pass
 
@@ -252,11 +298,57 @@ class Kill:
 
 
 @dataclass(frozen=True)
+class On:
+    """Call `action` when the `nth` docker command matching `pattern` begins, while it runs.
+
+    `pattern` 是 Python 正则，匹配包装记下的那一行。`action` 在自己的线程里跑，可以等别的事发生；
+    它抛出的错误由 `deploy()` 抛出，没等到那条命令也算错。
+    """
+
+    pattern: str
+    action: Callable[[], None]
+    nth: int = 1
+
+
+@dataclass(frozen=True)
+class Event:
+    container: str  # 完整编号
+    action: str  # kill（发信号）或 die（已经停下）
+    at: float  # epoch 秒
+
+
+class Events:
+    """The stop signals and exits of the stack's containers, as docker reports them."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def all(self) -> list[Event]:
+        events = []
+        for line in _read(self._path).splitlines(keepends=True):
+            if line.endswith("\n"):
+                event = json.loads(line)
+                events.append(Event(event["Actor"]["ID"], event["Action"], event["timeNano"] / 1e9))
+        return events
+
+    def wait(self, container: str, action: str, seconds: float = 120) -> Event:
+        deadline = time.monotonic() + seconds
+        while True:
+            for event in self.all():
+                if (event.container, event.action) == (container, action):
+                    return event
+            if time.monotonic() > deadline:
+                raise AssertionError(f"no {action} event of {container[:12]} within {seconds}s")
+            time.sleep(0.02)
+
+
+@dataclass(frozen=True)
 class Outcome:
     returncode: int  # 被 Kill 切断时是 -9
     log: str
     commands: tuple[str, ...]  # 脚本发出的 docker 命令，按顺序
     seconds: float
+    problems: tuple[str, ...] = ()  # `On` 的动作出的错，或没等到的命令
 
 
 @dataclass(frozen=True)
@@ -310,6 +402,7 @@ class Stack:
         *,
         manual: bool = False,
         kill: Kill | None = None,
+        on: Sequence[On] = (),
         environment: Mapping[str, str] | None = None,
     ) -> Outcome:
         """Run deploy/deploy.sh for `version`; `manual` is a workflow_dispatch (outage allowed)."""
@@ -317,6 +410,7 @@ class Stack:
         outcome = self.script(
             ["bash", "deploy/deploy.sh", version.sha],
             kill=kill,
+            on=on,
             environment={
                 "BILLING_IMAGE_REPO": self.versions.image_repository,
                 "BILLING_DEPLOY_STATE_FILE": str(self.work / "last-good-deploy"),
@@ -330,6 +424,8 @@ class Stack:
             f"--- deploy {version.name} ({version.sha}): exit {outcome.returncode}"
             f" after {outcome.seconds:.0f}s\n{outcome.log}"
         )
+        if outcome.problems:
+            raise AssertionError("; ".join(outcome.problems))
         return outcome
 
     def script(
@@ -337,6 +433,7 @@ class Stack:
         command: list[str],
         *,
         kill: Kill | None = None,
+        on: Sequence[On] = (),
         environment: Mapping[str, str] | None = None,
     ) -> Outcome:
         """Run a script in its own process group, with the docker wrapper first on PATH."""
@@ -366,6 +463,7 @@ class Stack:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            watch = _Watch(commands, on)
             try:
                 returncode = process.wait(DEPLOY_TIMEOUT_SECONDS)
             except BaseException:
@@ -373,11 +471,56 @@ class Stack:
                 process.wait()
                 self.logs.append(f"--- cut off\n{_read(output)}")
                 raise
+            finally:
+                problems = watch.close()
         return Outcome(
             returncode,
             _read(output),
             tuple(_read(commands).splitlines()),
             time.monotonic() - began,
+            problems,
+        )
+
+    def start_by_hand(self, version: Version) -> None:
+        """Bring `version` up with plain docker compose, the way an older layout got there.
+
+        不经过部署脚本。栈里已经有东西时，把应用、前端与边缘 nginx 按这一版重建，多出来的服务删掉，
+        数据库与 Redis 留着。最后写下部署脚本成功后会留的两样东西：钉在 `.env` 里的镜像与成功记录。
+        """
+        self.checkout(version)
+        env_file = self.directory / ".env"
+        images = {
+            "BILLING_IMAGE": version.image,
+            "BILLING_FRONTEND_IMAGE": version.frontend_image,
+        }
+        kept = [line for line in _read(env_file).splitlines() if line.split("=")[0] not in images]
+        env_file.write_text(
+            "".join(f"{line}\n" for line in [*kept, *(f"{k}={v}" for k, v in images.items())]),
+            encoding="utf-8",
+        )
+        values = dict(line.split("=", 1) for line in kept)
+        self.compose("pull", "--quiet", "api", "frontend")
+        self.compose("up", "-d", "--no-build", "--wait", "mysql", "redis")
+        run_once = ("run", "--rm", "--no-deps", "-T")
+        self.compose(
+            *(*run_once, "-e", "BILLING_MYSQL_ROOT_PASSWORD"),
+            *("api", "python", "-m", "app.cli", "db-runtime-account"),
+            environment={"BILLING_MYSQL_ROOT_PASSWORD": values["BILLING_MYSQL_ROOT_PASSWORD"]},
+        )
+        url = f"billing:{values['BILLING_MYSQL_PASSWORD']}@mysql:3306/billing?charset=utf8mb4"
+        self.compose(
+            *(*run_once, "-e", "BILLING_DATABASE_URL", "api", "alembic", "upgrade", "head"),
+            environment={"BILLING_DATABASE_URL": f"mysql+pymysql://{url}"},
+        )
+        rest = [name for name in self.services() if name not in ("mysql", "redis")]
+        self.compose(
+            *("up", "-d", "--no-build", "--no-deps", "--force-recreate", "--remove-orphans"),
+            *("--wait", *rest),
+        )
+        (self.work / "last-good-deploy").write_text(
+            f"tag={version.sha}\napi_image={version.image}\n"
+            f"frontend_image={version.frontend_image}\n",
+            encoding="utf-8",
         )
 
     # -- looking --
@@ -408,6 +551,88 @@ class Stack:
     def containers(self) -> dict[str, Container | None]:
         return {service: self.container(service) for service in self.services()}
 
+    def aliases(self, container: Container) -> set[str]:
+        """The names other containers of this stack can find it under."""
+        networks = self._networks(container.id)
+        return {name for network in networks.values() for name in network["Aliases"] or ()}
+
+    def api_at(self, address: str) -> str | None:
+        """Which api has this address now; the provider reports where a request came from."""
+        for service in APIS:
+            container = self.container(service)
+            if container is not None and address in {
+                network["IPAddress"] for network in self._networks(container.id).values()
+            }:
+                return service
+        return None
+
+    def _networks(self, container: str) -> dict[str, Any]:
+        state = json.loads(self._docker_output("inspect", container))[0]
+        return state["NetworkSettings"]["Networks"]
+
+    @contextmanager
+    def events(self) -> Iterator[Events]:
+        """Records the stops of this stack's containers until the block ends.
+
+        ⚠️ 要边跑边收：docker 自己只留最近的 256 条，健康检查几分钟就把它挤满。
+        """
+        self._runs += 1
+        path = self.work / f"run-{self._runs}.events"
+        with path.open("wb") as sink:
+            process = subprocess.Popen(
+                [
+                    *(self._docker, "events", "--format", "{{json .}}"),
+                    *("--filter", "type=container", "--filter", "event=kill"),
+                    *("--filter", "event=die"),
+                    *("--filter", f"label=com.docker.compose.project={self.project}"),
+                ],
+                stdout=sink,
+            )
+        try:
+            # 订阅生效之后才算开始：第一次收到东西之前没有任何提示，留一点时间
+            time.sleep(1)
+            assert process.poll() is None, "docker events ended at once"
+            yield Events(path)
+        finally:
+            process.terminate()
+            process.wait()
+
+    def signal_api(self, service: str, command: str) -> str:
+        """`docker stop` or `docker kill` one api; returns the id of its container."""
+        container = self.container(service)
+        assert container is not None and container.status == "running", service
+        self._docker_output(command, container.id)
+        return container.id
+
+    def start_again(self, service: str) -> None:
+        """Start a stopped container and wait until it is healthy and serves again."""
+        self.compose("up", "-d", "--no-build", "--no-deps", "--no-recreate", "--wait", service)
+
+    def assert_serving(self, version: Version) -> None:
+        """Everything runs `version` and is healthy; both apis have the alias and get traffic."""
+        containers = self.containers()
+        assert set(APIS) < set(containers)
+        for service, container in containers.items():
+            assert container is not None, f"{service} does not exist"
+            assert (container.status, container.health) == ("running", "healthy"), service
+        for service in (*APIS, "celery-worker", "celery-beat"):
+            assert containers[service].image == version.image, service
+        assert containers["frontend"].image == version.frontend_image
+        for service in APIS:
+            assert ALIAS in self.aliases(containers[service]), f"{service} has no alias {ALIAS}"
+        assert self.nginx_target() == "both"
+
+    def assert_both_answer(self, target: Target, name: str) -> None:
+        """Requests really reach both apis, judging by where the provider sees them come from."""
+        seen: set[str | None] = set()
+        for number in range(40):
+            result = ask(target, f"{name}-probe-{number}", 0)
+            assert result.ok, result
+            seen.add(self.api_at(self.provider_sources()[result.request_id]))
+            if seen == set(APIS):
+                return
+        raise AssertionError(f"40 requests in a row only reached {seen}")
+
     def nginx_target(self) -> str:
         """Where the edge proxy sends AI traffic now: both, api or api-b."""
         return self.compose(
@@ -415,8 +640,13 @@ class Stack:
             "http://127.0.0.1/nginx-target",
         ).strip()
 
-    def compose(self, *arguments: str, text: str | None = None) -> str:
-        return self._docker_output("compose", *arguments, text=text)
+    def compose(
+        self,
+        *arguments: str,
+        text: str | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> str:
+        return self._docker_output("compose", *arguments, text=text, environment=environment)
 
     # -- the callers' side --
 
@@ -434,9 +664,16 @@ class Stack:
 
     def provider_calls(self) -> dict[str, int]:
         """How often the provider received each request id."""
+        return self._ask_provider("calls")
+
+    def provider_sources(self) -> dict[str, str]:
+        """The address each request id came from."""
+        return self._ask_provider("sources")
+
+    def _ask_provider(self, what: str) -> dict[str, Any]:
         code = (
             "import urllib.request as u;"
-            f"answer = u.urlopen('http://127.0.0.1:{provider.PORT}/calls', timeout=10);"
+            f"answer = u.urlopen('http://127.0.0.1:{provider.PORT}/{what}', timeout=10);"
             "print(answer.read().decode())"
         )
         return json.loads(self.compose("exec", "-T", "provider", "python", "-c", code))
@@ -456,8 +693,77 @@ class Stack:
         )
         return Target(HOST, self.port, parameters["client_id"], token, MODEL)
 
+    def customer_token(self) -> str:
+        """A session of the seeded customer's portal account, valid for ten minutes."""
+        token = self.compose("exec", "-T", "api", "python", "-", text=_CUSTOMER_TOKEN).strip()
+        return self._secret(token)
+
+    def fill_export(self, rows: int) -> str:
+        """Billed events for one day, about 1 KB each as CSV; returns the query that exports them.
+
+        照一条真的已计费事件复制，金额改成 0（0 元事件没有账本行）。编号里填双引号：CSV 里一个变
+        两个，行更宽，但仍是单字节字符，接口拼文件时不多占内存。
+        """
+        self.wait_for_empty_outbox()
+        billed = "SELECT id FROM usage_events WHERE status = 'PROCESSED' ORDER BY id LIMIT 1"
+        deadline = time.monotonic() + 60
+        while not (template := self.sql(billed)):
+            assert time.monotonic() < deadline, "no usage event has been billed"
+            time.sleep(1)
+        changes = {
+            "public_id": "UUID()",
+            "event_id": "RPAD(CONCAT('export-', n), 64, '\"')",
+            "request_id": "REPEAT('\"', 128)",
+            "conversation_id": "REPEAT('\"', 128)",
+            "feature": "REPEAT('\"', 64)",
+            "billable_cost": "0",
+            "wallet_transaction_id": "NULL",
+            "occurred_at": "'2026-01-15 00:00:00' + INTERVAL n SECOND",
+        }
+        columns = self.sql(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE()"
+            " AND table_name = 'usage_events' AND column_name <> 'id' AND extra NOT LIKE '%GEN%'"
+        ).split()
+        assert set(changes) < set(columns)
+        self.sql(
+            f"SET SESSION cte_max_recursion_depth = {rows};"
+            f" INSERT INTO usage_events ({', '.join(columns)})"
+            f" WITH RECURSIVE numbers (n) AS"
+            f" (SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < {rows})"
+            f" SELECT {', '.join(changes.get(name, name) for name in columns)}"
+            f" FROM usage_events JOIN numbers WHERE usage_events.id = {template};"
+            " ANALYZE TABLE usage_events;"
+        )
+        return "from_date=2026-01-15&to_date=2026-01-15"
+
     def usage_events(self) -> int:
         return int(self.sql("SELECT COUNT(*) FROM usage_events"))
+
+    def assert_billed_once(
+        self,
+        load: Load,
+        events_before: int,
+        *,
+        others: Sequence[Result] = (),
+        may_fail: Callable[[Result], bool] = lambda result: False,
+    ) -> None:
+        """Every request succeeded, reached the provider once and left one usage event.
+
+        `others` 是负载以外单独发的请求，同样算数。`may_fail` 认得出的失败除外：供应商至多收到一次；
+        它可能记过用量才断，所以事件条数允许多出这几条。
+        """
+        results = [*load.results, *others]
+        excused = [result for result in results if not result.ok and may_fail(result)]
+        lost = [result for result in results if not result.ok and result not in excused]
+        assert not lost, f"{lost[:5]}\n{load.summary()}"
+        calls = self.provider_calls()
+        for result in results:
+            count = calls.get(result.request_id, 0)
+            assert count == 1 or (count == 0 and result in excused), (count, result)
+        self.wait_for_empty_outbox()
+        answered = len(results) - len(excused)
+        events = self.usage_events() - events_before
+        assert answered <= events <= answered + len(excused), (answered, events)
 
     def wait_for_empty_outbox(self, seconds: float = 180) -> None:
         """Until every recorded use has been delivered to the billing side."""
@@ -619,11 +925,16 @@ class Stack:
             if not name.startswith(("COMPOSE_", "BILLING_", "ACUVEN_", "DEPLOY_TEST_"))
         }
 
-    def _docker_output(self, *arguments: str, text: str | None = None) -> str:
+    def _docker_output(
+        self,
+        *arguments: str,
+        text: str | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> str:
         done = subprocess.run(
             [self._docker, *arguments],
             cwd=self.directory,
-            env=self._environment(),
+            env=self._environment() | dict(environment or {}),
             input=text,
             capture_output=True,
             text=True,
@@ -634,6 +945,45 @@ class Stack:
         if done.returncode != 0:
             raise RuntimeError(f"docker {shlex.join(arguments)[:300]} failed: {done.stderr}")
         return done.stdout
+
+
+class _Watch:
+    """Follows the commands the wrapper writes down and starts the actions they trigger."""
+
+    def __init__(self, commands: Path, on: Sequence[On]) -> None:
+        self._commands = commands
+        self._waiting = list(on)
+        self._actions: list[threading.Thread] = []
+        self._problems: list[str] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._follow, daemon=True)
+        self._thread.start()
+
+    def close(self) -> tuple[str, ...]:
+        self._stop.set()
+        self._thread.join()
+        for action in self._actions:
+            action.join()
+        missed = [f"no docker command matched {on.pattern!r}" for on in self._waiting]
+        return (*self._problems, *missed)
+
+    def _follow(self) -> None:
+        last = False
+        while not last and self._waiting:
+            last = self._stop.wait(0.05)
+            lines = _read(self._commands).splitlines()
+            for on in list(self._waiting):
+                if sum(bool(re.search(on.pattern, line)) for line in lines) >= on.nth:
+                    self._waiting.remove(on)
+                    action = threading.Thread(target=self._act, args=(on,), daemon=True)
+                    self._actions.append(action)
+                    action.start()
+
+    def _act(self, on: On) -> None:
+        try:
+            on.action()
+        except Exception as error:
+            self._problems.append(f"{on.pattern!r}: {error!r}")
 
 
 def changed(
