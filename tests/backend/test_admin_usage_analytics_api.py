@@ -549,7 +549,7 @@ PERIOD_FROM = dt.datetime(2026, 10, 1)
 PERIOD_TO = dt.datetime(2027, 2, 1)
 GROUPINGS = ("provider", "model", "customer", "project", "feature")
 ZERO_TOTALS = UsageAnalyticsTotals(
-    0, 0, 0, 0, 0, 0, 0, Decimal(0), Decimal(0), 0, Decimal(0), Decimal(0)
+    0, 0, 0, 0, 0, 0, 0, Decimal(0), Decimal(0), 0, Decimal(0), Decimal(0), Decimal(0)
 )
 _INSERTED = itertools.count(1)
 
