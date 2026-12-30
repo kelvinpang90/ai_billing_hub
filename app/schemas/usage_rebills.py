@@ -224,6 +224,8 @@ class RebillPreviewView(BaseModel):
     # 只含差额不为 0 的事件，按事件 `id` 升序。
     lines: list[RebillLineView]
     unchanged_count: int
+    # 条件选择时因用过订阅额度而排除的事件数，没有时为 0（设计闸门 #952 v9 §2.6）。
+    allowance_covered_excluded: int
     # 下面四个只按差额不为 0 的事件算（设计 v9）。
     event_count: int
     previous_total: str
@@ -328,6 +330,7 @@ def rebill_preview_view(preview: RebillPreview) -> RebillPreviewView:
     return RebillPreviewView(
         lines=[RebillLineView.model_validate(_line_fields(line)) for line in preview.lines],
         unchanged_count=preview.unchanged_count,
+        allowance_covered_excluded=preview.allowance_covered_excluded,
         event_count=preview.event_count,
         previous_total=money_text(preview.previous_total),
         corrected_total=money_text(preview.corrected_total),

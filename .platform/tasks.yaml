@@ -17528,7 +17528,7 @@ tasks:
     title: 重算计费时跳过用过额度的事件，避免把额度重新收一遍
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S4b：allowance_covered_amount 大于 0 的事件不能重算。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-303
     acceptance_criteria:
@@ -17586,7 +17586,7 @@ tasks:
     title: 毛利统计第一层：汇总额度抵扣额与订阅费收入
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S9 的仓储层，不改接口。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:

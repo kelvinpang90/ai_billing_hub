@@ -98,6 +98,7 @@ LINE_FIELDS: Final = {
 PREVIEW_FIELDS: Final = {
     "lines",
     "unchanged_count",
+    "allowance_covered_excluded",
     "event_count",
     "previous_total",
     "corrected_total",
@@ -321,6 +322,7 @@ def test_preview_shows_every_changed_event_and_writes_nothing(scene: Scene) -> N
     assert second_line["corrected_estimated_provider_cost_myr"] == "1.12500000"
     # 计费额为 0 的事件按 R_LOW 仍是 0：不进明细，也不进合计（设计 v9）。
     assert (data["unchanged_count"], data["event_count"]) == (1, 2)
+    assert data["allowance_covered_excluded"] == 0
     assert (data["previous_total"], data["corrected_total"], data["difference"]) == (
         "6.75000000",
         "5.06250000",
@@ -379,6 +381,35 @@ def test_corrections_that_cancel_out_preview_fine_and_refuse_to_confirm(scene: S
     response = scene.post(REBILLS, confirm_body(body, data["preview_token"]))
     assert error(response) == (409, "REBILL_NET_ZERO")
     assert footprint(w) == before
+
+
+def test_allowance_covered_events_are_409_when_named_and_excluded_by_criteria(
+    scene: Scene,
+) -> None:
+    """设计闸门 #952 v9 §2.6、§7「Rebill」（AIH-TASK-306）。"""
+    w = scene.world
+    _fund(w, A, "100")
+    plain = w.add_event(project=A1, occurred_at=START)
+    covered = w.add_event(project=A1, occurred_at=START + HOUR, covered="2.25")
+
+    named = preview_body(w, events=[plain, covered], rule=R_LOW)
+    assert _both(scene, named) == [(409, "REBILL_EVENT_ALLOWANCE_COVERED")] * 2
+    assert covered.public_id in message(scene.post(PREVIEW, named))
+
+    body = preview_body(w, rule=R_LOW)
+    data = previewed(scene, body)
+    assert set(data) == PREVIEW_FIELDS
+    assert [line["usage_event_id"] for line in data["lines"]] == [plain.public_id]
+    assert data["allowance_covered_excluded"] == 1
+    result = confirmed(scene, confirm_body(body, data["preview_token"]))
+    assert [line["usage_event_id"] for line in result["lines"]] == [plain.public_id]
+
+    # 全部被排除：与没有可重算的事件相同。键 1 已被上面的确认用过，换一个新键，
+    # 否则幂等检查先于选择，确认会先得到 REBILL_CONFLICT。
+    only_covered = preview_body(
+        w, rule=R_LOW, selection=_criteria(occurred_from="2026-11-10T00:30:00Z")
+    )
+    assert _both(scene, only_covered, key=2) == [(409, "NOTHING_TO_REBILL")] * 2
 
 
 def test_occurred_times_accept_microseconds_and_any_zone(scene: Scene) -> None:
@@ -708,13 +739,13 @@ def test_the_cursor_is_checked_after_authentication(scene: Scene) -> None:
 # --- 错误码 ---------------------------------------------------------------------------
 
 
-def _both(scene: Scene, body: dict[str, Any]) -> list[tuple[int, str | None]]:
+def _both(scene: Scene, body: dict[str, Any], *, key: int = 1) -> list[tuple[int, str | None]]:
     """The error of a preview and of a confirm of the same body (nothing written)."""
     w = scene.world
     before = footprint(w)
     found = [
         error(scene.post(PREVIEW, body)),
-        error(scene.post(REBILLS, confirm_body(body, "0" * 64))),
+        error(scene.post(REBILLS, confirm_body(body, "0" * 64, key=key))),
     ]
     assert footprint(w) == before
     return found

@@ -6,6 +6,9 @@
 
 金额都选二进制精确的值（rebill_world 的说明）：默认数量按 `V_BASE`、`R_GLOBAL` 计费 4.5，
 `R_LOW`（×1.5）是 3.375，`V_HIGH`（单价翻倍）是 9。
+
+设计闸门 #952 v9 §7「Rebill」（AIH-TASK-306）：用过订阅额度的事件指定时 409、按条件时排除并
+计数，混合、全部被排除、排除先于上限，以及预览后状态不变时能确认。
 """
 
 from __future__ import annotations
@@ -495,6 +498,106 @@ def test_criteria_matching_nothing_is_409_in_preview_and_confirm(
     with pytest.raises(AppError) as excinfo:
         _confirm(w, request, "0" * 64)
     assert _error(excinfo) == ("NOTHING_TO_REBILL", 409)
+
+
+# --- 用过订阅额度的事件（设计闸门 #952 v9 §2.6、§7「Rebill」，AIH-TASK-306） ----------------
+
+
+def test_an_explicit_allowance_covered_event_refuses_the_whole_request(
+    rebill_world: RebillWorld,
+) -> None:
+    w = rebill_world
+    _fund(w, A, "100")
+    plain = w.add_event(project=A1, occurred_at=START)
+    partly = w.add_event(project=A1, occurred_at=START + HOUR, covered="2.25")
+    wholly = w.add_event(project=A2, occurred_at=START + 2 * HOUR, covered="4.5")
+    before = _footprint(w)
+
+    for covered in (partly, wholly):
+        for events in ([covered], [plain, covered]):
+            request = _request(w, events=events, rule=R_LOW)
+            with pytest.raises(AppError) as excinfo:
+                preview_rebill(w.factory, request=request)
+            assert _error(excinfo) == ("REBILL_EVENT_ALLOWANCE_COVERED", 409)
+            assert covered.public_id in excinfo.value.message
+            with pytest.raises(AppError) as excinfo:
+                _confirm(w, request, "0" * 64)
+            assert _error(excinfo) == ("REBILL_EVENT_ALLOWANCE_COVERED", 409)
+    assert _footprint(w) == before
+    assert _balance(w, A) == Decimal("100") - Decimal("4.5") - Decimal("2.25")
+
+    # 没用过额度的事件照旧，被排除数为 0。
+    preview = preview_rebill(w.factory, request=_request(w, events=[plain], rule=R_LOW))
+    assert preview.allowance_covered_excluded == 0
+    assert [line.usage_event_id for line in preview.lines] == [plain.public_id]
+
+
+def test_criteria_exclude_allowance_covered_events_and_count_them(
+    rebill_world: RebillWorld,
+) -> None:
+    w = rebill_world
+    _fund(w, A, "100")
+    plain = w.add_event(project=A1, occurred_at=START)
+    partly = w.add_event(project=A1, occurred_at=START + HOUR, covered="2.25")
+    w.add_event(project=A2, occurred_at=START + 2 * HOUR, covered="4.5")
+    zero = w.add_event(project=A2, occurred_at=START + 3 * HOUR, tokens=ZERO_TOKENS)
+    request = _request(w, rule=R_LOW)
+
+    preview = preview_rebill(w.factory, request=request)
+
+    assert [line.usage_event_id for line in preview.lines] == [plain.public_id]
+    assert (preview.unchanged_count, preview.event_count) == (1, 1)
+    assert preview.allowance_covered_excluded == 2
+    assert (preview.previous_total, preview.corrected_total) == (Decimal("4.5"), Decimal("3.375"))
+    # 选中多少条只按没用过额度的事件：与只有它们时的预览逐项相同，只差被排除数。
+    by_project = preview_rebill(
+        w.factory,
+        request=_request(w, rule=R_LOW, selection=_criteria(project_id=w.projects[A1].public_id)),
+    )
+    assert by_project.allowance_covered_excluded == 1
+    assert [line.usage_event_id for line in by_project.lines] == [plain.public_id]
+
+    # 预览之后事件状态不变：确认照常，明细只有没用过额度的事件。
+    covered_before = _row(w, UsageEvent, partly.id)
+    result = _confirm(w, request, preview.preview_token)
+    assert [line.usage_event_id for line in result.lines] == [plain.public_id]
+    _assert_equations(w, result)
+    assert _row(w, UsageEvent, partly.id) == covered_before
+    assert _count(w, UsageRebillLine, UsageRebillLine.usage_event_id == partly.id) == 0
+    assert _count(w, UsageRebillLine, UsageRebillLine.usage_event_id == zero.id) == 0
+
+
+def test_criteria_with_only_allowance_covered_events_are_nothing_to_rebill(
+    rebill_world: RebillWorld,
+) -> None:
+    w = rebill_world
+    _fund(w, A, "100")
+    w.add_event(project=A1, occurred_at=START, covered="2.25")
+    w.add_event(project=A2, occurred_at=START + HOUR, covered="4.5")
+    request = _request(w, rule=R_LOW)
+    before = _footprint(w)
+
+    with pytest.raises(AppError) as excinfo:
+        preview_rebill(w.factory, request=request)
+    assert _error(excinfo) == ("NOTHING_TO_REBILL", 409)
+    with pytest.raises(AppError) as excinfo:
+        _confirm(w, request, "0" * 64)
+    assert _error(excinfo) == ("NOTHING_TO_REBILL", 409)
+    assert _footprint(w) == before
+
+
+def test_allowance_covered_events_are_excluded_before_the_selection_limit(
+    rebill_world: RebillWorld,
+) -> None:
+    w = rebill_world
+    _fund(w, A, "100")
+    w.add_zero_events(project=A1, moments=[START + dt.timedelta(seconds=n) for n in range(1000)])
+    w.add_event(project=A1, occurred_at=START + HOUR, covered="2.25")
+
+    preview = preview_rebill(w.factory, request=_request(w))
+
+    assert (preview.unchanged_count, preview.event_count) == (1000, 0)
+    assert preview.allowance_covered_excluded == 1
 
 
 # --- 指纹 ------------------------------------------------------------------------------------

@@ -173,6 +173,51 @@ def test_criteria_selection_takes_1000_matches_and_only_counts_1001(
     assert "count(" in queries[0].lower()
 
 
+def test_criteria_selection_excludes_allowance_covered_events_before_the_limit(
+    rebill_world: RebillWorld,
+) -> None:
+    """设计闸门 #952 v9 §2.6（AIH-TASK-306）：在查询里排除，先于上限判断，另给被排除数。"""
+    w = rebill_world
+    plain = w.add_event(project=A1, occurred_at=START)
+    partly = w.add_event(project=A1, occurred_at=START + HOUR, covered="2.25")
+    w.add_event(project=A2, occurred_at=START + 2 * HOUR, covered="4.5")
+    # 范围外的不算被排除。
+    w.add_event(project=A1, occurred_at=END, covered="1")
+
+    with w.factory() as session:
+        found = select_events(session, _tenant(w, A), occurred_from=START, occurred_to=END)
+        assert (found.match_count, found.allowance_covered_excluded) == (1, 2)
+        assert [row.id for row in found.events] == [plain.id]
+        by_project = select_events(
+            session,
+            _tenant(w, A),
+            occurred_from=START,
+            occurred_to=END,
+            project_id=w.projects[A1].project_id,
+        )
+        assert (by_project.match_count, by_project.allowance_covered_excluded) == (1, 1)
+        # 显式事件原样给出：是否用过额度由服务判定（409）。
+        explicit = find_explicit_events(session, _tenant(w, A), [partly.public_id])
+        assert [row.id for row in explicit.events] == [partly.id]
+        assert explicit.events[0].allowance_covered_amount == Decimal("2.25")
+
+    w.add_zero_events(project=A1, moments=[START + dt.timedelta(seconds=n) for n in range(999)])
+    with w.factory() as session:
+        full = select_events(session, _tenant(w, A), occurred_from=START, occurred_to=END)
+    assert (full.match_count, full.allowance_covered_excluded) == (1000, 2)
+    assert len(full.events) == 1000
+    assert partly.id not in {row.id for row in full.events}
+
+    w.add_zero_events(project=A1, moments=[START + dt.timedelta(seconds=999)])
+    with captured(w.factory) as seen, w.factory() as session:
+        over = select_events(session, _tenant(w, A), occurred_from=START, occurred_to=END)
+    assert (over.match_count, over.events, over.allowance_covered_excluded) == (1001, [], 2)
+    # 超过上限时仍只发一条 COUNT，被排除数也在其中。
+    queries = [statement for statement in seen if "usage_events" in statement]
+    assert len(queries) == 1
+    assert "count(" in queries[0].lower()
+
+
 def test_explicit_events_are_the_customers_and_the_ids_no_event_has(
     rebill_world: RebillWorld,
 ) -> None:

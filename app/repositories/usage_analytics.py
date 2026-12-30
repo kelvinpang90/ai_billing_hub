@@ -6,6 +6,9 @@ AIH-TASK-247（设计闸门 #756 v2 §2「仓储」）：按与区间重叠的�
 （`reconciled_allocation_inputs`），分摊与舍入归接口层。公开函数都只读、不加锁、不提交。
 AIH-TASK-258（设计闸门 #830 v12 §2「用量分析」）：预付收入是每个事件的 `billable_cost` 加该事件
 全部 Rebill 明细的 `difference` 之和（按原事件的维度与 `occurred_at` 归属）；估算成本仍是事件快照。
+AIH-TASK-307（设计闸门 #952 v9 §2.6「毛利报表」）：每个分组与合计另列预付事件的额度抵扣额
+（`allowance_covered_amount` 之和，不进收入）；`subscription_fee_income` 是 `created_at`
+落在区间内的 `SUBSCRIPTION_FEE` 账本行金额取反之和，只有合计。毛利公式在接口层。
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from app.models.payments import Payment, PaymentStatus
 from app.models.tenancy import BillingMode, Project, Tenant
 from app.models.usage import UsageEvent, UsageEventStatus
 from app.models.usage_rebills import UsageRebillLine
+from app.models.wallet import TransactionType, WalletTransaction
 from app.repositories.provider_cost_reconciliations import (
     ai_module_origin,
     current_records_overlapping,
@@ -97,10 +101,12 @@ class UsageAnalyticsRow(NamedTuple):
     internal_event_count: int
     internal_estimated_cost: Decimal
     internal_reference_price: Decimal
+    # 额度抵扣额：只供参考，不在 `prepaid_billable_cost` 里。
+    prepaid_allowance_covered_amount: Decimal
 
 
 class UsageAnalyticsTotals(NamedTuple):
-    """The same 12 aggregates as a group row, over every group (no grouping, no paging)."""
+    """The same 13 aggregates as a group row, over every group (no grouping, no paging)."""
 
     event_count: int
     token_event_count: int
@@ -114,6 +120,7 @@ class UsageAnalyticsTotals(NamedTuple):
     internal_event_count: int
     internal_estimated_cost: Decimal
     internal_reference_price: Decimal
+    prepaid_allowance_covered_amount: Decimal
 
 
 class PaidPaymentTotals(NamedTuple):
@@ -160,7 +167,7 @@ class AllocationInputs:
 
 
 _ZERO_TOTALS: Final = UsageAnalyticsTotals(
-    0, 0, 0, 0, 0, 0, 0, Decimal(0), Decimal(0), 0, Decimal(0), Decimal(0)
+    0, 0, 0, 0, 0, 0, 0, Decimal(0), Decimal(0), 0, Decimal(0), Decimal(0), Decimal(0)
 )
 _ZERO_PAYMENTS: Final = PaidPaymentTotals(0, Decimal(0), Decimal(0), 0)
 
@@ -268,6 +275,19 @@ def _aggregates(differences: Subquery) -> list[ColumnElement[Any]]:
     ]
 
 
+def _allowance_covered() -> ColumnElement[Any]:
+    """Σ `allowance_covered_amount` of the prepaid events (设计闸门 #952 v9 §2.6「毛利报表」).
+
+    额度抵掉的部分不从钱包扣，也不进 `_aggregates` 的收入（否则与订阅费重复算）。抵扣过的事件
+    不能 Rebill（同一节「Rebill 重算」），所以不连明细差额。分组查询与合计都把它放在
+    `_aggregates` 之后。
+    """
+    prepaid = UsageEvent.billing_mode_snapshot == BillingMode.PREPAID.value
+    return type_coerce(
+        _sum(case((prepaid, UsageEvent.allowance_covered_amount), else_=0)), _MONEY
+    ).label("prepaid_allowance_covered_amount")
+
+
 def _aggregate_values(row: Any) -> dict[str, Any]:
     # MySQL 的 SUM 对整数 CASE 返回 DECIMAL：计数交出 int，金额交出 Decimal。
     return {
@@ -283,6 +303,7 @@ def _aggregate_values(row: Any) -> dict[str, Any]:
         "internal_event_count": int(row.internal_event_count),
         "internal_estimated_cost": Decimal(row.internal_estimated_cost),
         "internal_reference_price": Decimal(row.internal_reference_price),
+        "prepaid_allowance_covered_amount": Decimal(row.prepaid_allowance_covered_amount),
     }
 
 
@@ -338,6 +359,7 @@ def list_usage_analytics(
         if group_name is not None
         else cast(None, String).label("group_name"),
         *_aggregates(differences),
+        _allowance_covered(),
     ).select_from(UsageEvent)
     statement = _with_rebill_differences(statement, differences)
     for table, onclause in joins:
@@ -405,7 +427,7 @@ def usage_analytics_totals(
     occurred_from: dt.datetime,
     occurred_to: dt.datetime,
 ) -> UsageAnalyticsTotals:
-    """The grouped query's 12 aggregates and conditions over all groups: exactly one row."""
+    """The grouped query's 13 aggregates and conditions over all groups: exactly one row."""
     conditions = _conditions(
         session,
         customer_id=customer_id,
@@ -420,7 +442,8 @@ def usage_analytics_totals(
         return _ZERO_TOTALS
     differences = _rebill_differences()
     statement = _with_rebill_differences(
-        select(*_aggregates(differences)).select_from(UsageEvent), differences
+        select(*_aggregates(differences), _allowance_covered()).select_from(UsageEvent),
+        differences,
     ).where(*conditions)
     return UsageAnalyticsTotals(**_aggregate_values(session.execute(statement).one()))
 
@@ -548,3 +571,37 @@ def paid_payment_totals(
         gateway_fee=Decimal(row.gateway_fee),
         gateway_fee_unknown_count=int(row.gateway_fee_unknown_count),
     )
+
+
+def subscription_fee_income(
+    session: Session,
+    *,
+    customer_id: str | None,
+    created_from: dt.datetime,
+    created_to: dt.datetime,
+) -> Decimal:
+    """Σ −`amount` of the `SUBSCRIPTION_FEE` rows with `created_from <= created_at < created_to`.
+
+    设计闸门 #952 v9 §2.6「毛利报表」：与手续费同一规则，按账本行的 `created_at` 归期；只有合计，
+    不分组、不分页。月费是扣款（金额为负），取反后 ≥ 0；手工调账更正的月费不冲减它。
+    带 `customer_id` 时只算该租户，查不到客户时为 0、不发聚合查询。
+    """
+    conditions: list[ColumnElement[bool]] = [
+        WalletTransaction.transaction_type == TransactionType.SUBSCRIPTION_FEE,
+        WalletTransaction.created_at >= created_from,
+        WalletTransaction.created_at < created_to,
+    ]
+    if customer_id is not None:
+        tenant_id = session.execute(
+            select(Tenant.id).where(Tenant.public_id == customer_id)
+        ).scalar_one_or_none()
+        if tenant_id is None:
+            return Decimal(0)
+        conditions.append(WalletTransaction.tenant_id == tenant_id)
+    # 在 SQL 里逐行取反：在 Python 里对和取反，0 会变成 `-0E-8`。
+    statement = (
+        select(type_coerce(_sum(-WalletTransaction.amount), _MONEY).label("income"))
+        .select_from(WalletTransaction)
+        .where(*conditions)
+    )
+    return Decimal(session.execute(statement).scalar_one())
