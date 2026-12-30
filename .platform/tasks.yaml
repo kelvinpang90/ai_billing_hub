@@ -17468,7 +17468,7 @@ tasks:
     title: 月对账单认识订阅费和额度抵扣，旧对账单照旧显示
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S3：对账单归类新账本类型，快照升到版本 2。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:
