@@ -65,6 +65,11 @@ from app.models.provider_prices import (
     ProviderPriceComponent,
     ProviderPriceVersion,
 )
+from app.models.subscriptions import (
+    ProjectSubscription,
+    SubscriptionPeriod,
+    SubscriptionStatus,
+)
 from app.models.tax_policy import RATE_PRECISION as TAX_RATE_PRECISION
 from app.models.tax_policy import RATE_SCALE as TAX_RATE_SCALE
 from app.models.tax_policy import (
@@ -96,11 +101,13 @@ _FX_MODELS = (FxRateVersion, FxFetchAttempt)
 _USAGE_MODELS = (UsageEvent, UsageEventConflict)
 # 税务政策（AIH-TASK-077）的枚举列：辖区、政策类型、状态。
 _TAX_MODELS = (TaxPolicyVersion,)
+# 订阅（AIH-TASK-302）的枚举列：状态。
+_SUBSCRIPTION_MODELS = (ProjectSubscription,)
 
 
 def enum_columns():
     """Every VARCHAR-backed enum column in the auth, tenant, project, ledger, catalog, price,
-    pricing rule, FX, usage event and tax policy tables."""
+    pricing rule, FX, usage event, tax policy and subscription tables."""
     tables = (User, AuditLog, DomainOutbox, Tenant, Project, WalletTransaction)
     models = (
         *_CATALOG_MODELS,
@@ -109,6 +116,7 @@ def enum_columns():
         *_FX_MODELS,
         *_USAGE_MODELS,
         *_TAX_MODELS,
+        *_SUBSCRIPTION_MODELS,
     )
     for model in (*tables, *models):
         for column in model.__table__.columns:
@@ -392,6 +400,7 @@ def test_every_enum_value_fits_its_column(label: str, column) -> None:
         TaxJurisdiction,
         TaxPolicyType,
         TaxPolicyStatus,
+        SubscriptionStatus,
     ],
     ids=lambda cls: cls.__name__,
 )
@@ -418,6 +427,12 @@ _MONEY_COLUMNS = [
     UsageEvent.__table__.c.provider_source_cost,
     UsageEvent.__table__.c.estimated_provider_cost_myr,
     UsageEvent.__table__.c.billable_cost,
+    # 订阅的条款与账期快照（AIH-TASK-302）：月费、额度、已用额度。
+    ProjectSubscription.__table__.c.monthly_fee,
+    ProjectSubscription.__table__.c.allowance_amount,
+    SubscriptionPeriod.__table__.c.fee,
+    SubscriptionPeriod.__table__.c.allowance_granted,
+    SubscriptionPeriod.__table__.c.allowance_used,
 ]
 
 

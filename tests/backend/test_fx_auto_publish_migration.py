@@ -1,6 +1,6 @@
 """0043_fx_auto_publish（设计闸门 #908 v1 §2「数据库」、§7、§8）.
 
-Without a database: the chain and the head; the new condition is the model's and the old one is
+Without a database: the chain; the new condition is the model's and the old one is
 0015's; the `--sql` upgrade is the one ALTER and the offline downgrade refuses.
 
 On a real MySQL (`BILLING_TEST_DATABASE_URL`; a skip is not a pass, CI never skips): down and up
@@ -21,7 +21,6 @@ from types import ModuleType
 
 import pytest
 from alembic.config import Config
-from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
@@ -55,13 +54,12 @@ def _load_0043() -> ModuleType:
 # --- no database ---------------------------------------------------------------------------
 
 
-def test_0043_follows_0042_and_is_the_head() -> None:
+def test_0043_follows_0042() -> None:
     migration = _load_0043()
 
     assert (migration.revision, migration.down_revision) == (_REVISION, _DOWN_REVISION)
     # `alembic_version.version_num` is VARCHAR(32).
     assert len(migration.revision) <= 32
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_current_head() == _REVISION
 
 
 def test_0043_conditions_are_the_models_and_0015s() -> None:

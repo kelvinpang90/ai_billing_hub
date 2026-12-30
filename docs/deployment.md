@@ -1483,7 +1483,7 @@ Kelvin 2026-11-21 定：心跳服务继续用免费档、不另开账号（多�
   `upgrade()` 里有删列、删表、改列名、改表名却没写，或写法不对，就失败；只在 SQLite 分支里的不要求。
   收紧约束测试查不出，靠审查（`scripts/review_checklist.md` B 第 13 条）。
 - **AI 请求路径用到的表只许在线改**：`ai_client_keys`、`tenants`、`projects`、`ai_providers`、
-  `ai_models`、`ai_model_aliases`、`ai_usage_outbox`。改它们必须用 `op.execute` 的字面 SQL，写明
+  `ai_models`、`ai_model_aliases`、`ai_usage_outbox`、`project_subscriptions`。改它们必须用 `op.execute` 的字面 SQL，写明
   `ALGORITHM=INSTANT`，或 `ALGORITHM=INPLACE, LOCK=NONE`，做不到时 MySQL 直接报错而不是悄悄锁表；
   同一个迁移只许这一条 DDL。`DROP TABLE`、`RENAME TABLE`、建删触发器没有 `ALGORITHM` 写法，可以不写，
   但同样只许一条。不许 `TRUNCATE`；不许关 `foreign_key_checks`，所以给这些表加外键、加 CHECK 目前
