@@ -19605,3 +19605,130 @@ tasks:
       - merge
       - bypass_ci
       - bypass_review
+
+  # AIH-TASK-350、351：订阅计费的 S12（设计闸门 #952 v9），给现有客户门户补文案，不加页面。
+  # 通知正文要写项目名（设计 §2.6），而客户通知接口没有项目，AIH-TASK-319 又写明不改这个接口，所以先补接口（350）再补文案（351）。
+  - id: AIH-TASK-350
+    title: 客户通知接口带上项目名称，给订阅通知的文案用
+    purpose: >-
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S12 的前一半：只给现有客户通知接口加一个只读字段。
+    status: ready
+    depends_on:
+      - AIH-TASK-319
+    acceptance_criteria:
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.6「现有客户门户」一行，以及「通知的类型与存储」里「项目用名称显示」一句；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - 'app/schemas/customer_notifications.py 的 CustomerNotificationView 加第 7 个键 project_name（字符串或 null）：通知行的 project_id 非空时是该项目现在的名称，原样返回；为空时（三种旧类型与两个 PARTIAL 类型）为 null。其余 6 个键的名称、含义与格式不变；不返回项目编号。文件头与类注释里「恰好 6 个键」同步改'
+      - '列表与单条标已读两个接口返回同一个视图，都带 project_name。项目名在 app/repositories/notifications.py 用单独的查询函数取，条件带 tenant_id（INV-8）；一页只多一次查询，不逐条查，本页没有带项目的通知时不查；现有仓储函数的签名与返回值不变。停用的项目照样给出名称'
+      - '测试（tests/backend/test_customer_notifications_api.py）：带项目的新类型返回项目名；旧类型与 PARTIAL 类型为 null；同一客户两个项目各自对应；项目停用后仍有名称；标已读的响应也带；一页的语句数不随条数增加；键集合断言改为 7 个键。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
+      - 'docs/api.md「客户通知」一节更新键数、字段表与示例，写明 project_name 何时为 null'
+      - '只改本任务 allowed_change_paths 里的文件；不改前端；不改通知的写入与邮件；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
+    allowed_change_paths:
+      - app/schemas/customer_notifications.py
+      - app/repositories/notifications.py
+      - app/api/customer.py
+      - tests/backend/test_customer_notifications_api.py
+      - docs/api.md
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
+
+
+  - id: AIH-TASK-351
+    title: 现有客户门户补订阅的文案：流水、对账单和八种新通知
+    purpose: >-
+      按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S12 的后一半：只做前端，不加页面、不加订阅入口。
+    status: ready
+    depends_on:
+      - AIH-TASK-305
+      - AIH-TASK-350
+    acceptance_criteria:
+      - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.6「现有客户门户」一行、「对账单」里页面的部分、「通知的类型与存储」里门户文案的部分；接口语义以 docs/api.md 为准；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
+      - '流水（frontend/src/features/portal/CustomerTransactionsTable.tsx，钱包页与首页共用）：SUBSCRIPTION_FEE 显示 Subscription fee，金额 2 位小数；认不出的类型照旧原样显示'
+      - '对账单详情（frontend/src/features/portal/StatementsPage.tsx）：Balance 一块在 AI usage 之后、Adjustments 之前加 Subscription fee（total_subscription_fee）；Usage 一块在 Customer charges 之后加 Covered by subscription allowance（allowance_covered_amount）。键不存在（快照版本 1）或值为 0 时不显示那一行，两行各自判断；frontend/src/api/adminStatements.ts 的 StatementSnapshot 加这两个可选键，管理端页面不改'
+      - '通知（frontend/src/api/customerNotifications.ts 加 project_name；frontend/src/features/portal/NotificationsPage.tsx 按类型取文案，写出项目名，不写金额与日期）：ALLOWANCE_WARNING 订阅额度已用到 80%；ALLOWANCE_EXHAUSTED 额度已用完；ALLOWANCE_RESTORED AI 已恢复；SUBSCRIPTION_PAYMENT_DUE 余额不够续期、请充值；SUBSCRIPTION_PAST_DUE 到期没有续上；SUBSCRIPTION_ENDED 订阅已结束；SUSPENDED_PARTIAL 与 REACTIVATED_PARTIAL 写「没有订阅额度的项目」已停用、已恢复'
+      - 'ALLOWANCE_EXHAUSTED、SUBSCRIPTION_PAST_DUE、SUBSCRIPTION_ENDED 各有两种说法，看这一行的 balance：大于 0 写「账户与项目启用期间，之后的用量从钱包扣」，否则写「该项目的 AI 已停，请充值」；判断不经浮点（INV-10）。六种带项目的类型遇到 project_name 为 null 时，项目名处写 your project。旧三种类型的文案一字不改'
+      - '文案只进 frontend/src/i18n/locales/en.json，每个 key 在代码里写成字面量，满足 no-hardcoded-jsx-text 与 keys.test.ts；用语统一为 subscription 与 subscription allowance，与对账单 PDF 相同'
+      - '测试（vitest + Testing Library）：流水类型的固定文案；对账单版本 1、版本 2 两行都有、只有其中一行；八种新通知，其中三种余额为正、为 0、为负各一次，project_name 为 null 一次；认不出的类型仍原样显示。已有用例除类型计数的描述外不改即通过'
+      - '只改本任务 allowed_change_paths 里的文件；不改后端；不改验收脚本，部署后浏览器验收只复跑已有的四个只读步骤；不装依赖；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；CI 的 frontend job（含 build）必须全绿；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
+    allowed_change_paths:
+      - frontend/src/api/adminStatements.ts
+      - frontend/src/api/customerNotifications.ts
+      - frontend/src/api/customerNotifications.test.ts
+      - frontend/src/features/portal/CustomerTransactionsTable.tsx
+      - frontend/src/features/portal/WalletPage.test.tsx
+      - frontend/src/features/portal/StatementsPage.tsx
+      - frontend/src/features/portal/StatementsPage.test.tsx
+      - frontend/src/features/portal/NotificationsPage.tsx
+      - frontend/src/features/portal/NotificationsPage.test.tsx
+      - frontend/src/features/portal/PortalHomePage.test.tsx
+      - frontend/src/i18n/locales/en.json
+    allowed_commands:
+      - docs.check
+      - policy.check
+      - tests.process
+      - lint.fix
+      - format.apply
+      - lint.check
+      - format.check
+      - frontend.test
+      - frontend.typecheck
+      - frontend.lint
+    execution: sequential
+    stop_on_first_failure: true
+    max_attempts: 1
+    acceptance:
+      kind: browser
+      command: acceptance.browser
+      timeout_seconds: 300
+      writes: false
+      steps:
+        - login_customer
+        - check_portal_wallet
+        - check_portal_statements
+        - check_portal_notifications
+
+    worker_handoff_state: awaiting_review
+    worker_failure_state: failed
+    terminal_states:
+      - completed
+      - failed
+      - cancelled
+
+    creates_branch: true
+    creates_pull_request: true
+    prohibited:
+      - production_deploy
+      - database_migration
+      - dependency_install
+      - credential_access
+      - direct_push_to_protected_branch
+      - merge
+      - bypass_ci
+      - bypass_review
