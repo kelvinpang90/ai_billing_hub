@@ -31,6 +31,10 @@ Rows of gate #708 v3 §7 marked AIH-TASK-217 covered here (the PDF download):
   the catch-all), never the company name or the exception's text;
 - **下载不改行** — every column of the row the same afterwards, no audit row.
 
+Gate #952 v9 §2.6「对账单」 (AIH-TASK-305): a version 1 and a version 2 snapshot of one customer
+both read back as stored and download as `render_statement_pdf` renders them; the version 1 row
+has neither subscription key. The version 2 row is inserted with its snapshot, as the bad ones are.
+
 A row with a bad snapshot, like the `DRAFT` and `VOID` ones, is inserted as a new row (the MySQL
 trigger refuses changing a finalized one).
 
@@ -64,6 +68,7 @@ from test_statement_generate import (
     JANUARY,
     NOTICE_B,
     SNAPSHOT_KEYS,
+    SUBSCRIPTION_KEYS,
     Statements,
 )
 from test_usage_billing import (
@@ -616,6 +621,43 @@ def test_a_customer_downloads_its_finalized_statement(client, app, books) -> Non
     # The same request twice: the same bytes.
     assert second.status_code == 200
     assert second.content == first.content
+
+
+def test_version_1_and_version_2_snapshots_both_read_and_download(client, app, books) -> None:
+    """Gate #952 v9 §2.6「对账单」: the snapshot is returned as stored, either version; a
+    version 1 row has neither subscription key, and its PDF neither subscription row."""
+    tenant = books.tenant("a")
+    [december] = with_months(books, tenant, DECEMBER)
+    assert december.snapshot_json["schema_version"] == 1
+    january = finalized_copy(
+        books,
+        december,
+        JANUARY,
+        {
+            **december.snapshot_json,
+            "schema_version": 2,
+            "period": JANUARY.label,
+            "total_subscription_fee": "-30.00000000",
+            "allowance_covered_amount": "1.25000000",
+        },
+    )
+    headers = portal(app, books, tenant)
+
+    for statement, keys in (
+        (december, SNAPSHOT_KEYS),
+        (january, SNAPSHOT_KEYS | SUBSCRIPTION_KEYS),
+    ):
+        row = stored(books, statement.public_id)
+        detail = data(client.get(f"{STATEMENTS}/{statement.public_id}", headers=headers))
+        assert detail["snapshot"] == row.snapshot_json
+        assert set(detail["snapshot"]) == keys
+        assert_no_cost_keys(detail)
+        response = download(client, headers, statement.public_id)
+        assert response.status_code == 200, response.text
+        assert response.content == rendered(row)
+        shows_fee = b"(Subscription fee)" in response.content
+        assert shows_fee == (keys != SNAPSHOT_KEYS)
+    assert not set(stored(books, december.public_id).snapshot_json) & SUBSCRIPTION_KEYS
 
 
 def test_every_statement_the_caller_may_not_download_is_the_same_404(client, app, books) -> None:

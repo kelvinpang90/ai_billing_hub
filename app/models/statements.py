@@ -96,7 +96,8 @@ class MonthlyStatement(Base):
     )
     # 生成时读到的 `wallets.version`：账本归属的高水位，序号不大于它的账本行一经生成就冻结。
     ledger_high_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    # 快照（schema_version = 1，键集合固定，设计 §2「快照」）。
+    # 快照（设计 §2「快照」）：`schema_version = 1`，键集合固定；当期有订阅费或额度抵扣额时为 2，
+    # 多 `total_subscription_fee` 与 `allowance_covered_amount` 两个键（设计闸门 #952 v9 §2.6）。
     snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     # 管理员手动补生成时为其 `users.id`；系统生成为 NULL。
     generated_by: Mapped[int | None] = mapped_column(_ForeignKeyInt, nullable=True)

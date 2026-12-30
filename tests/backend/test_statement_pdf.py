@@ -1,5 +1,8 @@
 """Monthly statement PDF rendering (gate #708 v3 §2「PDF」, §7 rows for AIH-TASK-216).
 
+快照版本 2（设计闸门 #952 v9 §2.6「对账单」，AIH-TASK-305）：订阅费与额度抵扣两行的位置与取值、
+原始值为 0 不显示、两个 0 的版本 2 与版本 1 字节相同（没有订阅的 PDF 不变）、版本 2 的校验。
+
 内容流不压缩：Helvetica 的文字是 Latin-1 的 `(…)` 字面量，fpdf2 会把其中的 `\\`、`(`、`)` 转义，
 所以检索前先用 `_literal` 转义同样的字符。Noto Sans SC 的文字是子集里的两字节编号，经 ToUnicode
 CMap 还原（`_unicode_texts`）。页数数 `/Type /Page` 对象（不含 `/Type /Pages`）。
@@ -156,6 +159,20 @@ def _snapshot() -> dict[str, Any]:
             ),
         ],
     }
+
+
+def _subscription_snapshot(
+    fee: str = "-30.00000000", covered: str = "12.34567890"
+) -> dict[str, Any]:
+    """Version 2 (gate #952 v9 §2.6「对账单」): the two more keys, and the closing with the fee."""
+    snapshot = _snapshot()
+    snapshot.update(
+        schema_version=2,
+        total_subscription_fee=fee,
+        allowance_covered_amount=covered,
+        closing_balance="1353.80864310",
+    )
+    return snapshot
 
 
 def _chinese_snapshot() -> dict[str, Any]:
@@ -374,12 +391,88 @@ def test_balance_summary_rows_pair_labels_with_snapshot_values() -> None:
     assert _after(texts, "Total customer charges") == "MYR 123.46"
 
 
-def test_pdf_has_no_cost_words() -> None:
+@pytest.mark.parametrize("snapshot", [_snapshot, _subscription_snapshot], ids=["v1", "v2"])
+def test_pdf_has_no_cost_words(snapshot: Callable[[], dict[str, Any]]) -> None:
     """INV-7 / ADR-0008 §5：只在内容流的文字里查，大小写不敏感。"""
-    content = " ".join(_texts(_render())).lower()
+    content = " ".join(_texts(_render(snapshot()))).lower()
 
     for word in ("cost", "markup", "margin", "profit", "sst", "tax amount"):
         assert word not in content, word
+
+
+# --- 订阅费与额度抵扣（设计闸门 #952 v9 §2.6「对账单」）-------------------------------------
+
+_FEE_LABEL = "Subscription fee"
+_COVERED_LABEL = "Covered by subscription allowance"
+
+
+def test_version_2_shows_the_fee_after_ai_usage_and_the_cover_after_the_charges() -> None:
+    texts = _texts(_render(_subscription_snapshot()))
+
+    assert _after(texts, _FEE_LABEL) == "MYR -30.00"
+    assert _after(texts, _COVERED_LABEL) == "MYR 12.35"
+    assert _after(texts, "Closing balance") == "MYR 1,353.81"
+    # 订阅费在 AI 用量之后、调整之前；抵扣额紧跟用量统计的收费合计。
+    usage = texts.index("AI usage this period")
+    assert texts.index(_FEE_LABEL) == usage + 2
+    assert texts.index("Adjustments") == usage + 4
+    charges = texts.index("Total customer charges")
+    assert texts.index(_COVERED_LABEL) == charges + 2
+    # 用量明细不带抵扣额。
+    assert texts.count(_COVERED_LABEL) == 1
+
+
+def test_version_1_shows_neither_row() -> None:
+    pdf = _render()
+
+    assert _literal(_FEE_LABEL) not in pdf
+    assert _literal(_COVERED_LABEL) not in pdf
+
+
+@pytest.mark.parametrize(
+    ("fee", "covered", "shown"),
+    [
+        ("0.00000000", "5.00000000", {_COVERED_LABEL}),
+        ("-0.00000000", "5.00000000", {_COVERED_LABEL}),
+        ("-30.00000000", "0.00000000", {_FEE_LABEL}),
+        # 按原始值判断：舍入到 0.00 的非零值照样显示。
+        ("-0.00100000", "0.00400000", {_FEE_LABEL, _COVERED_LABEL}),
+    ],
+)
+def test_a_version_2_amount_of_zero_is_not_shown(fee: str, covered: str, shown: set[str]) -> None:
+    pdf = _render(_subscription_snapshot(fee, covered))
+
+    for label in (_FEE_LABEL, _COVERED_LABEL):
+        assert (_literal(label) in pdf) == (label in shown), label
+    if shown == {_FEE_LABEL, _COVERED_LABEL}:
+        texts = _texts(pdf)
+        assert _after(texts, _FEE_LABEL) == "MYR 0.00"
+        assert _after(texts, _COVERED_LABEL) == "MYR 0.00"
+        assert b"MYR -0.00" not in pdf
+
+
+@pytest.mark.parametrize("snapshot", [_snapshot, _chinese_snapshot], ids=["ascii", "chinese"])
+def test_version_2_with_both_amounts_zero_renders_the_version_1_bytes(
+    snapshot: Callable[[], dict[str, Any]],
+) -> None:
+    """没有订阅时 PDF 与以前逐字相同：版本 1 的版面一行不多，版本 2 的两个 0 也不加行。"""
+    version_1 = snapshot()
+    version_2 = {
+        **copy.deepcopy(version_1),
+        "schema_version": 2,
+        "total_subscription_fee": "0.00000000",
+        "allowance_covered_amount": "0.00000000",
+    }
+
+    assert _render(version_2) == _render(version_1)
+
+
+def test_version_2_renders_identical_bytes_and_leaves_the_snapshot_alone() -> None:
+    value = _subscription_snapshot()
+    before = copy.deepcopy(value)
+
+    assert _render(value) == _render(_subscription_snapshot())
+    assert value == before
 
 
 # --- 金额与数字 -------------------------------------------------------------------------
@@ -1067,6 +1160,58 @@ def test_invalid_snapshot_is_rejected(mutate: Callable[[dict[str, Any]], None]) 
     before = copy.deepcopy(snapshot)
 
     # 只能是 StatementSnapshotInvalid：别的异常会让这条用例出错，而不是通过。
+    with pytest.raises(StatementSnapshotInvalid):
+        _render(snapshot)
+    assert snapshot == before
+
+
+_INVALID_V2: dict[str, Callable[[dict[str, Any]], None]] = {
+    # 版本与键集合：版本 2 恰好多这两个键，版本 1 一个也不能有。
+    "v2_missing_fee": _drop(("total_subscription_fee",)),
+    "v2_missing_covered": _drop(("allowance_covered_amount",)),
+    "v2_extra_key": _set(("subscription_fee_income",), "30.00000000"),
+    "v1_with_both_keys": _set(("schema_version",), 1),
+    "v3": _set(("schema_version",), 3),
+    "v2_bool": _set(("schema_version",), True),
+    "v2_float": _set(("schema_version",), 2.0),
+    "v2_string": _set(("schema_version",), "2"),
+    # 符号：订阅费 ≤ 0、抵扣额 ≥ 0。
+    "fee_positive": _set(("total_subscription_fee",), "0.00000001"),
+    "covered_negative": _set(("allowance_covered_amount",), "-0.00000001"),
+    # 金额格式
+    "fee_number": _set(("total_subscription_fee",), -30),
+    "fee_two_decimals": _set(("total_subscription_fee",), "-30.00"),
+    "fee_none": _set(("total_subscription_fee",), None),
+    "covered_plus_sign": _set(("allowance_covered_amount",), "+1.00000000"),
+    "covered_trailing_newline": _set(("allowance_covered_amount",), "1.00000000\n"),
+    # 版本 2 照样校验版本 1 的字段。
+    "v2_cost_key": _set(("estimated_cost",), "1.00000000"),
+    "v2_amount_one_decimal": _set(("opening_balance",), "1.5"),
+}
+
+
+def test_snapshot_without_schema_version_is_rejected() -> None:
+    snapshot = _snapshot()
+    del snapshot["schema_version"]
+
+    with pytest.raises(StatementSnapshotInvalid):
+        _render(snapshot)
+
+
+def test_version_1_with_one_subscription_key_is_rejected() -> None:
+    snapshot = _snapshot()
+    snapshot["total_subscription_fee"] = "0.00000000"
+
+    with pytest.raises(StatementSnapshotInvalid):
+        _render(snapshot)
+
+
+@pytest.mark.parametrize("mutate", list(_INVALID_V2.values()), ids=list(_INVALID_V2))
+def test_invalid_version_2_snapshot_is_rejected(mutate: Callable[[dict[str, Any]], None]) -> None:
+    snapshot = _subscription_snapshot()
+    mutate(snapshot)
+    before = copy.deepcopy(snapshot)
+
     with pytest.raises(StatementSnapshotInvalid):
         _render(snapshot)
     assert snapshot == before

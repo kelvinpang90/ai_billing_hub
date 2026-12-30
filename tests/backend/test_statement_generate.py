@@ -26,14 +26,22 @@ an empty `status_changed_at`, the other account statuses unchanged, internal met
 wallet still ineligible) and the zero statement of a closing month without activity. CLOSED
 tenants are made by writing the row directly, `status_changed_at` with it.
 
+Gate #952 v9 §7「对账单」 (AIH-TASK-305) covered here: a month with a fee, wholly and partly
+covered usage, overage and a top-up adds up in a version 2 snapshot; cover alone (the fee
+charged the month before) is version 2 with a zero fee, its events counted by the zero-cost
+rule; without a subscription the snapshot stays version 1; fees one second either side of a
+month edge go by `created_at`, after a version 1 month that stays as it was. Subscriptions and
+their periods are inserted directly (their services are other tasks').
+
 Ledger rows go through `post_transaction` (test_statement_ledger.py's `Books`); events
 are inserted directly, already `PROCESSED`. Tax policy versions are written the way
 test_tax_policy_db.py does: inserted as drafts, then published, truncated or retired.
 The MySQL half needs `BILLING_TEST_DATABASE_URL`; it skips without it — **a skip is not
-a pass**, CI sets it. On MySQL, `monthly_statements` and `tax_policy_versions` are
-truncated with foreign key checks off before and after every case (their triggers
-refuse DELETE). SQL text is never asserted; the idempotency case only looks for the
-ledger and event table names in what was sent.
+a pass**, CI sets it. On MySQL, `monthly_statements`, `tax_policy_versions` and the three
+subscription tables are truncated with foreign key checks off before and after every case
+(the triggers of the first two and of subscription periods refuse DELETE). SQL text is
+never asserted; the idempotency case only looks for the ledger and event table names in
+what was sent.
 """
 
 from __future__ import annotations
@@ -71,6 +79,7 @@ from alembic import command
 from app.core.database import create_session_factory
 from app.models.ai_catalog import AiModel, AiProvider
 from app.models.statements import MonthlyStatement, StatementStatus
+from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
 from app.models.tax_policy import (
     TaxJurisdiction,
     TaxPolicyStatus,
@@ -136,6 +145,8 @@ SNAPSHOT_KEYS = {
     "by_model",
     "by_project",
 }
+# Gate #952 v9 §2.6「对账单」: version 2 has exactly these two more top-level keys.
+SUBSCRIPTION_KEYS = {"total_subscription_fee", "allowance_covered_amount"}
 GROUP_COUNT_KEYS = {"request_count", "input_tokens", "output_tokens", "charges"}
 
 _RESERVED_LOG_ATTRS = frozenset(
@@ -247,6 +258,8 @@ class Statements(Books):
         catalog: tuple[int, int] | None,
         token_fields: Mapping[str, int] | None,
         seconds: str | None,
+        covered: Decimal = Decimal(0),
+        allowance: int | None = None,
     ) -> UsageEvent:
         number = next(BILLING_NUMBERS)
         meter = usage_repository.find_meter_type(
@@ -288,6 +301,8 @@ class Statements(Books):
             reference_customer_price=None,
             processed_at=processed_at,
             wallet_transaction_id=ledger_id,
+            subscription_period_id=allowance,
+            allowance_covered_amount=covered,
         )
         session.add(row)
         return row
@@ -305,9 +320,12 @@ class Statements(Books):
         catalog: tuple[int, int] | None = None,
         token_fields: Mapping[str, int] | None = None,
         seconds: str | None = None,
+        covered: str | None = None,
+        allowance: int | None = None,
     ) -> int:
         """An `AI_USAGE` ledger row and its processed event (`billable_cost` = −amount unless
-        `billable` says otherwise). Returns the ledger row id."""
+        `billable` says otherwise; `covered` more paid from the subscription period `allowance`).
+        Returns the ledger row id."""
         ledger_id = self.post(
             tenant, TransactionType.AI_USAGE, amount, created_at, occurred_at, event=False
         )
@@ -328,6 +346,8 @@ class Statements(Books):
                 catalog=catalog,
                 token_fields=token_fields,
                 seconds=seconds,
+                covered=Decimal(0) if covered is None else Decimal(covered),
+                allowance=allowance,
             )
             session.commit()
         return ledger_id
@@ -342,8 +362,11 @@ class Statements(Books):
         project: Tenancy | None = None,
         catalog: tuple[int, int] | None = None,
         token_fields: Mapping[str, int] | None = None,
+        covered: str | None = None,
+        allowance: int | None = None,
     ) -> None:
-        """A processed event with `billable_cost = 0` and no ledger row."""
+        """A processed event with `billable_cost = 0` and no ledger row: free, or (`covered`)
+        wholly paid from the subscription period `allowance`."""
         number = next(BILLING_NUMBERS)
         with self.factory() as session:
             self._event(
@@ -359,8 +382,59 @@ class Statements(Books):
                 catalog=catalog,
                 token_fields=token_fields,
                 seconds=None,
+                covered=Decimal(0) if covered is None else Decimal(covered),
+                allowance=allowance,
             )
             session.commit()
+
+    # -- subscriptions (the rows only: the services that write them are other tasks') --
+
+    def subscription_period(self, tenant: Tenancy, starts_at: dt.datetime) -> int:
+        """An `ACTIVE` subscription of the tenant's project and its first period from `starts_at`,
+        inserted directly; returns the period's row id for the events it covers. Its fee is
+        posted separately (`post(…, SUBSCRIPTION_FEE, …)`), as the charge writes it."""
+        ends_at = starts_at + 31 * DAY
+        with self.factory() as session:
+            subscription = ProjectSubscription(
+                public_id=str(uuid.uuid4()),
+                tenant_id=tenant.id,
+                project_id=tenant.project_id,
+                status=SubscriptionStatus.ACTIVE,
+                monthly_fee=Decimal("30"),
+                allowance_amount=Decimal("10"),
+                anchor_at=starts_at,
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=ends_at,
+                next_charge_at=ends_at - DAY,
+                cancel_at_period_end=False,
+                idempotency_key=f"statement-test-{next(BILLING_NUMBERS)}",
+                request_fingerprint="0" * 64,
+                allowance_available=True,
+                created_by=None,
+                created_at=starts_at,
+                updated_at=starts_at,
+            )
+            session.add(subscription)
+            session.flush()
+            period = SubscriptionPeriod(
+                public_id=str(uuid.uuid4()),
+                subscription_id=subscription.id,
+                tenant_id=tenant.id,
+                project_id=tenant.project_id,
+                sequence=1,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                usable_from=starts_at,
+                fee=Decimal("30"),
+                allowance_granted=Decimal("10"),
+                allowance_used=Decimal(0),
+                warned_at=None,
+                exhausted_at=None,
+            )
+            session.add(period)
+            session.commit()
+            return int(period.id)
 
     # -- tax policies (the writes of test_tax_policy_db.py, through the ORM) --
 
@@ -480,13 +554,17 @@ class Statements(Books):
 
 
 def _wipe(engine: Engine) -> None:
-    """Statements and tax policy versions refuse DELETE (triggers) and reference the tenants and
-    users `clean` deletes: TRUNCATE them first, with foreign key checks off."""
+    """Statements, tax policy versions and subscription periods refuse DELETE (triggers) and,
+    with the subscriptions, reference the tenants, projects and users `clean` deletes: TRUNCATE
+    them first, with foreign key checks off."""
     with engine.begin() as connection:
         connection.exec_driver_sql("SET FOREIGN_KEY_CHECKS = 0")
         try:
             connection.exec_driver_sql("TRUNCATE TABLE monthly_statements")
             connection.exec_driver_sql("TRUNCATE TABLE tax_policy_versions")
+            connection.exec_driver_sql("TRUNCATE TABLE subscription_allowance_changes")
+            connection.exec_driver_sql("TRUNCATE TABLE subscription_periods")
+            connection.exec_driver_sql("TRUNCATE TABLE project_subscriptions")
         finally:
             connection.exec_driver_sql("SET FOREIGN_KEY_CHECKS = 1")
     clean(engine)
@@ -724,6 +802,146 @@ def test_a_zero_cost_event_counts_only_when_processed_before_the_cutoff(books) -
     assert snapshot["total_customer_charges"] == money("0.25")
     assert snapshot["total_ai_usage"] == money("-0.25")
     assert snapshot["closing_balance"] == money(OPENING - Decimal("0.25"))
+
+
+# --- subscriptions (gate #952 v9 §2.6「对账单」, §7「对账单」) ------------------------------
+
+
+def _adds_up(snapshot: Mapping[str, Any]) -> bool:
+    """Opening + top-ups + usage + subscription fee + adjustments + prior = closing."""
+    movement = sum(
+        (
+            Decimal(snapshot[key])
+            for key in (
+                "total_topup",
+                "total_ai_usage",
+                "total_subscription_fee",
+                "total_adjustments",
+            )
+        ),
+        Decimal(0),
+    )
+    opening = Decimal(snapshot["opening_balance"])
+    prior = Decimal(snapshot["prior_period"]["total"])
+    return opening + movement + prior == Decimal(snapshot["closing_balance"])
+
+
+def test_a_month_with_a_fee_cover_overage_and_a_top_up_adds_up_in_version_2(books) -> None:
+    tenant = books.tenant()
+    allowance = books.subscription_period(tenant, DECEMBER.start + DAY)
+    books.post(tenant, TransactionType.TOPUP, "50", DECEMBER.start + DAY)
+    books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-30", DECEMBER.start + DAY + SECOND)
+    at = DECEMBER.start + 2 * DAY
+    # Wholly covered: no ledger row, counted like a zero-cost event.
+    books.free(tenant, at, at, covered="0.5", allowance=allowance)
+    # Partly covered: the rest from the wallet.
+    books.charge(tenant, at + HOUR, at + HOUR, "-0.25", covered="0.25", allowance=allowance)
+    # Overage once the allowance is used up: all from the wallet.
+    books.charge(tenant, at + 2 * HOUR, at + 2 * HOUR, "-0.125")
+    _, balance = books.wallet(tenant)
+
+    snapshot = books.generate(tenant, DECEMBER).statement.snapshot_json
+
+    assert snapshot["schema_version"] == 2
+    assert set(snapshot) == SNAPSHOT_KEYS | SUBSCRIPTION_KEYS
+    assert snapshot["total_subscription_fee"] == money("-30")
+    assert snapshot["allowance_covered_amount"] == money("0.75")
+    assert snapshot["total_topup"] == money("50")
+    assert snapshot["total_ai_usage"] == money("-0.375")
+    assert snapshot["total_adjustments"] == money(0)
+    assert snapshot["prior_period"]["total"] == money(0)
+    assert snapshot["opening_balance"] == money(OPENING)
+    assert snapshot["closing_balance"] == money(balance) == money(OPENING + Decimal("19.625"))
+    assert _adds_up(snapshot)
+    # All three events are this period's usage; the cover is not a charge, and the
+    # breakdowns carry no cover.
+    usage_line = counts(3, 3000, 6000, "0.375")
+    assert snapshot["request_count"] == 3
+    assert snapshot["total_customer_charges"] == money("0.375")
+    assert snapshot["by_provider"] == [{"provider_code": "anthropic", **usage_line}]
+    assert snapshot["by_model"] == [
+        {"provider_code": "anthropic", "model_code": "claude-x", **usage_line}
+    ]
+    assert snapshot["by_project"] == [
+        {"project_public_id": tenant.project_public_id, "project_name": "Chatbot", **usage_line}
+    ]
+    # The row as stored reads back the same.
+    [stored] = books.statements(tenant)
+    assert stored.snapshot_json == snapshot
+
+
+def test_cover_alone_writes_version_2_with_a_zero_fee_by_the_zero_cost_rule(books) -> None:
+    tenant = books.tenant()
+    # Charged in November: part of December's opening, not December's fee.
+    allowance = books.subscription_period(tenant, DECEMBER.start - 5 * DAY)
+    books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-30", DECEMBER.start - 5 * DAY)
+    books.free(
+        tenant, DECEMBER.start + DAY, DECEMBER.start + DAY, covered="1.5", allowance=allowance
+    )
+    # Processed one second before the cutoff: counted. At the cutoff: in no period at all.
+    occurred = DECEMBER.start + 20 * DAY
+    books.free(tenant, DECEMBER.cutoff - SECOND, occurred, covered="0.25", allowance=allowance)
+    books.free(tenant, DECEMBER.cutoff, occurred, covered="2", allowance=allowance)
+
+    december = books.generate(tenant, DECEMBER).statement.snapshot_json
+    january = books.generate(tenant, JANUARY).statement.snapshot_json
+
+    assert december["schema_version"] == 2
+    assert set(december) == SNAPSHOT_KEYS | SUBSCRIPTION_KEYS
+    assert december["total_subscription_fee"] == money(0)
+    assert december["allowance_covered_amount"] == money("1.75")
+    assert december["request_count"] == 2
+    assert (december["total_ai_usage"], december["total_customer_charges"]) == (money(0),) * 2
+    assert december["opening_balance"] == december["closing_balance"] == money(OPENING - 30)
+    assert _adds_up(december)
+    # Nothing of the subscription in January: back to version 1, without the two keys.
+    assert january["schema_version"] == 1
+    assert set(january) == SNAPSHOT_KEYS
+    assert january["request_count"] == 0
+    assert january["opening_balance"] == january["closing_balance"] == money(OPENING - 30)
+
+
+def test_without_a_subscription_the_snapshot_stays_version_1(books) -> None:
+    tenant = books.tenant()
+    books.post(tenant, TransactionType.TOPUP, "5", DECEMBER.start + DAY)
+    books.charge(tenant, DECEMBER.start + 2 * DAY, DECEMBER.start + 2 * DAY, "-0.25")
+    books.free(tenant, DECEMBER.start + 3 * DAY, DECEMBER.start + 3 * DAY)
+
+    snapshot = books.generate(tenant, DECEMBER).statement.snapshot_json
+
+    assert snapshot["schema_version"] == 1
+    assert set(snapshot) == SNAPSHOT_KEYS
+    assert not set(snapshot) & SUBSCRIPTION_KEYS
+    assert snapshot["closing_balance"] == money(OPENING + Decimal("4.75"))
+
+
+def test_a_fee_at_the_month_edges_goes_by_created_at_after_a_version_1_month(books) -> None:
+    tenant = books.tenant()
+    books.charge(tenant, DECEMBER.start + DAY, DECEMBER.start + DAY, "-0.25")
+    december = books.generate(tenant, DECEMBER).statement
+    # The last second of January, then the first second of February: February's although it
+    # is before January's cutoff (a fee has no grace day).
+    books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-10", JANUARY.end - SECOND)
+    books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-20", JANUARY.end)
+
+    january = books.generate(tenant, JANUARY).statement.snapshot_json
+    february = books.generate(tenant, FEBRUARY).statement.snapshot_json
+
+    # December, generated before any fee, stays the version 1 row it was.
+    [stored, _, _] = books.statements(tenant)
+    assert stored.snapshot_json == december.snapshot_json
+    assert stored.snapshot_json["schema_version"] == 1
+    assert set(stored.snapshot_json) == SNAPSHOT_KEYS
+    for snapshot, fee in ((january, "-10"), (february, "-20")):
+        assert snapshot["schema_version"] == 2
+        assert set(snapshot) == SNAPSHOT_KEYS | SUBSCRIPTION_KEYS
+        assert snapshot["total_subscription_fee"] == money(fee)
+        assert snapshot["allowance_covered_amount"] == money(0)
+        assert _adds_up(snapshot)
+    assert january["opening_balance"] == december.snapshot_json["closing_balance"]
+    assert february["opening_balance"] == january["closing_balance"]
+    assert february["closing_balance"] == money(books.wallet(tenant)[1])
+    assert february["closing_balance"] == money(OPENING - Decimal("30.25"))
 
 
 # --- usage statistics (§7「用量统计」) ----------------------------------------------------

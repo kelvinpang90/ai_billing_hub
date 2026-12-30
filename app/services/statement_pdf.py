@@ -11,6 +11,10 @@ AIH-TASK-216。下载接口属于 AIH-TASK-217。
 ⚠️ **先校验、再渲染**：输入任何一处不合规都抛 `StatementSnapshotInvalid`，不抛别的异常；键集合
 恰好相等，多一个键也拒绝（INV-7）；不复核算术（设计 §9 备选 D）。
 
+⚠️ **两个快照版本**（设计闸门 #952 v9 §2.6「对账单」，AIH-TASK-305）：版本 2 多
+`total_subscription_fee`（≤ 0）与 `allowance_covered_amount`（≥ 0），各自按原始值不为 0 时多印一行；
+版本 1 没有这两个键、不印这两行，渲染结果与之前逐字节相同。
+
 ⚠️ **可重现**：创建时刻取 `finalized_at`、不压缩内容流、月份缩写不经 locale，同一份输入在任何
 进程里渲染的字节都相同（含中文字体子集）。
 
@@ -41,6 +45,9 @@ STATEMENT_ISSUER_NAME: Final = "Acuven Technology Sdn Bhd"
 STATEMENT_FONT_SHA256: Final = NOTO_FONT_SHA256
 
 _SCHEMA_VERSION: Final = 1
+_SUBSCRIPTION_SCHEMA_VERSION: Final = 2
+_SUBSCRIPTION_FEE: Final = "total_subscription_fee"
+_ALLOWANCE_COVERED: Final = "allowance_covered_amount"
 _TOP_KEYS: Final = frozenset(
     {
         "schema_version",
@@ -64,6 +71,11 @@ _TOP_KEYS: Final = frozenset(
         "by_project",
     }
 )
+# 版本 → 顶层键集合。
+_TOP_KEYS_OF: Final = {
+    _SCHEMA_VERSION: _TOP_KEYS,
+    _SUBSCRIPTION_SCHEMA_VERSION: _TOP_KEYS | {_SUBSCRIPTION_FEE, _ALLOWANCE_COVERED},
+}
 _TAX_NOTICE_KEYS: Final = frozenset({"zh", "en"})
 _PRIOR_PERIOD_KEYS: Final = frozenset({"usage", "rebill", "total"})
 _PRIOR_USAGE_KEYS: Final = frozenset({"usage_period", "request_count", "amount"})
@@ -197,10 +209,13 @@ def _list(value: object, name: str) -> list[Any]:
 
 def _validate(snapshot: object, statement_number: object, finalized_at: object) -> None:
     """Check every rule of 设计 §2「校验」; nothing is modified and no arithmetic is re-checked."""
-    top = _keys(snapshot, _TOP_KEYS, "snapshot")
-    version = top["schema_version"]
-    if not isinstance(version, int) or isinstance(version, bool) or version != _SCHEMA_VERSION:
+    if not isinstance(snapshot, dict):
+        raise StatementSnapshotInvalid("snapshot is not an object")
+    version = snapshot.get("schema_version")
+    # bool 是 int 的子类、`1.0 == 1`：只认真正的 int，再查它是不是已知的版本。
+    if type(version) is not int or version not in _TOP_KEYS_OF:
         raise StatementSnapshotInvalid("snapshot schema_version is not supported")
+    top = _keys(snapshot, _TOP_KEYS_OF[version], "snapshot")
     period = _period(top["period"], "period")
 
     if not isinstance(statement_number, str):
@@ -221,6 +236,14 @@ def _validate(snapshot: object, statement_number: object, finalized_at: object) 
         _amount(top[key], key)
     for key in _TOP_COUNTS:
         _count(top[key], key)
+    if version == _SUBSCRIPTION_SCHEMA_VERSION:
+        _amount(top[_SUBSCRIPTION_FEE], _SUBSCRIPTION_FEE)
+        _amount(top[_ALLOWANCE_COVERED], _ALLOWANCE_COVERED)
+        # 订阅费是扣款（≤ 0），抵扣额不是钱包发生额（≥ 0）。
+        if Decimal(top[_SUBSCRIPTION_FEE]) > 0:
+            raise StatementSnapshotInvalid(f"snapshot field {_SUBSCRIPTION_FEE} is positive")
+        if Decimal(top[_ALLOWANCE_COVERED]) < 0:
+            raise StatementSnapshotInvalid(f"snapshot field {_ALLOWANCE_COVERED} is negative")
 
     prior = _keys(top["prior_period"], _PRIOR_PERIOD_KEYS, "prior_period")
     _amount(prior["rebill"], "prior_period.rebill")
@@ -274,6 +297,15 @@ def _malaysia_time(moment: dt.datetime) -> str:
     """A naive UTC datetime as `YYYY-MM-DD HH:MM MYT`."""
     local = moment.replace(tzinfo=dt.UTC).astimezone(_MALAYSIA)
     return f"{local:%Y-%m-%d %H:%M} MYT"
+
+
+def _subscription_row(snapshot: dict[str, Any], key: str, label: str) -> list[tuple[str, str]]:
+    """The row of a version 2 amount, or none: version 1 has no such key, and a raw value of
+    0 is not shown (judged before rounding, 设计闸门 #952 v9 §2.6「对账单」)."""
+    raw = snapshot.get(key)
+    if raw is None or Decimal(raw) == 0:
+        return []
+    return [(label, _display_money(raw))]
 
 
 # --- 版面 -------------------------------------------------------------------------------
@@ -427,6 +459,7 @@ def render_statement_pdf(
                 ("Opening balance", _display_money(snapshot["opening_balance"])),
                 ("Top-ups", _display_money(snapshot["total_topup"])),
                 ("AI usage this period", _display_money(snapshot["total_ai_usage"])),
+                *_subscription_row(snapshot, _SUBSCRIPTION_FEE, "Subscription fee"),
                 ("Adjustments", _display_money(snapshot["total_adjustments"])),
                 ("Prior-period adjustments", _display_money(prior["total"])),
                 ("Closing balance", _display_money(snapshot["closing_balance"])),
@@ -465,6 +498,9 @@ def render_statement_pdf(
                 ("Input tokens", _display_count(snapshot["input_tokens"])),
                 ("Output tokens", _display_count(snapshot["output_tokens"])),
                 ("Total customer charges", _display_money(snapshot["total_customer_charges"])),
+                *_subscription_row(
+                    snapshot, _ALLOWANCE_COVERED, "Covered by subscription allowance"
+                ),
             ],
         )
 

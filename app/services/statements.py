@@ -7,6 +7,8 @@ AIH-TASK-156 这一层：本期用量统计 `E(M)`、自检第 2、3 条、固�
 合格性判定与 `generate_statement`。
 AIH-TASK-157 这一层：一个租户的 catch-up `catch_up_tenant` 与每小时的 `generate_due`
 （每个 (租户, 账期) 一个事务）；Celery 任务在 app/tasks/statements.py，审计属于 AIH-TASK-159。
+AIH-TASK-305（设计闸门 #952 v9 §2.6「对账单」）：订阅费是发生额的一类（按 `created_at` 归月，
+与充值相同），用量统计加额度抵扣额（不进金额等式）；当期两者有一个不为 0 时快照写版本 2。
 
 ⚠️ **不写账本与钱包**（INV-4、INV-5）：账本与事件只读、不加锁；唯一的写是
 `generate_statement` 的一条 `monthly_statements` INSERT，只 flush、不提交；
@@ -14,7 +16,8 @@ AIH-TASK-157 这一层：一个租户的 catch-up `catch_up_tenant` 与每小时
 唯一的锁是 `resolve_tax_policy` 对税务政策的共享读（设计 §4）。
 每条查询都带 `tenant_id`（INV-8）。金额在 SQL 里用 `SUM` 在 `DECIMAL` 上求和，
 Python 侧只有 `Decimal` 加减，不经 float（INV-10）。
-快照只来自账本金额与 `billable_cost`，不读成本、汇率、加价、价格版本与规则列（INV-7）。
+快照只来自账本金额、`billable_cost` 与 `allowance_covered_amount`，
+不读成本、汇率、加价、价格版本与规则列（INV-7）。
 
 ⚠️ 库里所有时刻都是 naive UTC；账期是马来西亚日历月（固定 UTC+8）。
 账期标签先判形状与范围（2000-01 到 2999-12），再做任何日期运算：
@@ -89,6 +92,9 @@ CHECK_MISSING_EVENT: Final = "missing_event"
 
 # 设计 §2「快照」。
 SNAPSHOT_SCHEMA_VERSION: Final = 1
+# 设计闸门 #952 v9 §2.6「对账单」：当期订阅费或抵扣额不为 0 时才写，多两个顶层键；
+# 否则仍写版本 1，没有订阅的对账单旧代码照样能读。
+SUBSCRIPTION_SNAPSHOT_SCHEMA_VERSION: Final = 2
 STATEMENT_CURRENCY: Final = "MYR"
 # 设计 §2「生成函数」第 6 步：`ST-<YYYYMM>-` 加 8 个 Crockford base32 随机字符。
 _CROCKFORD_BASE32: Final = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -428,6 +434,8 @@ class LedgerSection:
     closing_balance: Decimal
     total_topup: Decimal
     total_ai_usage: Decimal
+    # `SUBSCRIPTION_FEE` 行之和（≤ 0），按 `created_at` 归月（设计闸门 #952 v9 §2.6）。
+    total_subscription_fee: Decimal
     total_adjustments: Decimal
     # 按 `usage_period` 升序。
     prior_usage: tuple[PriorUsage, ...]
@@ -538,13 +546,19 @@ def ledger_section(
         closing_balance=closing,
         total_topup=total_of([TransactionType.TOPUP]),
         total_ai_usage=current_amount,
+        total_subscription_fee=total_of([TransactionType.SUBSCRIPTION_FEE]),
         total_adjustments=total_of(_ADJUSTMENT_TYPES),
         prior_usage=prior_usage,
         prior_rebill=prior_rebill,
         prior_total=prior_total,
         current_usage_rows=current_rows,
     )
-    movement = section.total_topup + section.total_ai_usage + section.total_adjustments
+    movement = (
+        section.total_topup
+        + section.total_ai_usage
+        + section.total_subscription_fee
+        + section.total_adjustments
+    )
     if opening + movement + prior_total != closing:
         _integrity_failure(tenant_public_id, period, CHECK_BALANCE)
     return section
@@ -598,6 +612,9 @@ class UsageSection:
     output_tokens: int
     # `billable_cost` 之和（≥ 0）。
     total_customer_charges: Decimal
+    # `allowance_covered_amount` 之和（≥ 0）：额度抵掉、不从钱包扣的部分，不进金额等式
+    # （设计闸门 #952 v9 §2.6）。明细不带它。
+    allowance_covered_amount: Decimal
     # `E(M)` 里收费事件（`wallet_transaction_id` 非空）的条数：自检第 3 条。
     charged_event_count: int
     # 按 `provider_code`、`(provider_code, model_code)`、`(project_name, project_public_id)`
@@ -618,6 +635,7 @@ def _current_events(
 
     收费事件跟随账本行：`seq <= hw` 且 `created_at < cutoff(M)`（`occ` 在本月时
     `S(M)` 的条件化简为此）；零收费事件按 `processed_at < cutoff(M)`。
+    完全由额度抵扣的事件没有账本行，就是零收费事件（设计闸门 #952 v9 §2.6），规则不另加。
     """
     charged = and_(
         UsageEvent.wallet_transaction_id.is_not(None),
@@ -670,6 +688,7 @@ def usage_section(
             func.coalesce(func.sum(input_tokens), 0).label("input_tokens"),
             func.coalesce(func.sum(output_tokens), 0).label("output_tokens"),
             func.coalesce(func.sum(UsageEvent.billable_cost), 0).label("charges"),
+            func.coalesce(func.sum(UsageEvent.allowance_covered_amount), 0).label("covered"),
             func.count(UsageEvent.wallet_transaction_id).label("charged_event_count"),
         ).select_from(UsageEvent),
         tenant_id,
@@ -731,6 +750,7 @@ def usage_section(
         input_tokens=int(total.input_tokens),
         output_tokens=int(total.output_tokens),
         total_customer_charges=Decimal(total.charges),
+        allowance_covered_amount=Decimal(total.covered),
         charged_event_count=int(total.charged_event_count),
         by_provider=tuple(
             ProviderUsage(code, *counts) for code, counts in sorted(providers.items())
@@ -779,12 +799,34 @@ def build_snapshot(
     ledger: LedgerSection,
     usage: UsageSection,
 ) -> dict[str, Any]:
-    """`snapshot_json` with exactly the keys of design §2「快照」 (`schema_version = 1`).
+    """`snapshot_json` with exactly the keys of design §2「快照」 (`schema_version = 1`), or
+    those plus two when the period has a subscription fee or allowance cover (`= 2`).
 
     金额经 `money_text` 写成 8 位小数字符串，计数是 `int`。
     `tax_notice` 是税务政策版本 `document_notice` 的原文。
+    版本 2（设计闸门 #952 v9 §2.6「对账单」）：订阅费或抵扣额不为 0 时才写，多
+    `total_subscription_fee`（符号同 `total_ai_usage`）与 `allowance_covered_amount`；
+    否则是逐字不变的版本 1，没有这两个键。
     ⚠️ 不加成本、汇率、加价、毛利、版本、规则或内部 id 的键（INV-7）。
     """
+    snapshot = _version_one_snapshot(
+        period, company_name=company_name, tax_notice=tax_notice, ledger=ledger, usage=usage
+    )
+    if ledger.total_subscription_fee != 0 or usage.allowance_covered_amount != 0:
+        snapshot["schema_version"] = SUBSCRIPTION_SNAPSHOT_SCHEMA_VERSION
+        snapshot["total_subscription_fee"] = money_text(ledger.total_subscription_fee)
+        snapshot["allowance_covered_amount"] = money_text(usage.allowance_covered_amount)
+    return snapshot
+
+
+def _version_one_snapshot(
+    period: StatementPeriod,
+    *,
+    company_name: str,
+    tax_notice: DocumentNotice,
+    ledger: LedgerSection,
+    usage: UsageSection,
+) -> dict[str, Any]:
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "period": period.label,
@@ -1147,6 +1189,7 @@ __all__ = [
     "GENERATION_DELAY",
     "SNAPSHOT_SCHEMA_VERSION",
     "STATEMENT_CURRENCY",
+    "SUBSCRIPTION_SNAPSHOT_SCHEMA_VERSION",
     "BeforeCommit",
     "GenerateResult",
     "LedgerSection",

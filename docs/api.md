@@ -4292,6 +4292,9 @@ AIH-TASK-217。
 
 管理员下载到的与客户自己下载的是**同一份 PDF**（字节相同，不额外印任何内部字段）。PDF 每次下载由服务端从定稿时冻结的
 快照现生成，不存文件；同一份对账单任何时候下载字节都相同，之后改公司名、改项目名、发布新的税务政策都不改变它。
+两个[快照版本](#快照)都能下载：版本 2 的 `total_subscription_fee` 不为 0 时，余额摘要在 AI 用量之后、调整之前多一行
+`Subscription fee`；`allowance_covered_amount` 不为 0 时，用量摘要在收费合计之后多一行
+`Covered by subscription allowance`（按快照里的原始值判断是否为 0）。版本 1 的 PDF 与以前逐字节相同。
 
 | HTTP | `error.code` | 什么时候 |
 | --- | --- | --- |
@@ -4340,26 +4343,33 @@ AIH-TASK-217。
 
 ### 快照
 
-`snapshot` 的键集合固定（`schema_version` 为 1），恰好下面这些键，不含任何成本、汇率、加价、毛利、价格版本、规则或
-内部 id。**金额都是带符号、恰好 8 位小数的字符串**（见[金额](#金额inv-10)），扣款为负；计数与 token 数是整数。
+`snapshot` 的键集合按 `schema_version` 固定：版本 1 恰好下面这些键（标「仅版本 2」的两行除外），版本 2 恰好再多那两个
+键；都不含任何成本、汇率、加价、毛利、价格版本、规则或内部 id。**金额都是带符号、恰好 8 位小数的字符串**
+（见[金额](#金额inv-10)），扣款为负；计数与 token 数是整数。
+
+**快照版本**（设计闸门 #952 v9 §2.6「对账单」）：当期订阅费或额度抵扣额不为 0 时写版本 2，否则仍写版本 1。没有订阅
+的客户得到的对账单与以前完全相同；已生成的版本 1 对账单一字不改，接口原样返回、PDF 照常下载。调用方按
+`schema_version` 读：版本 1 没有这两个键，就不显示这两项。
 
 | 字段 | 说明 |
 | --- | --- |
-| `schema_version` | 整数 `1` |
+| `schema_version` | 整数 `1` 或 `2`，见上 |
 | `period` | 账期 `YYYY-MM` |
 | `currency` | `"MYR"` |
 | `company_name` | 生成时的公司名 |
 | `tax_notice` | `{"zh": …, "en": …}`：cut-off 时刻生效的税务政策版本的说明原文，逐字照抄；以后改措辞不影响已生成的对账单 |
 | `opening_balance` | 期初余额：等于上一期对账单的 `closing_balance`；客户的第一份对账单为截至本期之前归属的账本之和 |
 | `total_topup` | 本期充值之和（≥ 0） |
-| `total_ai_usage` | 本期发生的 AI 用量扣费之和（≤ 0） |
+| `total_ai_usage` | 本期发生的 AI 用量扣费之和（≤ 0）：钱包实际扣款，不含额度抵扣的部分 |
+| `total_subscription_fee` | **仅版本 2**。本期订阅月费的账本金额之和（≤ 0，符号同 `total_ai_usage`）；按账本行的入账时刻归月，与充值相同（没有宽限日） |
 | `total_adjustments` | 本期调账、赠送、退款调整与系统更正之和 |
 | `prior_period` | 上期调整：`usage`（数组，每项 `usage_period` 原用量月份 `YYYY-MM`、`request_count` 行数、`amount` 金额，按 `usage_period` 升序）、`rebill`（重新计费之和）、`total`（两者之和）。在 cut-off 之后才入账的往期用量记在这里，原月份的对账单不变 |
-| `closing_balance` | 期末余额 = `opening_balance` + `total_topup` + `total_ai_usage` + `total_adjustments` + `prior_period.total` |
+| `closing_balance` | 期末余额 = `opening_balance` + `total_topup` + `total_ai_usage` + `total_subscription_fee`（版本 1 按 0）+ `total_adjustments` + `prior_period.total` |
 | `request_count` | 本期用量请求数（含零收费请求） |
 | `conversation_count` | 本期去重的会话数（没有会话 id 的请求不计） |
 | `input_tokens` / `output_tokens` | 本期输入 / 输出 token 数（没有 token 的请求按 0） |
 | `total_customer_charges` | 本期用量的客户收费之和（≥ 0，等于 `−total_ai_usage`） |
+| `allowance_covered_amount` | **仅版本 2**。本期用量统计所含请求由订阅额度抵扣的金额之和（≥ 0）；不从钱包扣，**不进期末余额的等式**。完全由额度抵扣的请求与零收费请求同一规则：发生在本月、且在 cut-off 前处理完才计入。下面三个明细不带抵扣额 |
 | `by_provider` | 数组，每项 `provider_code`、`request_count`、`input_tokens`、`output_tokens`、`charges`，按 `provider_code` 升序 |
 | `by_model` | 数组，每项 `provider_code`、`model_code` 与上面四个计数字段，按 `(provider_code, model_code)` 升序 |
 | `by_project` | 数组，每项 `project_public_id`、`project_name`（生成时的项目名）与上面四个计数字段，按项目名升序（同名按 `project_public_id`） |
