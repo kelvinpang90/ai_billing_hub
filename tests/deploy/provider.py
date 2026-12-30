@@ -4,7 +4,8 @@
 `<编号> <拖慢秒数> <填充>`：收齐正文后给这个编号记一次，拖够秒数再回一份完整的 Anthropic 应答，
 应答的文字就是编号，负载据此确认拿到的是自己的那一份。
 
-`GET /calls` 返回「编号 → 收到次数」。计数只在内存里，容器重建就清零。
+`GET /calls` 返回「编号 → 收到次数」，`GET /sources` 返回「编号 → 最近一次是从哪个地址来的」，据此认
+是哪个接口在处理。都只在内存里，容器重建就清零。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = 9000
 
 _calls: Counter[str] = Counter()
+_sources: dict[str, str] = {}
 _lock = threading.Lock()
 
 
@@ -37,8 +39,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         with _lock:
-            calls = dict(_calls)
-        self._answer(calls)
+            answer = dict(_sources if self.path == "/sources" else _calls)
+        self._answer(answer)
 
     def do_POST(self) -> None:
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -47,6 +49,7 @@ class Handler(BaseHTTPRequestHandler):
         request_id, delay, _padding = text.split(" ", 2)
         with _lock:
             _calls[request_id] += 1
+            _sources[request_id] = self.client_address[0]
         time.sleep(float(delay))
         self._answer(
             {
