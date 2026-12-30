@@ -104,7 +104,16 @@ def test_the_load_notices_a_deploy_that_does_not_wait_for_old_workers(
 
     assert outcome.returncode == 0
     assert "for the nginx workers from before the reload to finish" not in outcome.log
-    assert load.failures, "removing the wait went unnoticed: raise the load, keep this assertion"
+    # 只认停机造成的那一种：nginx 收齐请求后连不上 api，模型没被调用。别的偶发失败不算数
+    calls = stack.provider_calls()
+    caused = [
+        result
+        for result in load.failures
+        if result.status == 424
+        and "AI_GATEWAY_UNAVAILABLE" in result.error
+        and result.request_id not in calls
+    ]
+    assert caused, "removing the wait went unnoticed: raise the load, keep this assertion"
 
 
 # 下面两条验证后续场景（AIH-TASK-345～349）要用的工具本身
