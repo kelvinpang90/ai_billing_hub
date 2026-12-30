@@ -1,7 +1,7 @@
 # Acuven Central AI Billing Platform
 ## Product Requirements & Technical Implementation Specification
 
-**Version:** 1.13  
+**Version:** 1.14  
 **Status:** V1 Development Specification — Revised after architecture and financial review  
 **Owner:** Acuven Technology Sdn Bhd  
 **Primary Market:** Malaysia  
@@ -26,6 +26,7 @@
 | 1.11 | 2026-12-19 | Normative, one rule. **§17.1** previously showed every fetched FX rate waiting for an administrator. It now defines the approval workflow for automatic retrieval: a fetched quote newer than the rate in effect and within 3% of it is published by the system with an audit record; anything else stays a draft, raises an alert, and waits for an administrator. Design gate #908 v1, ADR-0022. |
 | 1.12 | 2026-12-27 | Normative. Every Acuven product calls AI providers through one **standard interface** of the AI Module, and existing products migrate to it (product owner decisions of 2026-12-27; rationale and costs in `docs/adr/ADR-0023-standard-ai-interface.md`; implementation design is design gate #911 v7). Added **§141.7**. Amended to match: §2.1 (who calls providers), §3.3 and §126 (addenda: usage reporting by `ai_chatbot_demo` and `acuven_aichat` is no longer planned), §34 (transcription goes through the AI Module), §107 (provider-native bodies on the standard interface), §121 and §135 (the gateway exclusion now covers third-party systems only), and §141.1, §141.4, §141.5, §141.6. |
 | 1.13 | 2026-12-27 | Normative, transcription only (product owner decisions of 2026-12-27; implementation design is design gate #927 v3). **§141.7**: the project key is carried in the request header the provider's official SDK uses; audio and transcripts join the content that is never stored or logged; the transcription path and its metering source are named. **§34** points at the approved design. |
+| 1.14 | 2026-12-30 | Normative. A project can carry a **subscription**: a fixed monthly fee debited from the wallet that grants an AI allowance for that project only (product owner decisions of 2026-12-29; rationale and costs in `docs/adr/ADR-0024-subscription-billing.md`; implementation design is design gate #952 v9). **§7**: a subscription allowance is not wallet balance; it is recorded per project and per billing period and expires at the end of the period; "credit never expires" refers to the wallet only. **§8**: new debit transaction type `SUBSCRIPTION_FEE` with source `SUBSCRIPTION_PERIOD`. **§24**: the balance condition of the effective service status is also met when the project's open subscription has published that allowance is available; the order of the other checks is unchanged. §121 (no automatic top-up) is unchanged. |
 
 ## Document Navigation
 
@@ -354,7 +355,7 @@ V1 wallet rules:
 
 1. Prepaid model.
 2. Customer tops up wallet before usage.
-3. Credit never expires.
+3. Wallet credit never expires. This applies to the wallet balance only, not to subscription allowances (rule 12).
 4. Payment Gateway fees are paid by Acuven.
 5. If customer pays RM100:
    - Wallet receives RM100.
@@ -371,6 +372,7 @@ V1 wallet rules:
    - Integrated Application Backend receives reactivation webhook
 10. A balance of exactly RM0 remains `SUSPENDED`. The top-up API and UI must calculate and display a minimum recovery amount that both clears negative balance and leaves a positive balance.
 11. Low-balance, suspension, and reactivation notifications are emitted only on an actual state transition, not on every balance mutation.
+12. **Subscription allowance (v1.14).** A subscription's monthly fee is debited from the wallet (§8 `SUBSCRIPTION_FEE`); the allowance it grants is not wallet balance and never enters the wallet. It is recorded per project and per billing period, can be used only by usage events of that project, and expires unused at the end of its period: no carry-over, no refund, and no ledger entry for the expiry. Usage of the project is charged to the allowance first and any remainder to the wallet. Other projects of the same tenant never use it. See the [subscription billing design](design/SUBSCRIPTION-BILLING.md) and ADR-0024.
 
 ---
 
@@ -394,7 +396,10 @@ REBILL_DEBIT
 REFUND_ADJUSTMENT
 BONUS
 SYSTEM_CORRECTION
+SUBSCRIPTION_FEE
 ```
+
+`SUBSCRIPTION_FEE` (v1.14) is a debit with source `SUBSCRIPTION_PERIOD`: one row per charged subscription period, referencing that period. A period with a zero fee writes no ledger row, because the ledger does not record zero amounts.
 
 V1 does not implement Payment Gateway refund automation.
 
@@ -1200,6 +1205,17 @@ AND project.integration_status = ENABLED
 ```
 
 Otherwise the effective status is `BLOCK_AI` with a machine-readable reason code. Top-up may change only `billing_status`; it must never reactivate an administratively disabled or closed tenant/project.
+
+**Subscription allowance (v1.14).** The balance condition `tenant.billing_status = ACTIVE` (or, for the internal tenant, `INTERNAL_METERED_ONLY`) is also met when the project's open subscription has published that allowance is available (§7 rule 12):
+
+```text
+balance condition =
+    tenant.billing_status = ACTIVE
+ OR tenant.billing_mode = INTERNAL_METERED_ONLY
+ OR the project's open subscription has allowance_available = true
+```
+
+The order of evaluation is unchanged: account disabled or closed and project disabled are still checked first, so an allowance never overrides an administrative disable. `allowance_available` is a published state of the same kind as `billing_status`: it is set when a period is charged, cleared when the subscription leaves `ACTIVE`, and otherwise recomputed by a periodic scan, so it may lag actual allowance use by up to about 60 seconds. The AI request path only reads this published value; it does not compare allowance amounts, look up prices, or debit anything, so §121's exclusion of synchronous balance checks on the request path still holds. `billing_status` itself continues to depend on the wallet balance only.
 
 Every effective status transition increments a tenant-scoped monotonic `status_version`. Webhooks and reconciliation responses must carry that version.
 
