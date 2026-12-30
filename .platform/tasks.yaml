@@ -17408,7 +17408,7 @@ tasks:
     title: 订阅第三层：账本加月费类型，通知表放宽类型并记下是哪个项目
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S2c：迁移 0046，放宽两张表的 CHECK，没有写入方。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-303
     acceptance_criteria:

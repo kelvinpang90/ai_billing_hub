@@ -112,7 +112,7 @@ def test_a_float_is_refused_even_when_it_looks_exact() -> None:
 
 
 def test_every_type_has_exactly_one_sign_rule_and_one_source() -> None:
-    """三组符号规则互不相交且覆盖全部九种；每种类型恰好对应一个来源类型。
+    """三组符号规则互不相交且覆盖全部十种；每种类型恰好对应一个来源类型。
 
     ⚠️ 数据库 CHECK 是由这几组映射生成的，漏掉一种类型，CHECK 会拒绝它的每一行。
     """
@@ -138,6 +138,10 @@ def test_the_mapping_matches_the_design() -> None:
     assert REFERENCE_TYPE_FOR[TransactionType.REBILL_CREDIT] is ReferenceType.REBILL
     assert REFERENCE_TYPE_FOR[TransactionType.REBILL_DEBIT] is ReferenceType.REBILL
     assert REFERENCE_TYPE_FOR[TransactionType.SYSTEM_CORRECTION] is ReferenceType.SYSTEM
+    # 订阅月费：借方，来源是账期（设计闸门 #952 v9 §2.1）。
+    source = REFERENCE_TYPE_FOR[TransactionType.SUBSCRIPTION_FEE]
+    assert source is ReferenceType.SUBSCRIPTION_PERIOD
+    assert TransactionType.SUBSCRIPTION_FEE in DEBIT_TYPES
     # 系统外人工退款之后的扣回：借方（spec §8）。
     assert TransactionType.REFUND_ADJUSTMENT in DEBIT_TYPES
 
@@ -155,6 +159,7 @@ def test_the_mapping_matches_the_design() -> None:
         (TransactionType.BONUS, "10"),
         (TransactionType.SYSTEM_CORRECTION, "3"),
         (TransactionType.SYSTEM_CORRECTION, "-3"),
+        (TransactionType.SUBSCRIPTION_FEE, "-300"),
     ],
     ids=lambda value: str(value),
 )
@@ -173,6 +178,9 @@ def test_well_formed_rows_pass(kind: TransactionType, amount: str) -> None:
         (TransactionType.TOPUP, "10", ReferenceType.ADMIN_ADJUSTMENT),
         (TransactionType.SYSTEM_CORRECTION, "10", ReferenceType.ADMIN_ADJUSTMENT),
         (TransactionType.ADJUSTMENT_CREDIT, "10", ReferenceType.SYSTEM),
+        (TransactionType.SUBSCRIPTION_FEE, "10", ReferenceType.SUBSCRIPTION_PERIOD),
+        (TransactionType.SUBSCRIPTION_FEE, "-10", ReferenceType.PAYMENT),
+        (TransactionType.AI_USAGE, "-10", ReferenceType.SUBSCRIPTION_PERIOD),
     ],
     ids=lambda value: str(value),
 )
@@ -228,7 +236,12 @@ def test_a_system_correction_needs_a_reason_but_no_user() -> None:
 
 @pytest.mark.parametrize(
     "source",
-    [ReferenceType.USAGE_EVENT, ReferenceType.PAYMENT, ReferenceType.REBILL],
+    [
+        ReferenceType.USAGE_EVENT,
+        ReferenceType.PAYMENT,
+        ReferenceType.REBILL,
+        ReferenceType.SUBSCRIPTION_PERIOD,
+    ],
     ids=str,
 )
 def test_other_sources_need_neither(source: ReferenceType) -> None:

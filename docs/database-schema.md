@@ -202,14 +202,21 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
   upgrade 可以安全重跑；MySQL 上缺时发一条 `ALTER TABLE … ADD INDEX`，downgrade 只在存在时删。建索引
   不改行，账本的触发器不受影响。
 
-其余 `CHECK`（与模型上的定义逐条一致，`tests/backend/test_migrations.py` 比对两边）：
+其余 `CHECK`（与模型上的定义逐条一致；`tests/backend/test_migrations.py` 比对两边，类型与符号、类型与来源两条由
+`test_subscription_ledger_migration.py` 比对）：
 
 - 类型与符号：`TOPUP`、`ADJUSTMENT_CREDIT`、`REBILL_CREDIT`、`BONUS` 为正；`AI_USAGE`、
-  `ADJUSTMENT_DEBIT`、`REBILL_DEBIT`、`REFUND_ADJUSTMENT` 为负；`SYSTEM_CORRECTION` 非零
+  `ADJUSTMENT_DEBIT`、`REBILL_DEBIT`、`REFUND_ADJUSTMENT`、`SUBSCRIPTION_FEE` 为负；`SYSTEM_CORRECTION` 非零
 - 类型与来源：`AI_USAGE` ↔ `USAGE_EVENT`；`TOPUP` ↔ `PAYMENT`；调账类、`BONUS`、`REFUND_ADJUSTMENT`
-  ↔ `ADMIN_ADJUSTMENT`；`REBILL_*` ↔ `REBILL`；`SYSTEM_CORRECTION` ↔ `SYSTEM`
+  ↔ `ADMIN_ADJUSTMENT`；`REBILL_*` ↔ `REBILL`；`SYSTEM_CORRECTION` ↔ `SYSTEM`；`SUBSCRIPTION_FEE` ↔
+  `SUBSCRIPTION_PERIOD`
 - 来源是 `ADMIN_ADJUSTMENT` 或 `SYSTEM` 时 `description` 去掉首尾空格后非空；来源是
   `ADMIN_ADJUSTMENT` 时 `created_by` 非空
+
+`SUBSCRIPTION_FEE`（订阅月费，扣款）与来源 `SUBSCRIPTION_PERIOD` 由迁移 `0046_subscription_ledger` 加（AIH-TASK-304，设计闸门
+#952 v9 §2.1）：`reference_id` 是账期的 `public_id`，所以一个账期只收一次；月费为 0 时不写账本行。**现在没有写入方**，由后续
+任务交付。0046 只换掉类型与符号、类型与来源两条 CHECK，列、触发器与已有行都不变；写过 `SUBSCRIPTION_FEE` 之后不能降级，也
+不能回滚到不认识它的旧代码（对账单会生成失败），只能前滚。
 
 ### 触发器（迁移 0006 建，只在 MySQL 上）
 
@@ -1327,13 +1334,27 @@ UPDATE 写 `PROCESSED`。
 | `id` | BIGINT | 主键，自增；不出库 |
 | `public_id` | CHAR(36) | 非空，唯一（`uq_notifications_public_id`）；uuid4，客户侧唯一可见的标识（接口里的 `notification_id`） |
 | `tenant_id` | BIGINT | 非空；外键 → `tenants(id)` `ON DELETE RESTRICT`（`fk_notifications_tenant`）。由 outbox 行的 `aggregate_id`（租户 `public_id`）决定 |
-| `notification_type` | VARCHAR(32) | 非空，`CHECK IN ('LOW_BALANCE','SUSPENDED','REACTIVATED')`（`ck_notifications_type`）；文案在前端，后端不存 |
+| `notification_type` | VARCHAR(32) | 非空，只许下面「类型」表里的十一种（`ck_notifications_type`）；文案在前端，后端不存 |
 | `source_outbox_id` | BIGINT | 非空，**唯一**（`uq_notifications_source_outbox`）；产生它的 `domain_outbox.id`，幂等键。**不建外键**（见下） |
 | `balance` | DECIMAL(20,8) | 非空；事件 payload 的 `balance`：触发事件那笔流水之后的余额，可以为负 |
 | `threshold` | DECIMAL(20,8) | 可空；只有 `LOW_BALANCE` 非空，是事件 payload 的 `threshold`（`ck_notifications_threshold`，见下） |
 | `occurred_at` | DATETIME | 非空；事件发生时刻 = outbox 行的 `created_at`（= 账本行的 `created_at`），不是处理时刻：重试晚几分钟不改变它 |
 | `created_at` | DATETIME | 非空；通知行写入时刻，取整到秒 |
 | `read_at` | DATETIME | 可空；首次标已读的时刻，之后不变；`NULL` = 未读。没有「已读 → 未读」 |
+| `project_id` | BIGINT | 可空；这条通知说的是哪个项目，哪些类型必填见下表（`ck_notifications_project`）。复合外键 `(project_id, tenant_id)` → `projects(id, tenant_id)` `RESTRICT`（`fk_notifications_project`）：项目必须属于这个客户（INV-8）。迁移 0046 加 |
+
+类型（后八种由迁移 `0046_subscription_ledger` 加，AIH-TASK-304，设计闸门 #952 v9 §2.6；**现在没有写入方**，由后续任务交付）：
+
+| 类型 | `project_id` | 含义 |
+| --- | --- | --- |
+| `LOW_BALANCE`、`SUSPENDED`、`REACTIVATED` | 空 | 余额低、已停用、已恢复 |
+| `ALLOWANCE_WARNING` | 必填 | 订阅额度用到 80% |
+| `ALLOWANCE_EXHAUSTED` | 必填 | 订阅额度用完 |
+| `ALLOWANCE_RESTORED` | 必填 | 有了额度，AI 已恢复 |
+| `SUBSCRIPTION_PAYMENT_DUE` | 必填 | 钱不够续期 |
+| `SUBSCRIPTION_PAST_DUE` | 必填 | 到期没续成 |
+| `SUBSCRIPTION_ENDED` | 必填 | 订阅已结束 |
+| `SUSPENDED_PARTIAL`、`REACTIVATED_PARTIAL` | 空 | 没有额度的项目已停用、已恢复；没有单一项目 |
 
 时间一律不带时区的 UTC。金额只存与回显，不做任何运算（INV-10：payload 的定点字符串 → `Decimal` → DECIMAL(20,8)）。
 
@@ -1349,8 +1370,10 @@ UPDATE 写 `PROCESSED`。
 - `ck_notifications_threshold`：`threshold` 非空当且仅当类型为 `LOW_BALANCE`，写成两条分支的 OR
   （`(notification_type = 'LOW_BALANCE' AND threshold IS NOT NULL) OR (notification_type <> 'LOW_BALANCE' AND threshold IS NULL)`），
   两库同义。
-- 两条 CHECK 的条件文本是 `app/models/notifications.py` 的常量，迁移里冻结一份，`tests/backend/test_notifications_migration.py`
-  比对两边；三种非法插入（`LOW_BALANCE` 不带阈值、`SUSPENDED` 带阈值、未知类型）在 SQLite 与 MySQL 上都被拒绝。
+- `ix_notifications_project (project_id, tenant_id)`：上面项目外键的索引，迁移 0046 加。
+- 三条 CHECK 的条件文本是 `app/models/notifications.py` 的常量，迁移里冻结一份，`tests/backend/test_notifications_migration.py`
+  与 `test_subscription_ledger_migration.py` 比对两边；三种非法插入（`LOW_BALANCE` 不带阈值、`SUSPENDED` 带阈值、
+  未知类型）在 SQLite 与 MySQL 上都被拒绝。
 
 **`source_outbox_id` 为什么不建外键**（设计 §9 方案取舍 B）：`domain_outbox` 是投递机制表，日后按时间清理时会被通知表挡住，
 只能级联删除或先删通知——而通知是要长期给客户看的。幂等由上面的唯一约束保证，引用来源只用于排查。日后清理 outbox 的方案
@@ -1366,6 +1389,9 @@ UPDATE 写 `PROCESSED`。
   表不存在时什么都不做；`--sql` 离线模式判断不了是否为空，直接拒绝、不输出 `DROP TABLE`。
 - **生产只回滚应用镜像，不降级 0028**：旧 worker 不认这两类事件，已写的通知原样留在表里，新产生的 outbox 行以 `PENDING`
   等再次前滚，不会重复通知。需要修复时一律前滚。
+- 0046 用一条原子的 `ALTER TABLE` 换类型 CHECK，并加 `project_id` 与它的索引、外键、CHECK；不回填，已有行的 `project_id` 为空。
+  期间表可读不可写（MySQL 重建表），出站事件的投递排队，上线前按生产行数实测耗时（设计 #952 §8）。中断后可直接重跑；表被手工
+  改成别的样子时报错点名、不发 DDL。降级只由人手工、在线执行，写过任何一种新类型就拒绝，`--sql` 离线模式直接拒绝。
 
 ---
 
