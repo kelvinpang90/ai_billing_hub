@@ -1863,7 +1863,8 @@ def test_filtering_by_project_provider_model_or_feature_nulls_the_fee_income(
         ({"project_id": world.projects[A1].public_id}, "1.5"),
         ({"provider": "anthropic"}, "6"),
         ({"model": "claude-test"}, "6"),
-        ({"feature": ""}, "0"),
+        # 没有事件带这个功能：抵扣为 0，手续费与月费同样不可归属。
+        ({"feature": "crm.none"}, "0"),
     ):
         totals = subscription_analytics(api, **filters)["totals"]
         assert (
