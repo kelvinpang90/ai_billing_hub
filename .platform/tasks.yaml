@@ -18716,6 +18716,7 @@ tasks:
       - '实现与 docs/design/INTEGRATION-SELF-SERVICE.md（设计闸门 #966 已批准 v5）逐条一致，本任务对应 §2.4 的 payments.project_id、§8 第二条；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
       - '新增 alembic/versions/20261230_0051_payment_project.py，revision 0051_payment_project，接在 0050_period_plan_ref 之后；payments 加可空的 project_id 与 (project_id, tenant_id) 复合外键指向 projects，RESTRICT，并建支撑外键的索引。照 tests/backend/test_migration_rules.py 的写法（SQL 用字面量，只认规定的方言分支）；文件头写 spec §132 第 13 条分析（已有数据、锁表与停机、备份、部署顺序、每个失败窗口、回滚）；重跑时已建好的部分跳过、形状不同就抛错且不发 DDL；downgrade 离线时抛错，新表有行或新列有非默认值时拒绝'
       - '文件头写明加外键时 payments 会锁多久、对父表 projects 只取短暂的元数据锁，以及上线前按生产行数实测的步骤；已有付款与门户发起的付款这一列为空'
+      - '改表耗时在合并前实测（设计 §8），结果写进 PR 正文：① 本机与生产同版本的 MySQL 上，payments 有 1 万行与 10 万行时，迁移里那条 ALTER TABLE 各用多久（只在本机临时库里做，不算违反下面的「不对任何数据库执行迁移」）；② 生产上 payments 的行数，由 Kelvin 提供，或经 Kelvin 同意后由会话只读查询。实现时测不了的（沙箱没有 MySQL、Worker 不许连生产）在 PR 正文逐项写「待补」，不算没完成，也不许估一个数代替；两项补齐之前不合并。按生产行数推算等不起时停下，拆成分步迁移'
       - 'app/models/payments.py 加同名列与约束，不改其他列'
       - '测试：新增 tests/backend/test_payment_project_migration.py，覆盖结构比对、已有行为空、挂到别的客户的项目被拒（MySQL）、升降级；test_payments_migration.py 等比对模型与旧迁移的用例只做最小修改；迁移 head 变化只在 test_migrations.py 与前一个迁移的测试里做最小修改。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；时间一律注入，不用固定 sleep'
       - 'docs/database-schema.md 写这一列'
