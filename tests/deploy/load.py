@@ -350,12 +350,14 @@ class Load:
             self._stop.wait(lane * stagger)
             number = 0
             while not self._stop.is_set():
-                self._send(kind, f"{lane}-{number}", delay)
+                if not self._send(kind, f"{lane}-{number}", delay):
+                    # 入口不在时连接马上被拒：不歇一下，一路一秒能发出几十个
+                    self._stop.wait(1)
                 number += 1
 
         self._loop(repeat)
 
-    def _send(self, kind: str, number: str, delay: float) -> None:
+    def _send(self, kind: str, number: str, delay: float) -> bool:
         request_id = f"{self.name}-{kind}-{number}"
         if kind == UPLOAD:
             result = ask(
@@ -368,6 +370,7 @@ class Load:
             result = ask(self.target, request_id, delay, kind=kind)
         with self._lock:
             self._results.append(result)
+        return result.ok
 
     def _trickle(self, connection: http.client.HTTPConnection, body: bytes) -> None:
         steps = max(1, round(self.profile.upload_seconds * 2))
