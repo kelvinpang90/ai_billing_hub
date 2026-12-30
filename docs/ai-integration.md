@@ -98,7 +98,9 @@ response = client.messages.create(
 - **`X-Acuven-Conversation-Id`（可选）**：1–128 位的字母、数字与 `. _ : -`。它会随用量保存并给客户看，**不许放电话、邮箱、姓名**。
 - 工具循环照官方写法，自己写循环或用 SDK 的 `tool_runner` 都可以。一轮就是一次调用、一条用量；工具在产品里执行。
 - 图片与 PDF 只能用 `base64` 内嵌，不能给网址或文件编号。整个请求不超过 30 MiB。
-- 默认上限：`max_tokens` 8192，`messages` 200 条。
+- 默认上限：`max_tokens` 16000，`messages` 200 条。`max_tokens` 只是上限，按实际用量计费。
+- **`max_tokens` 调大不等于一定答得完**：等模型最多约 52 秒（超过 1 MiB 的大请求约 45 秒），到时间没答完是 504
+  `AI_PROVIDER_TIMEOUT`，整份答案都拿不到，而且不该重试。长任务要拆小，按实测的应答时长定大小。
 - **没列在 [api.md](api.md) 允许清单里的字段一律 400。** 升级 SDK 时先跑产品自己的测试：新版本可能自动带上 Hub 没放行的字段。
 - 不用 SDK 也可以直接发 HTTP：除上面的头之外，自己带 `X-Api-Key`、`anthropic-version: 2023-06-01` 与 `Content-Length`，
   错误是否可以重试看响应头 `x-should-retry`。

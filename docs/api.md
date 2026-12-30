@@ -5234,7 +5234,7 @@ AIH-TASK-191（接口）。
 | --- | --- |
 | 顶层 | `model`、`max_tokens`、`system`、`messages`、`tools`、`tool_choice`、`thinking`、`output_config`、`stop_sequences`、`stream`（只能是 `false`） |
 | `model` | 模型目录里 `anthropic` 下的 `ACTIVE` 模型或生效别名，与旧接口相同；计价专用的代码（如 `claude-haiku-5-5:over-100k`）不能直接请求 |
-| `max_tokens` | 整数，1 至 `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS`（默认 8192） |
+| `max_tokens` | 整数，1 至 `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS`（默认 16000；只是上限，按实际用量计费） |
 | `messages` | 1–200 条；`role` 为 `user` / `assistant`；`content` 是字符串或内容块列表 |
 | `system` | 字符串，或 `text` 块列表 |
 | 内容块 | `text`（`citations` 可为 `null`）、`image`、`document`（`title`、`context`、`citations.enabled`）、`tool_use`（`caller` 只能是 `direct`）、`tool_result`（`is_error`）、`thinking`（`signature`）、`redacted_thinking` |
