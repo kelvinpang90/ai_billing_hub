@@ -19666,7 +19666,7 @@ tasks:
     title: 部署测试接进 CI：改到部署相关文件时才跑，不过就不能合并
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项的第二部分：把 tests/deploy 接进 CI。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-343
     acceptance_criteria:
