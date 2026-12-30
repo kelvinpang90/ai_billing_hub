@@ -404,11 +404,12 @@ def test_allowance_covered_events_are_409_when_named_and_excluded_by_criteria(
     result = confirmed(scene, confirm_body(body, data["preview_token"]))
     assert [line["usage_event_id"] for line in result["lines"]] == [plain.public_id]
 
-    # 全部被排除：与没有可重算的事件相同。
+    # 全部被排除：与没有可重算的事件相同。键 1 已被上面的确认用过，换一个新键，
+    # 否则幂等检查先于选择，确认会先得到 REBILL_CONFLICT。
     only_covered = preview_body(
         w, rule=R_LOW, selection=_criteria(occurred_from="2026-11-10T00:30:00Z")
     )
-    assert _both(scene, only_covered) == [(409, "NOTHING_TO_REBILL")] * 2
+    assert _both(scene, only_covered, key=2) == [(409, "NOTHING_TO_REBILL")] * 2
 
 
 def test_occurred_times_accept_microseconds_and_any_zone(scene: Scene) -> None:
@@ -738,13 +739,13 @@ def test_the_cursor_is_checked_after_authentication(scene: Scene) -> None:
 # --- 错误码 ---------------------------------------------------------------------------
 
 
-def _both(scene: Scene, body: dict[str, Any]) -> list[tuple[int, str | None]]:
+def _both(scene: Scene, body: dict[str, Any], *, key: int = 1) -> list[tuple[int, str | None]]:
     """The error of a preview and of a confirm of the same body (nothing written)."""
     w = scene.world
     before = footprint(w)
     found = [
         error(scene.post(PREVIEW, body)),
-        error(scene.post(REBILLS, confirm_body(body, "0" * 64))),
+        error(scene.post(REBILLS, confirm_body(body, "0" * 64, key=key))),
     ]
     assert footprint(w) == before
     return found
