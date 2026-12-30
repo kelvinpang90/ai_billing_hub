@@ -18,6 +18,10 @@ Rows of gate #708 v3 §7 marked AIH-TASK-217 covered here: **管理端下载** �
 headers), no audit; a `VOID` row (inserted directly: V1 has no writer for it) and an absent
 (all-zero) uuid are 404 `STATEMENT_NOT_FOUND`; anonymous 401 and CUSTOMER 403 as above.
 
+Gate #952 v9 §2.6「对账单」 (AIH-TASK-305): a version 2 row (inserted with its snapshot) next to a
+generated version 1 one: both details return the snapshot as stored, and the version 2 PDF is
+the one `render_statement_pdf` renders, its zero fee not shown.
+
 Ledger rows, events and tax policies are written as test_statement_generate.py does (its
 `Statements`); the app's clock is pinned through `app.api.admin_statements.utc_now`.
 The MySQL half needs `BILLING_TEST_DATABASE_URL`; it skips without it — **a skip is not a
@@ -48,6 +52,7 @@ from test_statement_generate import (
     JANUARY,
     SECOND,
     SNAPSHOT_KEYS,
+    SUBSCRIPTION_KEYS,
     Statements,
     due,
 )
@@ -675,6 +680,59 @@ def test_an_admin_downloads_any_customers_finalized_statement(client, admin, boo
         # The very file the customer gets.
         assert customer_download(books, tenant, statement.public_id) == response.content
     assert all_audit_count(books) == audits_before
+
+
+def test_a_version_2_snapshot_reads_and_downloads_as_stored(client, admin, books) -> None:
+    """Gate #952 v9 §2.6「对账单」: the detail returns the snapshot as stored, either version."""
+    tenant = books.tenant("a")
+    december = books.generate(tenant, DECEMBER).statement
+    assert set(december.snapshot_json) == SNAPSHOT_KEYS
+    public_id = str(uuid.uuid4())
+    row = MonthlyStatement(
+        public_id=public_id,
+        tenant_id=december.tenant_id,
+        statement_number="ST-202701-00000002",
+        period_start=JANUARY.start,
+        period_end=JANUARY.end,
+        cutoff_at=JANUARY.cutoff,
+        status=StatementStatus.FINALIZED,
+        ledger_high_sequence=december.ledger_high_sequence,
+        snapshot_json={
+            **december.snapshot_json,
+            "schema_version": 2,
+            "period": JANUARY.label,
+            "total_subscription_fee": "0.00000000",
+            "allowance_covered_amount": "2.50000000",
+        },
+        generated_by=None,
+        tax_policy_version_id=december.tax_policy_version_id,
+        finalized_at=december.finalized_at,
+        created_at=december.created_at,
+    )
+    with books.factory() as session:
+        session.add(row)
+        session.commit()
+    january = stored_row(books, public_id)
+    assert january.finalized_at is not None
+
+    for statement, keys in (
+        (december, SNAPSHOT_KEYS),
+        (january, SNAPSHOT_KEYS | SUBSCRIPTION_KEYS),
+    ):
+        detail = data(client.get(f"{STATEMENTS}/{statement.public_id}", headers=admin))
+        assert detail["snapshot"] == stored_row(books, statement.public_id).snapshot_json
+        assert set(detail["snapshot"]) == keys
+        assert_no_cost_keys(detail)
+    response = client.get(download_url(january.public_id), headers=admin)
+    assert response.status_code == 200, response.text
+    assert response.content == render_statement_pdf(
+        january.snapshot_json,
+        statement_number=january.statement_number,
+        finalized_at=january.finalized_at,
+    )
+    assert b"(Covered by subscription allowance)" in response.content
+    # A fee of 0 is not shown.
+    assert b"(Subscription fee)" not in response.content
 
 
 def test_a_void_or_absent_statement_is_404_for_the_admin(client, admin, books) -> None:

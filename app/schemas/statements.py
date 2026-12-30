@@ -11,8 +11,10 @@
 `generated_by_email` 与 `snapshot`。内部自增 `id`、`tenant_id`、`generated_by`（内部用户 id）与
 `tax_policy_version_id` 一律不出这里；对账单与客户对外都只用 `public_id`。
 
-⚠️ `snapshot` 原样是 `snapshot_json`（键集合固定，设计 §2「快照」），作为嵌套对象返回、不展开到
-顶层；快照里本来就没有成本、汇率、加价与毛利（INV-7），这里也不往里加任何键。
+⚠️ `snapshot` 原样是 `snapshot_json`（每个 `schema_version` 的键集合固定，
+设计 §2「快照」；版本 2 见设计闸门 #952 v9 §2.6「对账单」），作为嵌套对象返回、
+不展开到顶层，版本 1 的行一字不改；快照里本来就没有成本、汇率、加价与毛利（INV-7），
+这里也不往里加任何键。
 `company_name` 与 `closing_balance` 取自快照（生成时冻结），不读租户当前的公司名。
 
 ⚠️ 路径参数 `statement_id` 只收小写规范 UUID 形状（8-4-4-4-12），形状在鉴权之后判，

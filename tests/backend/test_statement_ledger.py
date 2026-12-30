@@ -22,6 +22,10 @@ Rows of design §7 marked 155 covered here:
 - **金额精度** — 8-decimal amounts summed exactly
   (MySQL only: SQLite keeps DECIMAL as a float).
 
+Gate #952 v9 §2.6「对账单」 (AIH-TASK-305): `SUBSCRIPTION_FEE` is its own kind, attributed by
+`created_at` like a top-up (the attribution table, the seeded batch, the month edges and the
+grace day), and opening + movement = closing with a fee, overage, a top-up and an adjustment.
+
 Ledger rows go through `post_transaction`; each `AI_USAGE` row's processed event is inserted
 directly with `wallet_transaction_id` filled in (the world of test_usage_billing.py, whose SQLite
 factory installs the test trigger that moves the wallet). On SQLite every amount is an exact binary
@@ -378,7 +382,7 @@ def expected_section(
     """Design §2「发生额分类」 applied to the reference `S(M)`."""
     previous_high = high if previous is None else previous[0]
     chosen = ref_statement(lines, period, high, previous_high)
-    topup = ai_usage = adjustments = rebill = Decimal(0)
+    topup = ai_usage = subscription_fee = adjustments = rebill = Decimal(0)
     current_rows = 0
     prior: dict[str, tuple[int, Decimal]] = {}
     for line in lines:
@@ -386,6 +390,8 @@ def expected_section(
             continue
         if line.kind is TransactionType.TOPUP:
             topup += line.amount
+        elif line.kind is TransactionType.SUBSCRIPTION_FEE:
+            subscription_fee += line.amount
         elif line.kind is TransactionType.AI_USAGE:
             assert line.occurred_at is not None and line.occurred_at < period.end
             if line.occurred_at >= period.start:
@@ -409,6 +415,7 @@ def expected_section(
         closing_balance=amount_of(lines, ref_through(lines, period, high)),
         total_topup=topup,
         total_ai_usage=ai_usage,
+        total_subscription_fee=subscription_fee,
         total_adjustments=adjustments,
         prior_usage=prior_usage,
         prior_rebill=rebill,
@@ -627,6 +634,10 @@ ATTRIBUTION_CASES = [
     (TransactionType.SYSTEM_CORRECTION, "0.5", JANUARY.start - SECOND, None, "2026-12"),
     (TransactionType.REBILL_CREDIT, "0.25", JANUARY.start, None, "2027-01"),
     (TransactionType.BONUS, "0.125", JANUARY.cutoff - SECOND, None, "2027-02"),
+    # A monthly fee goes by `created_at` like a top-up: the grace day does not pull it back.
+    (TransactionType.SUBSCRIPTION_FEE, "-30", JANUARY.end - SECOND, None, "2027-01"),
+    (TransactionType.SUBSCRIPTION_FEE, "-30", JANUARY.end, None, "2027-02"),
+    (TransactionType.SUBSCRIPTION_FEE, "-30", JANUARY.cutoff - SECOND, None, "2027-02"),
 ]
 
 
@@ -712,6 +723,7 @@ def _seed_batch(books: Books, tenant: Tenancy) -> None:
         TransactionType.REFUND_ADJUSTMENT: -1,
         TransactionType.REBILL_DEBIT: -1,
         TransactionType.SYSTEM_CORRECTION: 0,
+        TransactionType.SUBSCRIPTION_FEE: -1,
     }
     magnitudes = ["0.0625", "0.125", "0.25", "0.5", "1", "2"]
     for _ in range(24):
@@ -799,6 +811,7 @@ def test_the_normal_path_sums_each_kind_and_adds_up(books) -> None:
         closing_balance=OPENING + Decimal("48.25"),
         total_topup=Decimal("50"),
         total_ai_usage=Decimal("-0.75"),
+        total_subscription_fee=Decimal(0),
         total_adjustments=Decimal("-1"),
         prior_usage=(),
         prior_rebill=Decimal(0),
@@ -806,6 +819,58 @@ def test_the_normal_path_sums_each_kind_and_adds_up(books) -> None:
         current_usage_rows=2,
     )
     assert section == expected_section(books.lines(tenant), JANUARY, high, None)
+
+
+# --- subscription fees (gate #952 v9 §2.6「对账单」, §7「对账单」) ---------------------------
+
+
+def test_a_subscription_fee_is_its_own_kind_and_adds_up(books) -> None:
+    tenant = books.tenant()
+    books.post(tenant, TransactionType.TOPUP, "50", JANUARY.start + DAY)
+    books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-30", JANUARY.start + 2 * DAY)
+    # Overage: usage the allowance did not cover, from the wallet.
+    books.usage(tenant, JANUARY.start + 3 * DAY, JANUARY.start + 3 * DAY - HOUR, "-0.25")
+    books.post(tenant, TransactionType.ADJUSTMENT_CREDIT, "1", JANUARY.start + 4 * DAY)
+
+    high, section = books.current(tenant, JANUARY, None)
+
+    assert section.total_subscription_fee == Decimal("-30")
+    # Not an adjustment, not a top-up.
+    assert (section.total_topup, section.total_adjustments) == (Decimal("50"), Decimal("1"))
+    assert section.total_ai_usage == Decimal("-0.25")
+    assert (
+        section.opening_balance
+        + (
+            section.total_topup
+            + section.total_ai_usage
+            + section.total_subscription_fee
+            + section.total_adjustments
+            + section.prior_total
+        )
+        == section.closing_balance
+    )
+    assert section.closing_balance == books.wallet(tenant)[1] == OPENING + Decimal("20.75")
+    assert section == expected_section(books.lines(tenant), JANUARY, high, None)
+
+
+def test_a_fee_at_the_month_edges_belongs_to_the_month_of_its_created_at(books) -> None:
+    tenant = books.tenant()
+    # The last second of December, the first of January, and January's grace day: unlike
+    # usage, the grace day does not bring a fee back into December.
+    last = books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-10", JANUARY.start - SECOND)
+    first = books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-20", JANUARY.start)
+    grace = books.post(tenant, TransactionType.SUBSCRIPTION_FEE, "-40", DECEMBER.cutoff - SECOND)
+
+    high, december = books.current(tenant, DECEMBER, None)
+    _, january = books.current(tenant, JANUARY, (high, december.closing_balance))
+
+    assert books.statement_ids(tenant, DECEMBER, high, high) == {last}
+    assert books.statement_ids(tenant, JANUARY, high, high) == {first, grace}
+    assert december.total_subscription_fee == Decimal("-10")
+    assert january.total_subscription_fee == Decimal("-60")
+    assert december.closing_balance == OPENING - 10
+    assert january.opening_balance == december.closing_balance
+    assert january.closing_balance == books.wallet(tenant)[1] == OPENING - 70
 
 
 def test_usage_billed_on_the_grace_day_belongs_to_the_month_it_occurred(books) -> None:

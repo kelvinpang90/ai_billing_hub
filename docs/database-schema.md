@@ -216,7 +216,8 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
 `SUBSCRIPTION_FEE`（订阅月费，扣款）与来源 `SUBSCRIPTION_PERIOD` 由迁移 `0046_subscription_ledger` 加（AIH-TASK-304，设计闸门
 #952 v9 §2.1）：`reference_id` 是账期的 `public_id`，所以一个账期只收一次；月费为 0 时不写账本行。**现在没有写入方**，由后续
 任务交付。0046 只换掉类型与符号、类型与来源两条 CHECK，列、触发器与已有行都不变；写过 `SUBSCRIPTION_FEE` 之后不能降级，也
-不能回滚到不认识它的旧代码（对账单会生成失败），只能前滚。
+不能回滚到不认识它的旧代码（对账单会生成失败），只能前滚。月对账单从 AIH-TASK-305 起把它归为「订阅费」一类，按
+`created_at` 归月，见下文 `monthly_statements` 的 `snapshot_json`。
 
 ### 触发器（迁移 0006 建，只在 MySQL 上）
 
@@ -1502,7 +1503,7 @@ UPDATE 写 `PROCESSED`。
 | `cutoff_at` | DATETIME | 非空；T+1 cut-off `cutoff(M)`（新月 2 日 00:00 马来西亚时间换成 UTC，ADR-0003）；`period_start < period_end AND period_end < cutoff_at`（`ck_monthly_statements_period`） |
 | `status` | VARCHAR(16) | 非空，`DRAFT` / `FINALIZED` / `VOID`（`ck_monthly_statements_status`）；模型 `Enum(native_enum=False, length=16)`。V1 只写 `FINALIZED`，另外两个值没有写入方 |
 | `ledger_high_sequence` | BIGINT | 非空，`>= 0`（`ck_monthly_statements_high_sequence`）；生成时读到的钱包 `version`（见下） |
-| `snapshot_json` | JSON | 非空；快照，`schema_version = 1`，键集合固定，金额是 8 位小数的字符串（设计 §2「快照」）；不含成本、汇率、加价、毛利（INV-7） |
+| `snapshot_json` | JSON | 非空；快照，每个 `schema_version` 的键集合固定，金额是 8 位小数的字符串（设计 §2「快照」）；不含成本、汇率、加价、毛利（INV-7）。`schema_version = 1`；当期订阅费或额度抵扣额不为 0 时为 `2`，多 `total_subscription_fee`（`SUBSCRIPTION_FEE` 账本行之和，≤ 0）与 `allowance_covered_amount`（本期用量统计所含事件的 `usage_events.allowance_covered_amount` 之和，≥ 0，不进期末等式）两个键（设计闸门 #952 v9 §2.6「对账单」，AIH-TASK-305）。已有的版本 1 行不改；没有订阅时仍写版本 1 |
 | `generated_by` | BIGINT | 可空；外键 → `users(id)` `ON DELETE RESTRICT`（`fk_monthly_statements_generated_by`）；管理员手动补生成时为其 id，系统生成为 NULL |
 | `tax_policy_version_id` | BIGINT | 非空；外键 → `tax_policy_versions(id)` `ON DELETE RESTRICT`（`fk_monthly_statements_tax_policy_version_id`）；`cutoff_at` 时刻生效的税务政策版本，它的 `document_notice` 原文冻结进快照（spec §45.1 `REQ-TAX-001`、ADR-0008 §5） |
 | `finalized_at` | DATETIME | 可空；定稿时刻；`FINALIZED` 时必须非空（`ck_monthly_statements_finalized_at`：`status <> 'FINALIZED' OR finalized_at IS NOT NULL`） |
