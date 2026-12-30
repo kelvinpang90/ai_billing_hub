@@ -17244,7 +17244,7 @@ tasks:
     title: 订阅计费的规格与决策记录：额度、月费账本类型、有效状态的新条件
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S1：先改规格与决策记录，后面的任务才有依据。只改文档。
-    status: ready
+    status: done
     depends_on: []
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 S1、§9、§10；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
