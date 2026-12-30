@@ -364,7 +364,6 @@ rollout_recreate() {
             fi
             log "recreate: nginx sends traffic only to $other, so $which can be recreated"
         fi
-        edge_wait_old_workers || rc=$?
         if [ "$rc" != "0" ]; then
             log "ERROR: recreate: waiting for the old nginx workers failed ($rc); not recreating $which"
             if [ "$rc" = "2" ]; then
