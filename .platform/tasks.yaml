@@ -17980,7 +17980,7 @@ tasks:
     title: 订阅的改条款、到期取消、撤回取消的服务
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S6b 的第二半。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-313
     acceptance_criteria:
