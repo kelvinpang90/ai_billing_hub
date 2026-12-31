@@ -420,7 +420,7 @@ def test_model_not_allowed(world: StdWorld, model: str) -> None:
         (std_body(temperature=0.5), {}, "*"),
         (std_body(stream=True), {}, "stream"),
         (std_body(metadata={"user_id": SENTINEL}), {}, "*"),
-        (std_body(max_tokens=8193), {}, "max_tokens"),
+        (std_body(max_tokens=16_001), {}, "max_tokens"),
         (std_body(), {"anthropic-version": "2099-01-01"}, "anthropic-version"),
         (std_body(), {"anthropic-beta": "files-api-2025-04-14"}, "anthropic-beta"),
         (std_body(), {"X-Acuven-Feature": None}, "x-acuven-feature"),
@@ -446,6 +446,19 @@ def test_validation_error(
     assert data["error"]["message"] == f"Invalid request field: {path}."
     assert SENTINEL not in response.text
     assert world.calls == 0
+
+
+def test_max_tokens_at_the_default_limit_is_forwarded(world: StdWorld) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content))
+        return ok(request)
+
+    world.respond = respond
+
+    assert world.post(body=std_body(max_tokens=16_000)).status_code == 200
+    assert [body["max_tokens"] for body in sent] == [16_000]
 
 
 def test_body_that_is_not_json_is_a_validation_error(world: StdWorld) -> None:
