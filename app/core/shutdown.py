@@ -14,9 +14,10 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 API_PORT = 8000  # Dockerfile 的 --port
-# 健康的慢速下载也不是匀速收的：经 nginx 每秒 50 KB 时，实测两次进展最长隔 10.7 秒。
+# 健康的慢速下载也不是匀速收的：经两层 nginx 每秒 50 KB 时，实测两次进展最长隔 21.8 秒。
+# 60 秒是 nginx 自己的上限（send_timeout 默认值），客户端那么久一点没收，它就先断开了。
 # 总时长由容器的停机宽限（compose 的 stop_grace_period）封顶。
-STALLED_AFTER_SECONDS = 20.0
+STALLED_AFTER_SECONDS = 60.0
 POLL_SECONDS = 0.1
 TCP_TABLE = Path("/proc/net/tcp")
 

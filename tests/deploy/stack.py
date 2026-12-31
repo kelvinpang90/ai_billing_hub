@@ -1115,6 +1115,12 @@ class Stack:
             for name in APIS
             if name in present
         }
+        # 边缘 nginx 的内核缓冲区固定得小：默认能自动长到两边各几 MB、机器不同大小也不同，
+        # 慢速下载的后半截有时在 85 秒之内就全到了 nginx 手上，「拖过 85 秒」就造不出来。
+        services.setdefault("billing_nginx", {})["sysctls"] = {
+            "net.ipv4.tcp_rmem": "4096 131072 262144",
+            "net.ipv4.tcp_wmem": "4096 16384 262144",
+        }
         services["provider"] = {
             "image": PROVIDER_IMAGE,
             "command": ["python", "/provider.py"],
