@@ -545,7 +545,8 @@ def test_a_usage_and_a_renewal_of_one_customer_queue_on_the_wallet(
     """§7「用量与续期并发」：本期已用完，续期与一笔发生在收费时刻的用量同时处理。
 
     扫描先：用量已建立快照、正等钱包锁时续期提交；锁内的加锁读看到新的一期，由它抵扣（§4
-    「为什么不会读到旧值」）。用量先：那时还没有下一期，从钱包扣；续期随后照常收费。"""
+    「为什么不会读到旧值」），新的一期因此也用完，下一轮扫描才公布「无额度」。用量先：那时还没有
+    下一期，从钱包扣；续期随后照常收费，新的一期未用，公布值保持「有额度」。"""
     world = allowance_mysql_world
     world.publish_audio_fixed_myr()
     tenant, sid, row_id = _opened(world, "100")
@@ -580,6 +581,20 @@ def test_a_usage_and_a_renewal_of_one_customer_queue_on_the_wallet(
     assert [row.amount for row in world.fee_rows(tenant)] == [-FEE, -FEE]
     assert _history(world, tenant) == [True]
     assert world.effective(tenant) == (EffectiveStatus.ALLOW_AI, None)
+    if first == "scan":
+        # 新的一期也被这笔用完；用量不重新公布，公布值晚一轮（§2.4 接受的延迟），下一轮公布。
+        assert world.used(following.id) == HALF
+        assert _published_and_actual(world, row_id) == (True, False)
+        assert _scan(world, row_id) is UNCHANGED
+        assert _published_and_actual(world, row_id) == (False, False)
+        assert _history(world, tenant) == [True, False]
+        # 再扫一轮：不再写。
+        assert _scan(world, row_id) is UNCHANGED
+        assert _history(world, tenant) == [True, False]
+        assert len(world.periods_of(sid)) == 2
+        assert [row.amount for row in world.fee_rows(tenant)] == [-FEE, -FEE]
+    else:
+        assert _published_and_actual(world, row_id) == (True, True)
     _assert_settled(world, tenant, row_id)
 
 
