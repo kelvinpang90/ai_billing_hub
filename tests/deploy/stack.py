@@ -930,6 +930,21 @@ class Stack:
         )
         return "from_date=2026-01-15&to_date=2026-01-15"
 
+    def mix_versions(self, old: Version, new: Version) -> None:
+        """Leave `old` on api and `new` on api-b, which serves alone: a deploy cut off halfway."""
+        self.cut_off(new, "reload to api-b")
+        self.wait_for_nginx_target("api-b")
+        images = {name: self.container(name).image for name in (*APIS, "celery-worker")}
+        assert images == {"api": old.image, "api-b": new.image, "celery-worker": old.image}
+
+    def schema(self) -> str:
+        """The migration the database is at, and every column of every table."""
+        return self.sql(
+            "SELECT version_num FROM alembic_version;"
+            " SELECT table_name, column_name, column_type FROM information_schema.columns"
+            " WHERE table_schema = DATABASE() ORDER BY 1, 2"
+        )
+
     def kept_data(self) -> tuple[dict[str, str], int]:
         """When each named volume was made, and how many usage events there are."""
         names = self._docker_output(
