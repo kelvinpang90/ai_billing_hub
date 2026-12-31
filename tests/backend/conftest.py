@@ -39,6 +39,10 @@ from rebill_world import (
 )
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
+from subscription_world import (
+    allowance_mysql_world,  # noqa: F401  (registers the shared fixture)
+    allowance_world,  # noqa: F401  (registers the shared fixture)
+)
 
 from app.core import passwords
 
