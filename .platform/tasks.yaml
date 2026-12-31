@@ -17806,7 +17806,7 @@ tasks:
     title: 订阅的纯规则：账期怎么推算、能不能收费、扫描时该变成什么状态
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S6a：没有数据库、没有时钟的纯函数。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-302
     acceptance_criteria:
