@@ -4,6 +4,7 @@
 
 ⚠️ **项目集成状态跃迁一个 `session_scope()`**（INV-13）：
 锁租户行（`FOR UPDATE`）→ 锁项目行（`FOR UPDATE`）→ 判定 → 改 `integration_status`
+→ 普通读本项目的订阅额度（不加锁）
 → `bump_status_version`（版本 +1、`status_changed_at`、outbox 事件、作废投递退避）
 → `PROJECT_INTEGRATION_STATUS_CHANGED` 审计 → 提交。任何一步失败整体回滚。
 
@@ -52,7 +53,7 @@ from app.models.tenancy import (
     Tenant,
     compose_effective_status,
 )
-from app.repositories import tenancy
+from app.repositories import subscriptions, tenancy
 from app.schemas.customers import ProjectView, project_view
 from app.services.auth import RequestContext, record_audit, utc_now
 from app.services.customers import CustomerNotFound
@@ -323,6 +324,9 @@ def _apply(
         "integration_status": previous.value,
         "status_version": tenant.status_version,
     }
+    # 在租户行锁内普通读（设计闸门 #952 v9 §2.4）：额度的变化也在这把锁内推进版本，读到的就是
+    # 这次新版本那一刻的值。
+    allowance_available = subscriptions.allowance_available(session, tenant.id, project.id)
 
     def make_event(locked: Tenant) -> DomainOutbox:
         # bump 在版本 +1 之后才调用：payload 里一定是新版本。
@@ -332,6 +336,7 @@ def _apply(
             locked.billing_status,
             locked.billing_mode,
             target,
+            allowance_available=allowance_available,
         )
         payload = {
             "project_id": project.public_id,

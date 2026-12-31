@@ -216,6 +216,9 @@ def _record_transition(
             locked.billing_status,
             locked.billing_mode,
             IntegrationStatus.ENABLED,
+            # 租户级事件不读订阅（设计闸门 #952 v9 §2.4）：`effective_status` 的含义是「没有额度的
+            # 项目的有效状态」。对外推送的状态由 status_delivery.py 逐项目重算。
+            allowance_available=False,
         )
         payload = {
             "account_status": wanted.value,

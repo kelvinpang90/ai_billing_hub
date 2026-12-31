@@ -110,6 +110,9 @@ def customer_wallet_view(summary: WalletSummary) -> CustomerWalletView:
         summary.billing_status,
         summary.billing_mode,
         IntegrationStatus.ENABLED,
+        # 先按「没有额度」显示；「任一启用的项目有额度」由 AIH-TASK-321 接上
+        # （设计闸门 #952 v9 §2.4）。
+        allowance_available=False,
     )
     threshold = summary.low_balance_threshold
     return CustomerWalletView(
