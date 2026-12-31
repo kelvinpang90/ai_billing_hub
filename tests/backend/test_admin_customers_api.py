@@ -58,7 +58,7 @@ from app.models.provider_prices import (
     ProviderPriceVersion,
 )
 from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
-from app.models.tenancy import Project, Tenant
+from app.models.tenancy import AccountStatus, Project, Tenant
 from app.models.wallet import Wallet, WalletTransaction
 from app.repositories.integration_access import insert_credential
 from app.repositories.webhook_signing import insert_pending
@@ -703,6 +703,49 @@ def test_internal_metering_refuses_a_tenant_that_ever_had_a_subscription(
     assert audits(app, AuditAction.INTERNAL_BILLING_MODE_SET) == []
 
 
+def test_a_closed_tenant_with_a_subscription_is_refused_as_closed(client, app, admin) -> None:
+    """判定次序：`ACCOUNT_CLOSED` 先于订阅检查（`INTERNAL_METERING_NOT_ELIGIBLE`），什么都不写。"""
+    created = new_customer(client, admin)
+    project = new_project(client, admin, created["id"])
+    zero_fee_subscription(app, project["id"], SubscriptionStatus.ENDED)
+    set_tenant(app, created["id"], account_status=AccountStatus.CLOSED)
+    before = row_counts(app)
+    detail_before = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
+
+    response = client.post(
+        f"{CUSTOMERS}/{created['id']}/internal-metering",
+        json={"reason": "Too late"},
+        headers=admin,
+    )
+
+    assert (response.status_code, error_code(response)) == (409, "ACCOUNT_CLOSED")
+    assert row_counts(app) == before
+    detail = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
+    assert detail == detail_before
+    assert audits(app, AuditAction.INTERNAL_BILLING_MODE_SET) == []
+
+
+def test_an_internal_tenant_with_a_subscription_keeps_the_idempotent_return(
+    client, app, admin
+) -> None:
+    """判定次序：「已是内部计量」的幂等返回先于订阅检查。订阅直接写库造出（§7「非预付不收费」
+    同样的造法）；重复请求仍是 200，什么都不写。"""
+    created = new_customer(client, admin)
+    project = new_project(client, admin, created["id"])
+    url = f"{CUSTOMERS}/{created['id']}/internal-metering"
+    first = client.post(url, json={"reason": "Acuven internal AI validation"}, headers=admin)
+    assert first.status_code == 200, first.text
+    zero_fee_subscription(app, project["id"], SubscriptionStatus.ACTIVE)
+    before = row_counts(app)
+
+    repeated = client.post(url, json={"reason": "Repeated request"}, headers=admin)
+
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["data"] == first.json()["data"]
+    assert row_counts(app) == before
+    assert len(audits(app, AuditAction.INTERNAL_BILLING_MODE_SET)) == 1
+
+
 def test_another_tenants_subscription_does_not_block_internal_metering(client, app, admin) -> None:
     other = new_customer(client, admin, email="other@example.com")
     theirs = new_project(client, admin, other["id"])
@@ -717,6 +760,13 @@ def test_another_tenants_subscription_does_not_block_internal_metering(client, a
 
     assert response.status_code == 200, response.text
     assert response.json()["data"]["billing_mode"] == "INTERNAL_METERED_ONLY"
+
+
+def set_tenant(application: FastAPI, customer_id: str, **values: object) -> None:
+    """Write tenant columns directly (fixture data, not a business transition)."""
+    with application.state.session_factory() as session:
+        session.execute(update(Tenant).where(Tenant.public_id == customer_id).values(**values))
+        session.commit()
 
 
 def zero_fee_subscription(
