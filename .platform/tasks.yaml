@@ -17856,7 +17856,7 @@ tasks:
     title: 用量先扣项目额度，不够的部分再从钱包扣
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S4a：改用量处理的第 8 步。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-309
       - AIH-TASK-311
