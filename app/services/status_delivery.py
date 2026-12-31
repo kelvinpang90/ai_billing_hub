@@ -7,7 +7,8 @@ spec §25、§28、§29、§119；设计 §2「事务边界」「外部系统与
 - **领取**（`claim_next`）：一个短事务。`SELECT … FOR UPDATE OF project_status_deliveries
   SKIP LOCKED LIMIT 1`，条件是项目有地址、`integration_status = ENABLED`、
   `COALESCE(delivered_version, -1) < tenant.status_version`、`next_attempt_at ≤ now`、租约空或已
-  过期。只锁投递行，JOIN 进来的租户与项目是一致性读。同一事务里用读到的快照组装 payload，
+  过期。只锁投递行，JOIN 进来的租户、项目与项目未结束订阅的 `allowance_available`（LEFT JOIN，
+  没有就是没有额度）是一致性读。同一事务里用读到的快照组装 payload，
   写 `lease_token`（uuid4）、`lease_expires_at = now + 60s`、
   `attempted_version` = 快照里的版本，提交。快照与版本出自同一次读取，二者一定对应；
 - **发送**（`attempt`）：在任何事务之外。签名密钥的判定顺序固定：先查有没有 `ACTIVE` 行（只读、
@@ -55,6 +56,7 @@ from app.core.crypto import DecryptionFailed, EncryptionNotConfigured, load_keyr
 from app.core.database import session_scope
 from app.core.fx_source import urllib_transport
 from app.models.integration import ProjectStatusDelivery
+from app.models.subscriptions import ProjectSubscription
 from app.models.tenancy import (
     AccountStatus,
     BillingMode,
@@ -64,6 +66,7 @@ from app.models.tenancy import (
     Tenant,
     compose_effective_status,
 )
+from app.repositories import subscriptions
 from app.repositories import webhook_signing as webhook_secrets
 from app.services.auth import utc_now
 from app.services.webhook_signing import SigningMaterial, sign_status_webhook, signing_material
@@ -204,7 +207,8 @@ def claim_next(
 
     `FOR UPDATE OF project_status_deliveries SKIP LOCKED`：
     被别的事务锁着的投递行（改地址、启用密钥、另一个 dispatch 的领取）直接跳过。
-    租户与项目只做一致性读，与投递行出自同一次读取。
+    租户、项目与订阅额度只做一致性读，与投递行出自同一次读取：额度的变化也推进
+    `status_version`，所以 payload 的有效状态与它带的版本对应。
     """
     delivery = ProjectStatusDelivery
     with session_scope(factory) as session:
@@ -224,6 +228,8 @@ def claim_next(
                 Tenant.status_version,
                 Tenant.status_changed_at,
                 Tenant.created_at,
+                # 没有未结束的订阅时为空，按没有额度（设计闸门 #952 v9 §2.4）。
+                ProjectSubscription.allowance_available,
             )
             .select_from(delivery)
             .join(
@@ -231,6 +237,10 @@ def claim_next(
                 (Project.id == delivery.project_id) & (Project.tenant_id == delivery.tenant_id),
             )
             .join(Tenant, Tenant.id == delivery.tenant_id)
+            .outerjoin(
+                ProjectSubscription,
+                subscriptions.open_subscription_of(delivery.tenant_id, delivery.project_id),
+            )
             .where(*_due(now))
             .order_by(delivery.next_attempt_at, delivery.project_id)
             .limit(1)
@@ -275,7 +285,11 @@ def _payload(row, version: int) -> dict[str, object]:
     billing_mode = BillingMode(row.billing_mode)
     integration_status = IntegrationStatus(row.integration_status)
     effective, reason_code = compose_effective_status(
-        account_status, billing_status, billing_mode, integration_status
+        account_status,
+        billing_status,
+        billing_mode,
+        integration_status,
+        allowance_available=bool(row.allowance_available),
     )
     effective_at = row.status_changed_at or row.created_at
     return {

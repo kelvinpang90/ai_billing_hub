@@ -2220,6 +2220,8 @@ SHA256(RAW_REQUEST_BODY)
 | `effective_at` | 最近一次状态跃迁的时刻，格式见[时间](#时间) |
 
 - 字段名与 [`effective-status`](#集成有效-ai-服务状态) 的响应**完全一致**，集成方只写一份解析。
+- `effective_status` 按该项目合成，计入项目的订阅额度：有额度时 `billing_status` 可能是 `SUSPENDED` 而
+  `effective_status` 仍是 `ALLOW_AI`，规则见[集成：有效 AI 服务状态](#集成有效-ai-服务状态)。
 - 不带余额、阈值、成本、管理员原因，也不带 spec §92 的事件类型名：payload 是完整的状态快照，集成方按
   `effective_status` 与 `reason_code` 处理。
 - ⚠️ **`reason_code` 只给集成方后端，不得展示给终端用户**（spec §26）。
@@ -5574,10 +5576,16 @@ HMAC 请求头；签名覆盖 `GET`、完整路径、时间戳、唯一请求 ID
 | 2 | `account_status = DISABLED` | `ACCOUNT_DISABLED` |
 | 3 | `account_status = PENDING_ACTIVATION` | `ACCOUNT_PENDING_ACTIVATION` |
 | 4 | `project_integration_status = DISABLED` | `PROJECT_INTEGRATION_DISABLED` |
-| 5 | `billing_mode = PREPAID` 且 `billing_status ≠ ACTIVE` | `BALANCE_NOT_POSITIVE` |
+| 5 | `billing_mode = PREPAID` 且 `billing_status ≠ ACTIVE`，且本项目没有已公布的订阅额度 | `BALANCE_NOT_POSITIVE` |
 | — | 以上都不命中 | `ALLOW_AI`，`reason_code = null` |
 
 管理员动作（1–4）排在余额（5）前面：充值后集成方看到的仍是管理员停用的原因，不会误以为充值能解封。
+
+**订阅额度**（设计闸门 #952 v9 §2.4）：凭据所属项目有未结束的订阅、且已公布为「有额度」时，第 5 条不命中。
+所以**有额度时 `billing_status` 可能是 `SUSPENDED`，而 `effective_status` 仍是 `ALLOW_AI`**（`reason_code = null`）：
+例如扣完月费钱包归零，额度还没用完。判断 AI 能不能用看 `effective_status`，不要只看 `billing_status`。额度只作用于
+第 5 条：账户或项目被停用（1–4）时有额度也是 `BLOCK_AI`。额度的每次「有 ↔ 无」变化都让 `status_version` +1，
+状态 webhook 照常推送新版本。响应不增加字段。
 
 身份由签名凭据决定，请求方不可代填租户或项目。内部模式仅豁免余额导致的暂停；管理员禁用
 （账户或项目）仍返回 `BLOCK_AI`。本接口也是集成方[周期对账](#对账)用的接口，版本规则与状态 webhook 相同。集成方须验证返回的租户、项目和版本；只有经校验的 `BLOCK_AI` 才拦截新的模型调用，查询失败或应答无法校验时照常放行（不变量 1：中心计费故障不得中断客户 AI 服务），用量仍写入集成方本地 outbox，恢复后补送（[设计](design/INTERNAL-METERED-ONLY-2026-10-08.md)）。
