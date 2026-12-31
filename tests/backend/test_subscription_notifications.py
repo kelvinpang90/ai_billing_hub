@@ -314,7 +314,9 @@ def test_suspension_and_reactivation_follow_the_enabled_projects(world, subscrib
     """
     chatbot = world.tenant()
     crm = world.project(chatbot.public_id, "CRM")
+    # 新客户是 SUSPENDED：充值写一条复机事件（没有额度历史，与现在相同），先结算掉。
     world.fund(chatbot, {"both": "60", "one": "30", "none": "10"}[subscribed])
+    assert world.deliver_notices(chatbot) == ["notified"]
     mark = world.last_outbox_id()
     world.clock.now = T0
     if subscribed in ("both", "one"):
@@ -325,11 +327,19 @@ def test_suspension_and_reactivation_follow_the_enabled_projects(world, subscrib
         world.debit(chatbot, "10")
     assert world.balance(chatbot) == ZERO
 
-    world.deliver_notices(chatbot, after=mark)
+    # 开通写一条 `notice` 为 null 的订阅事件（钱包为正，不是「AI 已恢复」）；扣月费的那次开通
+    # 在同一事务里写停机事件。
+    suspending = {
+        "both": ["no-notification", "no-notification", "no-notification"],
+        "one": ["no-notification", "notified"],
+        "none": ["notified"],
+    }[subscribed]
+    assert world.deliver_notices(chatbot, after=mark) == suspending
     suspended = world.notices(chatbot, after=mark)
     middle = world.last_outbox_id()
     world.fund(chatbot, "5")
-    world.deliver_notices(chatbot, after=middle)
+    reactivating = ["no-notification"] if subscribed == "both" else ["notified"]
+    assert world.deliver_notices(chatbot, after=middle) == reactivating
     reactivated = world.notices(chatbot, after=middle)
 
     if subscribed == "both":
@@ -343,14 +353,8 @@ def test_suspension_and_reactivation_follow_the_enabled_projects(world, subscrib
         assert _kinds(reactivated) == [(REACTIVATED, None, Decimal(5))]
         emails = world.notification_emails(suspended + reactivated)
         assert [email["notification_type"] for email in emails] == ["SUSPENDED", "REACTIVATED"]
-    # 停机与复机事件都已结算，不论出没出通知。
-    pending = world.count(
-        DomainOutbox,
-        DomainOutbox.aggregate_id == chatbot.public_id,
-        DomainOutbox.event_type == EVENT_BILLING_STATUS_CHANGED,
-        DomainOutbox.status == OutboxStatus.PENDING,
-    )
-    assert pending == 0
+    # 停机与复机事件都已结算，不论出没出通知（连同标记之前的那条复机事件）。
+    assert world.outbox_statuses(chatbot, EVENT_BILLING_STATUS_CHANGED) == [OutboxStatus.SENT] * 3
 
 
 def test_a_disabled_project_does_not_count(world) -> None:

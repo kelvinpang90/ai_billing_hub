@@ -514,6 +514,19 @@ class AllowanceWorld:
             session.commit()
         return [outbox_task.deliver(outbox_id) for outbox_id in ids]
 
+    def outbox_statuses(self, tenant: Any, event_type: str) -> list[OutboxStatus]:
+        """The statuses of the tenant's outbox rows of this type, oldest first."""
+        statement = (
+            select(DomainOutbox.status)
+            .where(
+                DomainOutbox.event_type == event_type,
+                DomainOutbox.aggregate_id == tenant.public_id,
+            )
+            .order_by(DomainOutbox.id)
+        )
+        with self.factory() as session:
+            return list(session.execute(statement).scalars())
+
     def notices(self, tenant: Any, *, after: int = 0) -> list[Notification]:
         """The tenant's portal notifications from outbox rows after `after`, in outbox order."""
         statement = (
