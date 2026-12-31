@@ -17,6 +17,11 @@
 `get_by_idempotency_key` 与 `get_open_subscription` 都不加锁。⚠️ 调用方必须已在
 `READ COMMITTED` 下持有该租户的钱包锁与租户锁：同一客户的开通由钱包锁串行，锁后的
 普通读看得到之前已提交的订阅；加锁读会对不存在的键取间隙锁。
+
+**改条款、取消、撤回**（设计闸门 #952 v9 §2.5、§4，AIH-TASK-314）：
+`lock_open_subscription` 是这些事务的第一把锁（次序：订阅 → 钱包 → 账期 → 租户 → 项目），
+`lock_unexpired_periods` 是第三把；`has_subscription` 是普通读，
+只用来在没有未结束的订阅时分出 409 `SUBSCRIPTION_ENDED` 与 404。
 """
 
 from __future__ import annotations
@@ -94,6 +99,59 @@ def get_open_subscription(
     return session.execute(statement).scalar_one_or_none()
 
 
+def lock_open_subscription(
+    session: Session, tenant_id: int, project_id: int
+) -> ProjectSubscription | None:
+    """`SELECT … FOR UPDATE` the project's subscription that is not `ENDED`, refreshed.
+
+    按唯一的 `open_slot` 定位，只锁这一行。⚠️ 等锁期间对方可能把它结束了：调用方拿到之后仍要看
+    `status`。
+    """
+    # ⚠️ `populate_existing=True`：锁拿到了，读到的也必须是库里的当前值。
+    statement = (
+        select(ProjectSubscription)
+        .where(open_subscription_of(tenant_id, project_id))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
+def has_subscription(session: Session, tenant_id: int, project_id: int) -> bool:
+    """Whether the project has ever had a subscription, in any status. A plain read."""
+    statement = (
+        select(ProjectSubscription.id)
+        .where(
+            ProjectSubscription.project_id == project_id,
+            ProjectSubscription.tenant_id == tenant_id,
+        )
+        .limit(1)
+    )
+    return session.execute(statement).first() is not None
+
+
+def lock_unexpired_periods(
+    session: Session, subscription: ProjectSubscription, now: dt.datetime
+) -> list[SubscriptionPeriod]:
+    """The subscription's periods with `ends_at > now`, by `ends_at`, locked (`FOR UPDATE`).
+
+    最多两期（本期与已提前收费的下一期）。⚠️ 调用方必须已持有这份订阅的行锁与该租户的钱包锁。
+    """
+    statement = (
+        select(SubscriptionPeriod)
+        .where(
+            SubscriptionPeriod.subscription_id == subscription.id,
+            SubscriptionPeriod.tenant_id == subscription.tenant_id,
+            SubscriptionPeriod.project_id == subscription.project_id,
+            SubscriptionPeriod.ends_at > now,
+        )
+        .order_by(SubscriptionPeriod.ends_at, SubscriptionPeriod.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return list(session.execute(statement).scalars().all())
+
+
 def lock_usable_periods(
     session: Session, *, tenant_id: int, project_id: int, occurred_at: dt.datetime
 ) -> list[SubscriptionPeriod]:
@@ -123,6 +181,9 @@ __all__ = [
     "allowance_by_project",
     "get_by_idempotency_key",
     "get_open_subscription",
+    "has_subscription",
+    "lock_open_subscription",
+    "lock_unexpired_periods",
     "lock_usable_periods",
     "open_subscription_of",
 ]
