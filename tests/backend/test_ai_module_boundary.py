@@ -42,6 +42,8 @@ REQUEST_ALLOWLIST = {
     "app.models.base",
     "app.models.tenancy",
     "app.models.ai_catalog",
+    # 只读已公布的 `allowance_available`（设计闸门 #952 v9 §2.4）。
+    "app.models.subscriptions",
 }
 DELIVERY_ALLOWLIST = REQUEST_ALLOWLIST | {
     "app.models.integration",
@@ -118,6 +120,20 @@ def test_ai_api_files_import_only_their_group_allowlist(
             module for module in _app_imports(path) if not _permitted(module, allowlist)
         )
         assert not forbidden, f"{path.relative_to(ROOT)} imports forbidden modules: {forbidden}"
+
+
+def test_request_files_never_import_repositories_or_services() -> None:
+    """订阅只经模型只读（设计闸门 #952 v9 §2.4）：请求组不导入仓储与服务。"""
+    for filename in REQUEST_FILES:
+        path = AI_API / filename
+        if not path.exists():
+            continue
+        layered = sorted(
+            module
+            for module in _app_imports(path)
+            if module.startswith(("app.repositories", "app.services"))
+        )
+        assert not layered, f"{path.relative_to(ROOT)} imports {layered}"
 
 
 def test_ai_api_contains_only_files_assigned_to_a_boundary_group() -> None:
