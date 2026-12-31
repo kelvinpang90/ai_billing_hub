@@ -17756,7 +17756,7 @@ tasks:
     title: 余额不足但项目还有额度时放行 AI 请求
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S5 的第二半：AI 请求路径。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-309
     acceptance_criteria:
