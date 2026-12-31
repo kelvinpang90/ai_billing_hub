@@ -18097,7 +18097,7 @@ tasks:
     title: 每分钟扫描订阅：到期续费、转欠费、结束，并公布额度变化
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S7a：扫描服务与定时任务。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-310
       - AIH-TASK-314

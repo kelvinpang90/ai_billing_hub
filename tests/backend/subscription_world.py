@@ -2,7 +2,8 @@
 
 test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻结时钟）加上**直接写库**的订阅与账期
 （`subscribe`），经开通服务的 `open`（AIH-TASK-313）、经改条款、取消、撤回服务的 `terms`、
-`cancel`、`withdraw`（AIH-TASK-314），以及读回的帮手：订阅、账期、
+`cancel`、`withdraw`（AIH-TASK-314），扫描的 `sweep` 与 `use_up`（AIH-TASK-316），以及读回的帮手：
+有效状态、订阅、账期、
 变化历史、月费账本行、订阅审计。fixture 在 tests/backend/conftest.py 里注册：
 
 - `allowance_world`：SQLite 与真 MySQL 各一遍；
@@ -40,11 +41,21 @@ from app.models.subscriptions import (
     SubscriptionPeriod,
     SubscriptionStatus,
 )
-from app.models.tenancy import BillingMode, IntegrationStatus, Project, Tenant
+from app.models.tenancy import (
+    BillingMode,
+    EffectiveStatus,
+    IntegrationStatus,
+    Project,
+    ReasonCode,
+    Tenant,
+    compose_effective_status,
+)
 from app.models.wallet import ReferenceType, TransactionType, Wallet, WalletTransaction
+from app.repositories import subscriptions as subscription_repository
 from app.repositories import wallet as wallet_repository
 from app.services.auth import RequestContext
 from app.services.subscription_events import EVENT_SUBSCRIPTION_CHANGED
+from app.services.subscription_sweep import SweepResult, sweep_subscriptions
 from app.services.subscriptions import (
     ENTITY_SUBSCRIPTION,
     OpenedSubscription,
@@ -261,6 +272,44 @@ class AllowanceWorld:
             context=OPEN_CONTEXT,
             clock=self.clock,
         )
+
+    # -- the scan (AIH-TASK-316) --
+
+    def sweep(self, at: dt.datetime) -> SweepResult:
+        """One `sweep_subscriptions` run with the world's clock frozen at `at`."""
+        self.clock.now = at
+        return sweep_subscriptions(self.factory, clock=self.clock)
+
+    def use_up(self, period_id: int, at: dt.datetime) -> None:
+        """Mark the period used up the way usage billing leaves it (only allowed columns move)."""
+        with self.factory() as session:
+            session.execute(
+                update(SubscriptionPeriod)
+                .where(SubscriptionPeriod.id == period_id)
+                .values(
+                    allowance_used=SubscriptionPeriod.allowance_granted,
+                    warned_at=at,
+                    exhausted_at=at,
+                )
+            )
+            session.commit()
+
+    def effective(self, tenant: Any) -> tuple[EffectiveStatus, ReasonCode | None]:
+        """The project's effective status, the published allowance read the way access.py does."""
+        with self.factory() as session:
+            row = session.get(Tenant, tenant.id)
+            project = session.get(Project, tenant.project_id)
+            assert row is not None and project is not None
+            allowance = subscription_repository.allowance_available(
+                session, tenant.id, tenant.project_id
+            )
+            return compose_effective_status(
+                row.account_status,
+                row.billing_status,
+                row.billing_mode,
+                project.integration_status,
+                allowance_available=allowance,
+            )
 
     def make_past_due(self, subscription_public_id: str, at: dt.datetime) -> None:
         """Write the row the way the scan's `PAST_DUE` transition leaves it (AIH-TASK-316)."""
