@@ -89,6 +89,9 @@ PUBLIC_ENTITY_TYPES: Final = frozenset(
         # 本轮清理 now 的 UTC 日期 YYYY-MM-DD（不是内部 id）：app/services/retention_purge.py
         # 的按批清理审计（AIH-TASK-263）。
         "data_retention_run",
+        # 订阅的 public_id：app/services/subscriptions.py 的开通与额度公布审计
+        # （AIH-TASK-313）。
+        "subscription",
     }
 )
 

@@ -9,8 +9,11 @@
 - `balance`：钱包锁内的余额（定点写法）。
 
 ⚠️ 只 add，不 flush、不 commit：与调用方的状态变化同一个事务提交（INV-13）。payload 里没有成本、
-毛利、金额以外的个人数据（INV-7）。本任务（AIH-TASK-312）只有用量处理的
-`ALLOWANCE_WARNING` 一个调用方。
+毛利、金额以外的个人数据（INV-7）。调用方：
+
+- 用量处理的 `ALLOWANCE_WARNING`（AIH-TASK-312），两个公布值键为 `None`；
+- app/services/subscriptions.py 的 `publish_allowance`（AIH-TASK-313）：每次公布值
+  变化恰好一行，两个键有值，经 `bump_status_version` 的 `make_event` 写入。
 """
 
 from __future__ import annotations

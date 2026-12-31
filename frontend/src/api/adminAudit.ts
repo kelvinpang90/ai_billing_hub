@@ -104,6 +104,8 @@ export const AUDIT_ACTIONS = [
   "REBILL",
   "DATA_RETENTION_PURGE",
   "USER_ROLE_CHANGED",
+  "SUBSCRIPTION_OPENED",
+  "SUBSCRIPTION_ALLOWANCE_CHANGED",
 ] as const;
 
 /** 系统动作（计费状态跃迁）的 `actor_role`。 */
