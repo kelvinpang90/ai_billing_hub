@@ -120,12 +120,18 @@ def compose_effective_status(
     billing_status: BillingStatus,
     billing_mode: BillingMode,
     integration_status: IntegrationStatus,
+    *,
+    allowance_available: bool = False,
 ) -> tuple[EffectiveStatus, ReasonCode | None]:
     """The one formula for the effective status (design #241 §2): first match blocks.
 
     ⚠️ 判定顺序固定：管理员动作（账户 1–3、项目 4）排在余额（5）前面，充值后集成方看到的
     仍是管理员停用的原因（spec §24：充值不得重开被管理员停用的租户 / 项目）。内部计量的
     租户不受余额停用影响。
+
+    `allowance_available` 是本项目未结束订阅已公布的「有额度」（设计闸门 #952 v9 §2.4），
+    只在余额那一步起作用：有额度也不能绕过管理员的停用。默认值只是过渡：AI 模块与计费路径不能进
+    同一个 PR，其余调用处由 AIH-TASK-309 改完后去掉默认值，改成必填。
     """
     if account_status is AccountStatus.CLOSED:
         return EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_CLOSED
@@ -135,7 +141,11 @@ def compose_effective_status(
         return EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_PENDING_ACTIVATION
     if integration_status is IntegrationStatus.DISABLED:
         return EffectiveStatus.BLOCK_AI, ReasonCode.PROJECT_INTEGRATION_DISABLED
-    if billing_mode is BillingMode.PREPAID and billing_status is not BillingStatus.ACTIVE:
+    if (
+        billing_mode is BillingMode.PREPAID
+        and billing_status is not BillingStatus.ACTIVE
+        and not allowance_available
+    ):
         return EffectiveStatus.BLOCK_AI, ReasonCode.BALANCE_NOT_POSITIVE
     return EffectiveStatus.ALLOW_AI, None
 
