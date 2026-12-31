@@ -1270,8 +1270,10 @@ lease_expires_at)`（卡住回收），以及三个快照外键在子表上的�
 - `ck_usage_events_unprocessed_allowance`：`status = 'PROCESSED' OR subscription_period_id IS NULL`（未处理 ⇒ 没有用过额度）；
 - 索引 `ix_usage_events_subscription_period (subscription_period_id, tenant_id, project_id)`：外键的索引，也供按账期汇总抵扣额。
 
-**现在没有写入方，也没有读取方**，由后续任务交付：计费事务与事件快照一起写，对账单、毛利、Rebill 与额度核对来读。下面三个触发器都
-没有改：`trg_usage_events_processed_immutable` 自然覆盖这两列，已处理事件的账期与抵扣额不可改（INV-6）。
+**写入方只有用量计费**（`app/services/usage_billing.py` 的第 ⑧、⑨ 步，设计闸门 #952 v9 §2.3，AIH-TASK-312）：与事件快照、
+`PROCESSED` 同一个事务写，只对 `PREPAID` 且计价额 C > 0、用了额度的事件；此时 `billable_cost` 是钱包实际扣款 C − 抵扣额。
+内部计量、零计价与没用额度的事件不写这两列（保持空与默认 0）。下面三个触发器都没有改：`trg_usage_events_processed_immutable`
+自然覆盖这两列，已处理事件的账期与抵扣额不可改（INV-6）。读取方是对账单、毛利、Rebill 与额度核对。
 
 迁移与回滚：0045 用一条原子的 `ALTER TABLE` 加上全部东西，不回填，已有行取默认值；期间 `usage_events` 可读不可写（MySQL 重建表），
 只让用量入账变慢，上线前按生产行数实测耗时（设计 §8）。中断后可直接重跑；表被手工改成别的样子时报错点名、不发 DDL。回滚只回滚代码；
@@ -1295,8 +1297,16 @@ UPDATE 写 `PROCESSED`。
 
 ### 全局锁顺序（计费；设计闸门 #181 v2 §2「锁顺序」）
 
-**事件行（X）→ 供应商行（S）→ `fx_rate_locks`（S）→ `pricing_rule_locks`（S）→ 钱包（X）→ 租户（X）**
+**事件行（X）→ 供应商行（S）→ `fx_rate_locks`（S）→ `pricing_rule_locks`（S）→ 钱包（X）→ 账期（X）→ 租户（X）**
 
+- **账期**（设计闸门 #952 v9 §2.3，AIH-TASK-312）：只对 `PREPAID` 且计价额 > 0 的事件。先锁钱包
+  （`wallet.lock_wallet`，提前到读账期之前；之后 `post_transaction` 再锁是同一把锁），再由
+  `subscriptions.lock_usable_periods` 按 `ends_at` 升序 `FOR UPDATE` 该项目 `usable_from ≤ occurred_at < ends_at` 的账期
+  （走 `ix_subscription_periods_project_ends`，最多两期），取第一个还有剩余的；一个事件只用一个账期。有钱包扣款时经
+  `post_transaction` 锁租户，先入账、后改额度；完全由额度抵扣时自己锁租户行（`wallet.lock_tenant`）核对 `CLOSED`，已关户判
+  `FAILED_FINAL`（`ACCOUNT_CLOSED`），额度不动。**不读、不锁、不改 `project_subscriptions`**，所以不与续期争订阅行。
+  订阅相关的事务共用同一方向：订阅 → 钱包 → 账期 → 租户 → 项目。持有账期索引间隙锁的用量事务已经有自己客户的钱包锁，
+  之后只等自己客户的租户锁，不会反过来等别的客户。
 - 事件行只有计费（认领、处理、失败记录、卡住回收）与重新入队会锁，都只锁事件行本身、且都先于其他锁，不会反向。
 - 三把共享锁的发布方（AIH-TASK-025 改映射 / AIH-TASK-026 价格发布锁供应商行；AIH-TASK-028 / 027 的汇率、规则发布锁各自
   的单行表）各自只拿一把排他锁，不持有其他锁，不形成环。
@@ -1313,7 +1323,7 @@ UPDATE 写 `PROCESSED`。
 | 路径 | 事务 |
 | --- | --- |
 | 认领（每 10 秒的扫描） | 短事务：`SELECT id … FOR UPDATE SKIP LOCKED LIMIT 20`（`RECEIVED`，或到期的 `FAILED_RETRYABLE`，且 `occurred_at ≤ now`）→ 改为 `PROCESSING`、新令牌、租约、`attempt_count + 1` → 提交 |
-| 处理一个事件 | 一个事务：锁事件行并核对「仍是 `PROCESSING` 且令牌是自己的」（否则放弃）→ 按上面的锁顺序解析与计价 → 计费额 > 0 时 `post_transaction`（`AI_USAGE`、金额 = −计费额、`USAGE_EVENT / event_id`；钱包、账本、计费状态跃迁、审计、outbox 都在里面）→ 写快照、`PROCESSED`、`processed_at`、清认领 → 提交 |
+| 处理一个事件 | 一个事务：锁事件行并核对「仍是 `PROCESSING` 且令牌是自己的」（否则放弃）→ 按上面的锁顺序解析与计价 → `PREPAID` 且计价额 > 0 时锁钱包、锁可用账期、拆成抵扣额与钱包扣款 → 钱包扣款 > 0 时 `post_transaction`（`AI_USAGE`、金额 = −钱包扣款、`USAGE_EVENT / event_id`；钱包、账本、计费状态跃迁、审计、outbox 都在里面）→ 抵扣额 > 0 时改账期的 `allowance_used`、`warned_at`、`exhausted_at`，首次到 80% 且账期未结束、这一笔没有直接用完时写一行 `tenant.subscription_changed`（`ALLOWANCE_WARNING`）→ 写快照、`PROCESSED`、`processed_at`、清认领 → 提交 |
 | 记一次失败 | 主事务回滚后另开短事务：锁事件行 → 仍是 `PROCESSING` 且令牌匹配才写 `FAILED_RETRYABLE` + 退避；`attempt_count` 达到 `BILLING_USAGE_MAX_ATTEMPTS`（默认 10）写 `FAILED_FINAL` |
 | 卡住回收（每 60 秒） | 短事务：`SELECT … WHERE status = 'PROCESSING' AND lease_expires_at < now FOR UPDATE SKIP LOCKED LIMIT 500` → 未达上限 `FAILED_RETRYABLE`（`STALE_PROCESSING`，立即可再认领），达到上限 `FAILED_FINAL`（`STALE_PROCESSING_EXHAUSTED`）→ 清认领 → 提交。仍被处理事务持有行锁的事件被 `SKIP LOCKED` 跳过，不会被回收 |
 | 重新入队 | 每个事件一个事务：锁事件行 → 四个错误状态之一、账本里没有它 → 改回 `RECEIVED`，清错误码、尝试次数与退避时刻 → 审计 `USAGE_EVENT_REQUEUE` → 提交 |
@@ -2193,12 +2203,13 @@ Rebill），不删触发器。
 
 ### 谁写、谁读
 
-**现在没有写入方，也没有读取方**，AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务交付：
+AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务交付；已交付的是用量计费对 `subscription_periods` 的加锁读与
+三列更新（AIH-TASK-312，见上「全局锁顺序（计费）」）：
 
 | 表 | 将来谁写 | 将来谁读 |
 | --- | --- | --- |
 | `project_subscriptions` | 开通、改条款、取消与恢复、到期扫描、关户 | AI 放行与有效状态、管理端与自助接口、扫描 |
-| `subscription_periods` | 开通与续期插入；用量计费只改 `allowance_used`、`warned_at`、`exhausted_at` | 用量计费、扫描、接口 |
+| `subscription_periods` | 开通与续期插入；用量计费（`app/services/usage_billing.py`，已交付）在钱包锁之后 `FOR UPDATE` 读可用的账期，只改 `allowance_used`（加上抵扣额）、`warned_at`（首次到 80%）、`exhausted_at`（用完），与事件快照同一事务 | 用量计费、扫描、接口 |
 | `subscription_allowance_changes` | 改变 `allowance_available` 的同一事务 | 通知判定「状态版本 v 那一刻有没有额度」 |
 
 ### 触发器（迁移 0044 建，只在 MySQL 上）

@@ -764,6 +764,20 @@ def check_wallet_snapshot(
     return WalletCheck(problems, wallet.balance, wallet.version, read)
 
 
+def lock_wallet(session: Session, tenant_id: int) -> Wallet | None:
+    """`SELECT … FOR UPDATE` the tenant's wallet, refreshed; `None` when it has none.
+
+    给要在记账之前就持有钱包锁的调用方（用量扣额度，设计闸门 #952 v9 §2.3）；之后在同一事务里调用
+    `post_transaction` 再锁一次是同一把锁，不改变次序。
+    """
+    return _lock_wallet(session, tenant_id)
+
+
+def lock_tenant(session: Session, tenant_id: int) -> Tenant:
+    """`SELECT … FOR UPDATE` the tenant row, refreshed. ⚠️ Only after `lock_wallet` (钱包 → 租户)."""
+    return _lock_tenant(session, tenant_id)
+
+
 def verify_wallet(session: Session, tenant_id: int) -> list[str]:
     """Problem codes for this tenant's wallet; an empty list means it is consistent.
 
