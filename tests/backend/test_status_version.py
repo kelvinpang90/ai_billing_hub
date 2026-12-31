@@ -2,7 +2,8 @@
 
 覆盖设计 §7 的这几行，以及 §2「有效状态合成」「`status_version` 递增点收拢」：
 
-- **合成规则 / 优先级 / 公式只有一份**：纯函数，四个维度全组合（4×2×2×2 = 32 组），不连库；
+- **合成规则 / 优先级 / 公式只有一份**：纯函数，五个维度全组合（4×2×2×2×2 = 64 组，最后一维是
+  设计闸门 #952 v9 §2.4 的订阅额度），不连库；
 - **只有一个递增入口**：扫描 `app/` 源码，递增语句只出现在 `bump_status_version` 里；
 - **三个递增点**（余额、账户状态、内部计量）：各恰好一条对应类型的 outbox 行，payload 的版本
   等于新版本，`status_changed_at` 已写，投递行的退避已作废；SQLite 与 MySQL 各一次；
@@ -330,14 +331,21 @@ def _expected(
     billing: BillingStatus,
     mode: BillingMode,
     integration: IntegrationStatus,
+    allowance: bool = False,
 ) -> tuple[EffectiveStatus, ReasonCode | None]:
-    """设计 §2 的表，按顺序逐行照抄：第一条命中即 BLOCK_AI。"""
+    """设计 §2 的表（余额一行按设计闸门 #952 v9 §2.4 改过），按顺序逐行照抄。
+
+    第一条命中即 BLOCK_AI。
+    """
     rows = [
         (account == "CLOSED", ReasonCode.ACCOUNT_CLOSED),
         (account == "DISABLED", ReasonCode.ACCOUNT_DISABLED),
         (account == "PENDING_ACTIVATION", ReasonCode.ACCOUNT_PENDING_ACTIVATION),
         (integration == "DISABLED", ReasonCode.PROJECT_INTEGRATION_DISABLED),
-        (mode == "PREPAID" and billing != "ACTIVE", ReasonCode.BALANCE_NOT_POSITIVE),
+        (
+            mode == "PREPAID" and billing != "ACTIVE" and not allowance,
+            ReasonCode.BALANCE_NOT_POSITIVE,
+        ),
     ]
     for hit, reason in rows:
         if hit:
@@ -346,20 +354,78 @@ def _expected(
 
 
 ALL_COMBINATIONS = list(
-    itertools.product(AccountStatus, BillingStatus, BillingMode, IntegrationStatus)
+    itertools.product(AccountStatus, BillingStatus, BillingMode, IntegrationStatus, [False, True])
 )
 
 
-def test_the_combinations_are_all_thirty_two() -> None:
-    assert len(ALL_COMBINATIONS) == 4 * 2 * 2 * 2 == len(set(ALL_COMBINATIONS))
+def test_the_combinations_are_all_sixty_four() -> None:
+    assert len(ALL_COMBINATIONS) == 4 * 2 * 2 * 2 * 2 == len(set(ALL_COMBINATIONS))
 
 
-@pytest.mark.parametrize(("account", "billing", "mode", "integration"), ALL_COMBINATIONS)
-def test_every_combination_follows_the_table(account, billing, mode, integration) -> None:
-    effective, reason = compose_effective_status(account, billing, mode, integration)
-    assert (effective, reason) == _expected(account, billing, mode, integration)
+@pytest.mark.parametrize(
+    ("account", "billing", "mode", "integration", "allowance"), ALL_COMBINATIONS
+)
+def test_every_combination_follows_the_table(
+    account, billing, mode, integration, allowance
+) -> None:
+    effective, reason = compose_effective_status(
+        account, billing, mode, integration, allowance_available=allowance
+    )
+    assert (effective, reason) == _expected(account, billing, mode, integration, allowance)
     # ALLOW_AI 时没有原因码；BLOCK_AI 时一定有。
     assert (reason is None) == (effective is ALLOW)
+
+
+def test_the_allowance_is_a_required_keyword() -> None:
+    """设计闸门 #952 v9 §2.4：入参不设默认值，漏改的调用处直接报错。"""
+    for function in (compose_effective_status, ai_service_enabled):
+        parameter = inspect.signature(function).parameters["allowance_available"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is inspect.Parameter.empty
+    with pytest.raises(TypeError):
+        compose_effective_status(  # type: ignore[call-arg]
+            AccountStatus.ENABLED,
+            BillingStatus.SUSPENDED,
+            BillingMode.PREPAID,
+            IntegrationStatus.ENABLED,
+        )
+
+
+@pytest.mark.parametrize(
+    ("account", "integration", "expected"),
+    [
+        ("DISABLED", "ENABLED", ReasonCode.ACCOUNT_DISABLED),
+        ("PENDING_ACTIVATION", "ENABLED", ReasonCode.ACCOUNT_PENDING_ACTIVATION),
+        ("CLOSED", "ENABLED", ReasonCode.ACCOUNT_CLOSED),
+        ("ENABLED", "DISABLED", ReasonCode.PROJECT_INTEGRATION_DISABLED),
+    ],
+)
+def test_an_allowance_never_lifts_an_admin_block(account, integration, expected) -> None:
+    """有额度也不能绕过管理员的停用：余额不足与充足两种都拦截，原因码不变。"""
+    for billing in BillingStatus:
+        result = compose_effective_status(
+            AccountStatus(account),
+            billing,
+            BillingMode.PREPAID,
+            IntegrationStatus(integration),
+            allowance_available=True,
+        )
+        assert result == (BLOCK, expected)
+
+
+def test_an_allowance_lets_a_suspended_balance_through() -> None:
+    """余额不足但有额度：放行，没有原因码；没有额度时照旧 BALANCE_NOT_POSITIVE。"""
+    dimensions = (
+        AccountStatus.ENABLED,
+        BillingStatus.SUSPENDED,
+        BillingMode.PREPAID,
+        IntegrationStatus.ENABLED,
+    )
+    assert compose_effective_status(*dimensions, allowance_available=True) == (ALLOW, None)
+    assert compose_effective_status(*dimensions, allowance_available=False) == (
+        BLOCK,
+        ReasonCode.BALANCE_NOT_POSITIVE,
+    )
 
 
 @pytest.mark.parametrize(
@@ -392,6 +458,7 @@ def test_spot_checks_written_out(account, billing, mode, integration, expected) 
         BillingStatus(billing),
         BillingMode(mode),
         IntegrationStatus(integration),
+        allowance_available=False,
     )
     assert result == expected
 
@@ -403,14 +470,18 @@ def test_admin_actions_outrank_the_balance() -> None:
         BillingStatus.SUSPENDED,
         BillingMode.PREPAID,
         IntegrationStatus.DISABLED,
+        allowance_available=False,
     )
     assert result == (BLOCK, ReasonCode.ACCOUNT_DISABLED)
 
 
-@pytest.mark.parametrize(("account", "billing", "mode", "integration"), ALL_COMBINATIONS)
+@pytest.mark.parametrize(
+    ("account", "billing", "mode", "integration"),
+    list(itertools.product(AccountStatus, BillingStatus, BillingMode, IntegrationStatus)),
+)
 def test_an_allowance_lifts_only_the_balance_block(account, billing, mode, integration) -> None:
     """设计闸门 #952 v9 §2.4：有额度只放行余额不足，管理员的停用与原因码不变。"""
-    expected = _expected(account, billing, mode, integration)
+    expected = _expected(account, billing, mode, integration, False)
     if expected == (BLOCK, ReasonCode.BALANCE_NOT_POSITIVE):
         expected = (ALLOW, None)
     result = compose_effective_status(account, billing, mode, integration, allowance_available=True)
@@ -432,14 +503,16 @@ def test_the_values_are_the_wire_strings() -> None:
 
 
 @pytest.mark.parametrize(
-    ("account", "billing", "mode"),
-    list(itertools.product(AccountStatus, BillingStatus, BillingMode)),
+    ("account", "billing", "mode", "allowance"),
+    list(itertools.product(AccountStatus, BillingStatus, BillingMode, [False, True])),
 )
-def test_ai_service_enabled_agrees_with_the_composition(account, billing, mode) -> None:
-    """设计 §7「公式只有一份」：项目维度按 ENABLED，逐组全等。"""
+def test_ai_service_enabled_agrees_with_the_composition(account, billing, mode, allowance) -> None:
+    """设计 §7「公式只有一份」：项目维度按 ENABLED，额度原样传入，逐组全等。"""
     tenant = Tenant(account_status=account, billing_status=billing, billing_mode=mode)
-    expected = compose_effective_status(account, billing, mode, IntegrationStatus.ENABLED)[0]
-    assert ai_service_enabled(tenant) is (expected is ALLOW)
+    expected = compose_effective_status(
+        account, billing, mode, IntegrationStatus.ENABLED, allowance_available=allowance
+    )[0]
+    assert ai_service_enabled(tenant, allowance_available=allowance) is (expected is ALLOW)
 
 
 def test_no_inline_formula_is_left_behind() -> None:

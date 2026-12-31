@@ -121,7 +121,7 @@ def compose_effective_status(
     billing_mode: BillingMode,
     integration_status: IntegrationStatus,
     *,
-    allowance_available: bool = False,
+    allowance_available: bool,
 ) -> tuple[EffectiveStatus, ReasonCode | None]:
     """The one formula for the effective status (design #241 §2): first match blocks.
 
@@ -130,8 +130,8 @@ def compose_effective_status(
     租户不受余额停用影响。
 
     `allowance_available` 是本项目未结束订阅已公布的「有额度」（设计闸门 #952 v9 §2.4），
-    只在余额那一步起作用：有额度也不能绕过管理员的停用。默认值只是过渡：AI 模块与计费路径不能进
-    同一个 PR，其余调用处由 AIH-TASK-309 改完后去掉默认值，改成必填。
+    只在余额那一步起作用：有额度也不能绕过管理员的停用。必填、不设默认值：漏传时类型检查报错。
+    按项目的调用方从 `app/repositories/subscriptions.py` 读；租户级的出站事件一律传 `False`。
     """
     if account_status is AccountStatus.CLOSED:
         return EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_CLOSED
@@ -150,16 +150,18 @@ def compose_effective_status(
     return EffectiveStatus.ALLOW_AI, None
 
 
-def ai_service_enabled(tenant: Tenant) -> bool:
+def ai_service_enabled(tenant: Tenant, *, allowance_available: bool) -> bool:
     """Internal tenants bypass balance suspension, never an admin or safety disable.
 
     租户级：项目维度按 `ENABLED` 传入 `compose_effective_status`，不另写一份公式（设计 §2）。
+    `allowance_available` 原样传给公式，必填（设计闸门 #952 v9 §2.4）。
     """
     effective, _reason = compose_effective_status(
         tenant.account_status,
         tenant.billing_status,
         tenant.billing_mode,
         IntegrationStatus.ENABLED,
+        allowance_available=allowance_available,
     )
     return effective is EffectiveStatus.ALLOW_AI
 
