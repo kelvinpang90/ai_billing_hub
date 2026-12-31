@@ -4085,8 +4085,9 @@ SQL
 
 ### 怎么发现
 
-- 告警由后续任务（S7b，并入 `wallet_negative_balance` 维度）交付。在那之前，以及告警响了之后，用下面两条只读查询确认
-  （只看数量，不导出客户与金额）：
+- 告警并在 `wallet_negative_balance` 维度的订阅部分（AIH-TASK-318），各计数的含义与处置见
+  [「订阅：续期没跑、扫描停了、额度或月费对不上」](#订阅续期没跑扫描停了额度或月费对不上wallet_negative_balance-告警的订阅部分)。
+  告警响了之后，用下面两条只读查询确认（只看数量，不导出客户与金额）：
 
   ```sql
   -- ACTIVE 的订阅已过账期结束 10 分钟还没有续、没有转欠费，也没有结束：扫描停了
@@ -4153,6 +4154,91 @@ SQL
   与手工调账的流程走。
 - **不要为了「让它快点续」把 `next_charge_at` 改早**：会提前收客户的月费。
 - **不要删除账期或变化历史**：触发器会拒绝；它们是财务记录。
+
+---
+
+## 订阅：续期没跑、扫描停了、额度或月费对不上（`wallet_negative_balance` 告警的订阅部分）
+
+**首次编写：2026-12-31（AIH-TASK-318）。依据：设计闸门 #952 v9（[docs/design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)）
+§5「告警」「核对」，代码 `app/services/alerts.py` 的 `_subscriptions`。**
+
+Healthchecks 已满，订阅的信号并进 `wallet_negative_balance` 维度，不另加检查。有要报的时，摘要在原有部分（与支付部分）之后追加
+
+`; subscriptions: allowance mismatch <a>, fee ledger mismatch <b>, renewal overdue 2h <c>, period ended 10m <d>, allowance without period 10m <e>, past due 24h <f>, ended unpaid 24h <g>`
+
+只有数量，不含客户、项目与金额；没有订阅或都正常时摘要与原来逐字相同。判据的精确写法见 [api.md](api.md) 内部告警接口一节。
+
+### 怎么发现
+
+Telegram：`ai_billing_hub wallet_negative_balance` 变 DOWN，正文里有 `subscriptions:` 一段。按计数对下表：
+
+| 计数 | 级别 | 意思 |
+| --- | --- | --- |
+| `allowance mismatch <a>` | **P1** | 结束在最近 35 天内或尚未结束的账期里，有 `<a>` 个的 `allowance_used` 不等于挂在它上面的用量事件抵扣额之和 |
+| `fee ledger mismatch <b>` | **P1** | 同一范围里月费 > 0 的账期，有 `<b>` 个没有恰好一行金额相符（`−fee`）的 `SUBSCRIPTION_FEE` 账本 |
+| `renewal overdue 2h <c>` | P2 | `ACTIVE`、未取消、账户与项目启用的预付订阅过了收费时刻 2 小时还没续，且不是「钱不够」（那种已经通知了客户，不报） |
+| `period ended 10m <d>` | P2 | `ACTIVE` 的订阅过了账期结束 10 分钟：扫描停了 |
+| `allowance without period 10m <e>` | P2 | 仍公布「有额度」，但没有可用的账期，最近一期用完或结束已超过 10 分钟：扫描停了 |
+| `past due 24h <f>` | P2 | 最近 24 小时有订阅转了欠费（`PAST_DUE`） |
+| `ended unpaid 24h <g>` | P2 | 最近 24 小时有订阅因欠费满 30 天而结束 |
+
+`<c>`、`<d>`、`<e>` 同时出现、或 `<d>` / `<e>` 大于 0，几乎总是扫描停了；`<c>` 单独出现多半是同一份订阅每一轮都失败。
+`<f>`、`<g>` 是业务事件，不是故障：24 小时后自动消失。
+
+### 影响什么
+
+- `<c>`、`<d>`、`<e>`：见[「订阅扫描停止」](#订阅扫描停止)的「影响什么」。AI 放行不受影响；月费没收、额度用完后多放行的用量从钱包扣。
+- `<f>`、`<g>`：该项目已没有额度，之后的用量从钱包扣，钱包不为正时 AI 停用。客户已经收到通知。
+- `<a>`：额度多扣或少扣了，客户能用的额度与实际用量对不上；`<b>`：月费没收、收重或金额不对，对账单与毛利会跟着错。
+  **两者都不自动修**（设计 §5「额度与事件对不上：不自动修，人工」），告警一直保持，直到账期结束满 35 天退出核对范围。
+
+### 立刻做什么
+
+1. **`<c>`、`<d>`、`<e>`**：按[「订阅扫描停止」](#订阅扫描停止)的「立刻做什么」处理（先查 beat、worker、Redis、MySQL，再看
+   `Subscription scan failed` 的 `subscription_id` 与 `error_type`）。扫描恢复后下一轮自动收口。
+2. **`<f>`**：确认客户知道（通知已发）。客户要继续订阅，请其充值；恢复由扫描在 30 天内自动完成，不需要人工操作。
+3. **`<g>`**：确认是预期的结束。客户要重新订阅，由管理员重新开通（新的一份订阅，从开通那一刻起算）。
+4. **`<a>`、`<b>`（P1）**：只读查出是哪几个账期，**只人工处理**：
+
+   ```sql
+   -- 额度与事件抵扣之和不等的账期（只取编号）
+   SELECT p.public_id, p.sequence
+   FROM subscription_periods p
+   WHERE p.ends_at > UTC_TIMESTAMP() - INTERVAL 35 DAY
+     AND p.allowance_used <> (
+       SELECT COALESCE(SUM(e.allowance_covered_amount), 0)
+       FROM usage_events e WHERE e.subscription_period_id = p.id);
+
+   -- 月费 > 0、没有恰好一行金额相符的月费账本的账期（只取编号）
+   SELECT p.public_id, p.sequence
+   FROM subscription_periods p
+   WHERE p.ends_at > UTC_TIMESTAMP() - INTERVAL 35 DAY AND p.fee > 0
+     AND NOT EXISTS (
+       SELECT 1 FROM wallet_transactions t
+       WHERE t.reference_type = 'SUBSCRIPTION_PERIOD' AND t.reference_id = p.public_id
+         AND t.transaction_type = 'SUBSCRIPTION_FEE' AND t.tenant_id = p.tenant_id
+         AND t.amount = -p.fee);
+   ```
+
+   把账期编号与查询时刻记进工单交开发排查（是哪次用量或哪次收费写错了），不要把金额、客户名贴进聊天。
+
+### 恢复
+
+- 扫描类（`<c>`、`<d>`、`<e>`）：扫描恢复后第一轮按设计 §4 收口，见[「订阅扫描停止」](#订阅扫描停止)的「恢复」；计数回到 0 即恢复。
+- 事件类（`<f>`、`<g>`）：24 小时窗口过后自动回到 OK。
+- 核对类（`<a>`、`<b>`）：开发查明原因、修好代码之后，**由管理员按手工调账的流程更正客户的钱**（多收的退回、少收的补扣，
+  原因写明账期编号与工单号），再按[「钱包核对发现不一致」](#钱包核对发现不一致wallet_negative_balance-告警-p1)确认钱包本身一致。
+  账期与月费账本行本身不改：调账走 `ADMIN_ADJUSTMENT`，不是那一期的 `SUBSCRIPTION_PERIOD` 来源，所以这个计数在账期结束满 35 天
+  之前不会消失。工单里写明「已人工处理、等待退出核对范围」与预计日期（账期 `ends_at` + 35 天）。
+
+### 绝不能做什么
+
+- **不要直接改 `subscription_periods.allowance_used` 去「对齐」事件**：触发器只许它增加；即使能改，也会让额度与客户实际能用的对不上。
+- **不要补插或改写 `SUBSCRIPTION_FEE` 账本行、不要改事件的 `allowance_covered_amount`**：历史账本不可变（INV-4、INV-5），
+  更正一律走手工调账。
+- **不要写脚本或任务自动修核对不符**：设计规定只人工处理。
+- **不要为了消 P1 改 `ends_at` 或删账期**：触发器会拒绝；它们是财务记录。
+- **不要把查询结果里的客户、金额贴进工单标题或聊天**：只用账期编号。
 
 ---
 
