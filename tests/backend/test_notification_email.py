@@ -1,4 +1,4 @@
-"""Low balance, suspended and reactivated emails: rendering and delivery (design gate #559 v2).
+"""Notification emails: rendering and delivery (design gate #559 v2; #952 v9 §2.6).
 
 设计 §7 标注 152 的各行：渲染逐字、显示金额、渲染失败、链接守卫、投递正常路径、
 投递失败到死信、邮件结算带领取次数的两种交错。
@@ -8,6 +8,10 @@
 内部计量租户、payload 无效、事务中途失败、幂等重放、两个租户、不补发、Redis/Celery 丢失、
 复机但账户已停用。「并发」与「旧领取者成功与新领取交错」在 test_notification_delivery.py。
 这一部分只在 SQLite 上跑，装与 test_notification_delivery.py 同一个钱包测试触发器。
+
+订阅通知邮件（设计闸门 #952 v9 §2.6，AIH-TASK-320）的渲染在「订阅通知的模板」一节：八种新类型
+各渲染一次，余额为正、为 0 各一次，逐字比对；低余额邮件带 `has_allowance` 与不带各一次。上面三种旧
+邮件的逐字比对不改。投递与「一条通知恰好一封邮件」在 test_subscription_notifications.py。
 
 示例公司名、邮箱与金额都是虚构的。
 """
@@ -305,6 +309,227 @@ def test_only_the_low_balance_email_carries_a_threshold(settings: Settings) -> N
 # --- 显示金额 -------------------------------------------------------------------------------
 
 
+# --- 订阅通知的模板（设计闸门 #952 v9 §2.6，AIH-TASK-320） ---------------------------------------
+
+WALLET_LINK = "https://billing.example.com/portal/wallet"
+PORTAL = f"You can check your balance in the customer portal:\n{WALLET_LINK}"
+PROJECT_OPENING = "The project Customer Chatbot of the Acuven Billing account for Contoh Sdn Bhd "
+SUBSCRIPTION_OPENING = (
+    "The subscription of the project Customer Chatbot of the Acuven Billing account for "
+    "Contoh Sdn Bhd "
+)
+CHARGED = (
+    "While the account and the project are enabled, further usage of this project is charged "
+    "to your prepaid balance, which is RM 12.50.\n\n"
+)
+STOPPED = (
+    "Your prepaid balance is RM 0.00, so AI services for this project are now suspended. "
+    "To top up, please contact your Acuven contact.\n\n"
+)
+BALANCES = {"positive": ("12.50000000", "12.50"), "zero": ("0.00000000", "0.00")}
+
+
+def subscription_payload(kind: str, balance: str) -> dict[str, object]:
+    """What `_insert_notification_email` writes for a new type (the project ones carry a name)."""
+    payload: dict[str, object] = {
+        "to": "ops@contoh.example.com",
+        "company_name": "Contoh Sdn Bhd",
+        "notification_type": kind,
+        "balance": balance,
+        "threshold": None,
+        "occurred_at": "2026-12-31T20:30:00",
+    }
+    if kind not in ("SUSPENDED_PARTIAL", "REACTIVATED_PARTIAL"):
+        payload["project_name"] = "Customer Chatbot"
+    return payload
+
+
+def _same_for_both(subject: str, body: str) -> dict[str, tuple[str, str]]:
+    """`{shown}` in `body` is the displayed balance."""
+    return {case: (subject, body.format(shown=shown)) for case, (_raw, shown) in BALANCES.items()}
+
+
+# 按 §2.6 逐字写出：段落之间一个空行，末尾无换行。三种分两种说法的类型各写两份正文。
+SUBSCRIPTION_EXPECTED: dict[str, dict[str, tuple[str, str]]] = {
+    "ALLOWANCE_WARNING": _same_for_both(
+        "Your Acuven Billing subscription allowance is 80% used",
+        PROJECT_OPENING + "has used 80% of its subscription allowance for the current period.\n\n"
+        "Once the allowance is used up, further usage of this project is charged to your "
+        "prepaid balance, which is RM {shown}.\n\n" + PORTAL,
+    ),
+    "ALLOWANCE_EXHAUSTED": {
+        "positive": (
+            "Your Acuven Billing subscription allowance is used up",
+            PROJECT_OPENING
+            + "has used up its subscription allowance for the current period.\n\n"
+            + CHARGED
+            + PORTAL,
+        ),
+        "zero": (
+            "Your Acuven Billing subscription allowance is used up",
+            PROJECT_OPENING
+            + "has used up its subscription allowance for the current period.\n\n"
+            + STOPPED
+            + PORTAL,
+        ),
+    },
+    "ALLOWANCE_RESTORED": _same_for_both(
+        "Your Acuven Billing subscription allowance is available",
+        PROJECT_OPENING + "has a subscription allowance again, so AI services for this project "
+        "are no longer suspended.\n\n"
+        "Usage of this project is covered by the allowance until it is used up. "
+        "The prepaid balance of the account is RM {shown}.\n\n" + PORTAL,
+    ),
+    "SUBSCRIPTION_PAYMENT_DUE": _same_for_both(
+        "Your Acuven Billing subscription cannot be renewed yet",
+        "The prepaid balance of the Acuven Billing account for Contoh Sdn Bhd is RM {shown}, "
+        "which is not enough to renew the subscription of the project Customer Chatbot.\n\n"
+        "To keep the subscription allowance without a break, please top up before the current "
+        "period ends. To top up, please contact your Acuven contact.\n\n" + PORTAL,
+    ),
+    "SUBSCRIPTION_PAST_DUE": {
+        case: (
+            "Your Acuven Billing subscription is past due",
+            SUBSCRIPTION_OPENING + "was not renewed when its period ended, so this project no "
+            "longer has a subscription allowance.\n\n" + middle + PORTAL,
+        )
+        for case, middle in (("positive", CHARGED), ("zero", STOPPED))
+    },
+    "SUBSCRIPTION_ENDED": {
+        case: (
+            "Your Acuven Billing subscription has ended",
+            SUBSCRIPTION_OPENING + "has ended, so this project no longer has a subscription "
+            "allowance.\n\n" + middle + PORTAL,
+        )
+        for case, middle in (("positive", CHARGED), ("zero", STOPPED))
+    },
+    "SUSPENDED_PARTIAL": _same_for_both(
+        "Some of your Acuven Billing projects are suspended",
+        "The prepaid balance of the Acuven Billing account for Contoh Sdn Bhd reached "
+        "RM {shown}, so AI services for the projects without a subscription allowance are now "
+        "suspended.\n\n"
+        "Projects with a subscription allowance can continue to be used until their allowance "
+        "is used up. To top up, please contact your Acuven contact.\n\n" + PORTAL,
+    ),
+    "REACTIVATED_PARTIAL": _same_for_both(
+        "The balance suspension of your Acuven Billing projects has been lifted",
+        "The prepaid balance of the Acuven Billing account for Contoh Sdn Bhd is RM {shown}, "
+        "so the projects without a subscription allowance are no longer suspended for the "
+        "balance.\n\n"
+        "If AI services are still unavailable, the account or one of its projects may be "
+        "disabled for another reason; please contact your Acuven contact.\n\n" + PORTAL,
+    ),
+}
+NEW_TYPES = sorted(SUBSCRIPTION_EXPECTED)
+
+
+def send_rendered(settings: Settings, payload: dict[str, object]):
+    """Render through `_render_notification_email` and a real `EmailAdapter`; the sent email."""
+    message = _render_notification_email(settings, payload)
+    assert message is not None
+    fake = FakeTransport()
+    assert EmailAdapter(fake).send(message).accepted
+    [email] = fake.sent
+    return email
+
+
+def test_the_eight_new_types_are_exactly_the_new_notification_types() -> None:
+    old = {"LOW_BALANCE", "SUSPENDED", "REACTIVATED"}
+    assert set(NEW_TYPES) == {kind.value for kind in NotificationType} - old
+    assert len(NEW_TYPES) == 8
+
+
+@pytest.mark.parametrize("case", list(BALANCES))
+@pytest.mark.parametrize("kind", NEW_TYPES)
+def test_each_new_notification_email_is_rendered_word_for_word(
+    settings: Settings, kind: str, case: str
+) -> None:
+    """八种各一次，余额为正、为 0 各一次（§7「通知类型」的邮件一半）。"""
+    raw, _shown = BALANCES[case]
+
+    email = send_rendered(settings, subscription_payload(kind, raw))
+
+    assert email.to == "ops@contoh.example.com"
+    assert (email.subject, email.body) == SUBSCRIPTION_EXPECTED[kind][case]
+
+
+@pytest.mark.parametrize("kind", NEW_TYPES)
+def test_a_new_email_keeps_the_project_out_of_the_subject_and_writes_no_date(
+    settings: Settings, kind: str
+) -> None:
+    """项目名称只在正文；标题固定；除余额外不写金额与日期（§2.6），也没有内部编号与成本（§6）。"""
+    subjects = set()
+    for raw, _shown in BALANCES.values():
+        payload = subscription_payload(kind, raw)
+        email = send_rendered(settings, payload)
+        subjects.add(email.subject)
+        assert "Customer Chatbot" not in email.subject
+        assert "Contoh" not in email.subject
+        assert "$" not in email.subject and "$" not in email.body
+        for text in ("2026", "2027", "UTC", "Malaysia time", "cost", "margin", "profit"):
+            assert text not in email.body
+        if kind in ("SUSPENDED_PARTIAL", "REACTIVATED_PARTIAL"):
+            assert "the projects without a subscription allowance" in email.body
+        else:
+            assert "Customer Chatbot" in email.body
+    assert len(subjects) == 1
+
+
+def test_the_two_wordings_follow_the_raw_balance_not_its_display(settings: Settings) -> None:
+    """余额大于 0 看原始值：0.004 显示成 0.00，仍是「之后从钱包扣」；负数是「AI 已停」。"""
+    tiny = send_rendered(settings, subscription_payload("SUBSCRIPTION_ENDED", "0.00400000"))
+    negative = send_rendered(settings, subscription_payload("SUBSCRIPTION_ENDED", "-3.25000000"))
+
+    assert "While the account and the project are enabled" in tiny.body
+    assert "which is RM 0.00." in tiny.body
+    assert "Your prepaid balance is RM -3.25, so AI services" in negative.body
+
+
+def test_a_dollar_in_a_project_name_is_not_interpreted(settings: Settings) -> None:
+    payload = subscription_payload("ALLOWANCE_WARNING", "12.50000000")
+    payload["project_name"] = "A$ia $link Bot"
+
+    email = send_rendered(settings, payload)
+
+    assert email.body.startswith("The project A$ia $link Bot of the Acuven Billing account")
+
+
+def test_the_project_types_carry_exactly_one_more_param(settings: Settings) -> None:
+    by_balance = {"ALLOWANCE_EXHAUSTED", "SUBSCRIPTION_PAST_DUE", "SUBSCRIPTION_ENDED"}
+    for kind in NEW_TYPES:
+        message = _render_notification_email(settings, subscription_payload(kind, "1.00000000"))
+        assert message is not None
+        expected = {"company_name", "balance", "link"}
+        if kind not in ("SUSPENDED_PARTIAL", "REACTIVATED_PARTIAL"):
+            expected.add("project_name")
+        if kind in by_balance:
+            expected.add("balance_state")
+        assert set(message.params) == expected, kind
+
+
+LOW_WITH_ALLOWANCE = {**LOW, "has_allowance": True}
+ALLOWANCE_SENTENCE = (
+    "Projects with a subscription allowance can continue to be used until their allowance is "
+    "used up. "
+)
+
+
+def test_the_low_balance_email_adds_one_sentence_when_the_customer_has_an_allowance(
+    settings: Settings,
+) -> None:
+    """§2.6：`has_allowance: true` 时正文多一句，标题与其余逐字相同；没有这个键的照旧渲染。"""
+    without = send_rendered(settings, LOW)
+    with_allowance = send_rendered(settings, LOW_WITH_ALLOWANCE)
+
+    assert (without.to, without.subject, without.body) == EXPECTED["LOW_BALANCE"]
+    assert with_allowance.subject == without.subject
+    assert with_allowance.body == without.body.replace(
+        "RM 0.00. To top up", "RM 0.00. " + ALLOWANCE_SENTENCE + "To top up"
+    )
+    assert ALLOWANCE_SENTENCE in with_allowance.body
+    assert ALLOWANCE_SENTENCE not in without.body
+
+
 def test_display_money_rounds_half_up_with_thousands_separators() -> None:
     """设计 §7「显示金额」：spec §80，两位小数、HALF_UP、千分位，不出现 `-0.00`。"""
     # 用例有区分力：只靠 `format` 时，默认上下文的 HALF_EVEN 把 0.125 显示成 0.12。
@@ -332,6 +557,11 @@ SECRET = {
     "occurred_at": "2026-10-27T05:12:09",
 }
 SECRET_SUSPENDED = {**SECRET, "notification_type": "SUSPENDED", "threshold": None}
+SECRET_PROJECT = {
+    **SECRET_SUSPENDED,
+    "notification_type": "ALLOWANCE_EXHAUSTED",
+    "project_name": "Undisclosed Bot",
+}
 LEAKS = ("hidden-recipient", "secret.example.com", "Undisclosed", "7654", "7,654", "8765", "8,765")
 
 
@@ -363,6 +593,19 @@ INVALID = {
     "extra-key": {**SECRET, "tenant_id": 7654},
     "missing-key": _without(SECRET, "threshold"),
     "missing-recipient": _without(SECRET, "to"),
+    # 订阅通知（AIH-TASK-320）：项目名称与 `has_allowance` 只在各自的类型上、按写入方的形状。
+    "project-type-without-name": _without(SECRET_PROJECT, "project_name"),
+    "project-name-not-collapsed": {**SECRET_PROJECT, "project_name": "Undisclosed \n Bot"},
+    "project-name-padded": {**SECRET_PROJECT, "project_name": " Undisclosed Bot"},
+    "project-name-empty": {**SECRET_PROJECT, "project_name": ""},
+    "project-name-number": {**SECRET_PROJECT, "project_name": 7654},
+    "project-type-with-threshold": {**SECRET_PROJECT, "threshold": "8765.43200000"},
+    "partial-with-project-name": {**SECRET_PROJECT, "notification_type": "SUSPENDED_PARTIAL"},
+    "suspended-with-project-name": {**SECRET_SUSPENDED, "project_name": "Undisclosed Bot"},
+    "low-with-false-allowance": {**SECRET, "has_allowance": False},
+    "low-with-text-allowance": {**SECRET, "has_allowance": "true"},
+    "suspended-with-allowance": {**SECRET_SUSPENDED, "has_allowance": True},
+    "project-type-with-allowance": {**SECRET_PROJECT, "has_allowance": True},
 }
 
 
@@ -406,6 +649,10 @@ def test_the_valid_secret_payloads_do_render(settings: Settings) -> None:
     """上面的失败用例由合法 payload 改一个键得来：合法的那份本身能渲染，失败才有区分力。"""
     assert _render_notification_email(settings, SECRET) is not None
     assert _render_notification_email(settings, SECRET_SUSPENDED) is not None
+    assert _render_notification_email(settings, SECRET_PROJECT) is not None
+    assert _render_notification_email(settings, {**SECRET, "has_allowance": True}) is not None
+    partial = {**SECRET_SUSPENDED, "notification_type": "SUSPENDED_PARTIAL"}
+    assert _render_notification_email(settings, partial) is not None
 
 
 # --- 链接守卫 -------------------------------------------------------------------------------

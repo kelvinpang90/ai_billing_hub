@@ -736,7 +736,29 @@
 - 订阅相关的六种（`ALLOWANCE_*`、`SUBSCRIPTION_*`）说的是某一个项目；`ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED` 看 `balance` 是否 > 0 区分「之后的用量从钱包扣」与「AI 已停，请充值」，不另设类型。本接口仍是每条 6 个键，不返回项目。
 - 同一笔流水可以同时产生 `LOW_BALANCE` 与 `SUSPENDED` 两条。
 - 通知说的是**事件当时**发生了什么：`balance`、`threshold` 是事件那一刻的值，不随之后的余额或阈值变化；要看当前余额用[钱包接口](#get-apiv1customerwallet--客户自己的钱包)。
-- 不发 Email、不发 WhatsApp；不能删除、归档或按类型筛选。类型的显示文案在前端，后端只给类型代码。
+- 不发 WhatsApp；不能删除、归档或按类型筛选。类型的显示文案在前端，后端只给类型代码。每条通知另发一封邮件，见下面「通知邮件」。
+
+### 通知邮件
+
+每条通知恰好一封邮件，发到客户的联系邮箱（设计闸门 #559 v2；订阅相关的八种由设计闸门 #952 v9 §2.6、AIH-TASK-320 加上）。邮件行与通知在同一事务里写入，由周期恢复投递，最多再晚约一个恢复周期。只有英文。每种类型一个模板，标题固定、不含任何客户数据；链接都是门户钱包页 `{frontend_base_url}/portal/wallet`。
+
+| `notification_type` | 标题 | 正文要点 |
+| --- | --- | --- |
+| `LOW_BALANCE` | Your Acuven Billing balance is low | 余额、阈值、发生时刻；余额到 0 停用 AI。客户有**启用的**项目已公布有订阅额度时多一句「有订阅额度的项目可继续使用，直到额度用完」（Projects with a subscription allowance can continue to be used until their allowance is used up.），其他客户的信与原来逐字相同 |
+| `SUSPENDED` | Your Acuven Billing account is suspended | 余额、发生时刻；余额回到 0 以上自动解除 |
+| `REACTIVATED` | Your Acuven Billing balance suspension has been lifted | 余额、发生时刻；只说计费状态，不说服务已恢复 |
+| `ALLOWANCE_WARNING` | Your Acuven Billing subscription allowance is 80% used | 项目名称、余额；用完后从钱包扣 |
+| `ALLOWANCE_EXHAUSTED` | Your Acuven Billing subscription allowance is used up | 项目名称、余额；按余额分两种说法（见下） |
+| `ALLOWANCE_RESTORED` | Your Acuven Billing subscription allowance is available | 项目名称、余额；这个项目的 AI 不再停用 |
+| `SUBSCRIPTION_PAYMENT_DUE` | Your Acuven Billing subscription cannot be renewed yet | 项目名称、余额；本期结束前充值 |
+| `SUBSCRIPTION_PAST_DUE` | Your Acuven Billing subscription is past due | 项目名称、余额；这个项目已没有订阅额度，按余额分两种说法 |
+| `SUBSCRIPTION_ENDED` | Your Acuven Billing subscription has ended | 项目名称、余额；同上 |
+| `SUSPENDED_PARTIAL` | Some of your Acuven Billing projects are suspended | 余额；「没有订阅额度的项目」已停用，有额度的可继续用到额度用完 |
+| `REACTIVATED_PARTIAL` | The balance suspension of your Acuven Billing projects has been lifted | 余额；「没有订阅额度的项目」已解除停用，只说计费状态 |
+
+- **两种说法**（`ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`）：看这条通知的 `balance` 是否大于 0（原始值，不是显示值）。大于 0：「账户与项目启用期间，之后这个项目的用量从钱包扣」；不大于 0：「这个项目的 AI 已停，请充值」。标题相同。
+- **项目名称**只在正文、不在标题，取写邮件行那一刻的名称，连续空白与换行压成一个空格。两个 `_PARTIAL` 不写项目名称。
+- 订阅相关的八种除余额外不写金额与日期；所有通知邮件都不写成本、毛利、管理员原因与内部编号（INV-7）。金额两位小数、`ROUND_HALF_UP`、千分位；三种旧类型的时刻按马来西亚时间（UTC+8）并附 UTC。
 
 ### `GET /api/v1/customer/notifications` —— 客户自己的通知
 

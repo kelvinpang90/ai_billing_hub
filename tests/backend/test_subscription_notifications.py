@@ -1,6 +1,7 @@
 """Subscription notices and the per-project suspension rule (gate #952 v9 §2.6, AIH-TASK-319).
 
-S8 的第一半：消费事件、判定、写门户通知与（只对三种旧类型的）邮件行。设计 §7 在这里覆盖的行：
+S8：消费事件、判定、写门户通知与邮件行（AIH-TASK-319），以及八种新类型的邮件（AIH-TASK-320）。
+设计 §7 在这里覆盖的行：
 
 - **多项目通知**：钱包归零，两个项目都有额度 / 只有一个有 / 都没有：不发、
   `SUSPENDED_PARTIAL`、与现在相同；充值复机同样三种；
@@ -8,8 +9,11 @@ S8 的第一半：消费事件、判定、写门户通知与（只对三种旧�
   各一遍）；
 - **结束后的停机通知**：订阅已结束，之后钱包由正变 ≤ 0：照常 `SUSPENDED`；
 - **重复消费**：停机事件第一次消费失败、其间额度又变化，再消费：通知不增加、内容不变；
-- **通知类型**：六种项目通知各产生一次，余额为正、为 0 各一次：类型、项目、余额正确，门户一条。
-  邮件那一半（「邮件一封」）由 AIH-TASK-320 加上模板后断言；这里断言新类型**没有**邮件行；
+- **通知类型**：六种项目通知各产生一次，余额为正、为 0 各一次：类型、项目、余额正确，门户一条、
+  邮件一封（经真实 `EmailAdapter` 与记录型假 transport 发出，再投一遍不重发）；
+  两个 `_PARTIAL` 各一封、不写项目名称；项目名称的空白在 payload 里压好；
+- **低余额邮件**（§2.6）：没有订阅、有启用且有额度的项目、有额度的项目已停用三种：只有第二种多
+  `has_allowance` 与那一句，其余逐字与改动前相同；
 - **月费为 0 的恢复**：钱包为 0、为 −0.50 各一次：立即放行，一条 `ALLOWANCE_RESTORED`，钱包不变、
   没有账本行；
 - **额度用完且余额为 0**：最后一次用量用完额度：恰好一条 `ALLOWANCE_EXHAUSTED`，余额 0（AI 已停）。
@@ -36,16 +40,24 @@ from decimal import Decimal
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text, update
 from subscription_world import DAY, AllowanceWorld
+from test_notification_email import BASE_URL, EXPECTED, SUBSCRIPTION_EXPECTED, FakeTransport
 from test_usage_billing import MAX_ATTEMPTS, T0
 
+from app.core.config import Settings
+from app.core.notification_adapter import EmailAdapter
 from app.models.auth import DomainOutbox, OutboxStatus
 from app.models.notifications import PROJECT_NOTIFICATION_TYPES, Notification, NotificationType
 from app.models.subscriptions import SubscriptionStatus
-from app.models.tenancy import EffectiveStatus, IntegrationStatus
-from app.repositories.wallet import AGGREGATE_TENANT, EVENT_BILLING_STATUS_CHANGED
+from app.models.tenancy import EffectiveStatus, IntegrationStatus, Project
+from app.repositories.wallet import (
+    AGGREGATE_TENANT,
+    EVENT_BILLING_STATUS_CHANGED,
+    EVENT_LOW_BALANCE,
+)
 from app.services import subscription_sweep, usage_billing
+from app.services.auth import utc_now
 from app.services.notifications import (
     AllowanceCoverage,
     InvalidPayload,
@@ -80,6 +92,10 @@ ENDED = NotificationType.SUBSCRIPTION_ENDED
 
 ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 PROJECT_UUID = "11111111-1111-4111-8111-111111111111"
+# 通知邮件 payload 的六个基本键（设计闸门 #559 v2 §2）。
+EMAIL_KEYS: Final = frozenset(
+    {"to", "company_name", "notification_type", "balance", "threshold", "occurred_at"}
+)
 
 # 某个表上有人在等行锁（与 test_subscription_sweep_concurrency.py 同一条查询）。
 _WAITERS_ON_TABLE: Final = text(
@@ -309,8 +325,9 @@ def _period_id(world: AllowanceWorld, subscription_id: str) -> int:
 def test_suspension_and_reactivation_follow_the_enabled_projects(world, subscribed) -> None:
     """§7「多项目通知」：钱包归零与充值复机，各三种。
 
-    两个项目都有额度：不发；只有一个有：`SUSPENDED_PARTIAL` / `REACTIVATED_PARTIAL`，没有项目、
-    没有邮件行；都没有：`SUSPENDED` / `REACTIVATED`，与现在相同（各一行邮件行）。
+    两个项目都有额度：不发；只有一个有：`SUSPENDED_PARTIAL` / `REACTIVATED_PARTIAL`，没有项目，
+    各一行邮件行（payload 不带项目名称）；
+    都没有：`SUSPENDED` / `REACTIVATED`，与现在相同（各一行邮件行）。
     """
     chatbot = world.tenant()
     crm = world.project(chatbot.public_id, "CRM")
@@ -347,7 +364,12 @@ def test_suspension_and_reactivation_follow_the_enabled_projects(world, subscrib
     elif subscribed == "one":
         assert _kinds(suspended) == [(SUSPENDED_PARTIAL, None, ZERO)]
         assert _kinds(reactivated) == [(REACTIVATED_PARTIAL, None, Decimal(5))]
-        assert world.notification_emails(suspended + reactivated) == []
+        emails = world.notification_emails(suspended + reactivated)
+        assert [email["notification_type"] for email in emails] == [
+            "SUSPENDED_PARTIAL",
+            "REACTIVATED_PARTIAL",
+        ]
+        assert all(set(email) == EMAIL_KEYS for email in emails)
     else:
         assert _kinds(suspended) == [(SUSPENDED, None, ZERO)]
         assert _kinds(reactivated) == [(REACTIVATED, None, Decimal(5))]
@@ -448,7 +470,8 @@ def test_allowance_gone_first_then_suspension(world) -> None:
     notices = world.notices(tenant, after=mark)
     assert _kinds(notices) == [(EXHAUSTED, tenant.project_id, HALF), (SUSPENDED, None, ZERO)]
     assert [email["notification_type"] for email in world.notification_emails(notices)] == [
-        "SUSPENDED"
+        "ALLOWANCE_EXHAUSTED",
+        "SUSPENDED",
     ]
 
 
@@ -467,7 +490,8 @@ def test_suspension_first_then_allowance_gone(world) -> None:
 
     notices = world.notices(tenant, after=mark)
     assert _kinds(notices) == [(EXHAUSTED, tenant.project_id, Decimal("-0.25"))]
-    assert world.notification_emails(notices) == []
+    [email] = world.notification_emails(notices)
+    assert (email["notification_type"], email["balance"]) == ("ALLOWANCE_EXHAUSTED", "-0.25000000")
 
 
 class Gate:
@@ -638,7 +662,8 @@ def test_a_suspension_after_the_subscription_ended_is_sent_as_usual(world) -> No
     notices = world.notices(tenant, after=mark)
     assert _kinds(notices) == [(ENDED, tenant.project_id, Decimal(70)), (SUSPENDED, None, ZERO)]
     assert [email["notification_type"] for email in world.notification_emails(notices)] == [
-        "SUSPENDED"
+        "SUBSCRIPTION_ENDED",
+        "SUSPENDED",
     ]
 
 
@@ -690,23 +715,61 @@ def test_consuming_a_suspension_again_after_the_allowance_changed_gives_the_same
 # --- 通知类型 -----------------------------------------------------------------------------------
 
 
+def _project_notice(tenant, kind: NotificationType, balance: str) -> dict[str, object]:
+    return {
+        **UNPUBLISHED,
+        "notice": kind.value,
+        "project_id": tenant.project_public_id,
+        "balance": balance,
+    }
+
+
+def _send_emails(world: AllowanceWorld, monkeypatch, notices: list[Notification]) -> list[Any]:
+    """Deliver the email rows of these notices through a real `EmailAdapter`; what was sent.
+
+    `wire_outbox` 不许建适配器、前端基址留空（通知类事件不需要）；发信这一步换成记录型假 transport
+    与一个有基址的配置。每行投两遍：第二遍是 `already-settled`，不再发。
+    """
+    transport = FakeTransport()
+    settings = Settings(
+        frontend_base_url=BASE_URL, outbox_retry_base_seconds=60, outbox_max_attempts=3
+    )
+    monkeypatch.setattr(outbox_task, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        outbox_task, "build_adapter", lambda _channel, _settings: EmailAdapter(transport)
+    )
+    statement = (
+        select(DomainOutbox.id)
+        .where(
+            DomainOutbox.event_type == outbox_task.EVENT_NOTIFICATION_EMAIL,
+            DomainOutbox.aggregate_id.in_([notice.public_id for notice in notices]),
+        )
+        .order_by(DomainOutbox.id)
+    )
+    with world.factory() as session:
+        ids = [int(outbox_id) for outbox_id in session.execute(statement).scalars()]
+        session.execute(
+            update(DomainOutbox)
+            .where(DomainOutbox.id.in_(ids))
+            .values(next_retry_at=utc_now() - dt.timedelta(minutes=1))
+        )
+        session.commit()
+    assert [outbox_task.deliver(outbox_id) for outbox_id in ids] == ["sent"] * len(ids)
+    assert [outbox_task.deliver(outbox_id) for outbox_id in ids] == ["already-settled"] * len(ids)
+    return transport.sent
+
+
 @pytest.mark.parametrize("balance", ["12.50000000", "0.00000000"], ids=["positive", "zero"])
-def test_every_project_notice_becomes_one_portal_notification(world, balance) -> None:
-    """§7「通知类型」：六种项目通知各一次，余额为正、为 0 各一次：类型、项目与余额正确，门户一条；
-    新类型不写邮件行（模板由 AIH-TASK-320 加上）。两个 `_PARTIAL` 由多项目通知那几条用例产生。"""
+def test_every_project_notice_becomes_one_notification_and_one_email(
+    world, monkeypatch, balance
+) -> None:
+    """§7「通知类型」：六种项目通知各一次，余额为正、为 0 各一次：类型、项目与余额正确，门户一条、
+    邮件一封（payload 带项目名称的快照）。两个 `_PARTIAL` 由多项目通知那几条用例产生。"""
     tenant = world.tenant()
     mark = world.last_outbox_id()
     ids = [
         _add_event(
-            world,
-            tenant,
-            EVENT_SUBSCRIPTION_CHANGED,
-            {
-                **UNPUBLISHED,
-                "notice": kind.value,
-                "project_id": tenant.project_public_id,
-                "balance": balance,
-            },
+            world, tenant, EVENT_SUBSCRIPTION_CHANGED, _project_notice(tenant, kind, balance)
         )
         for kind in PROJECT_NOTIFICATION_TYPES
     ]
@@ -719,8 +782,140 @@ def test_every_project_notice_becomes_one_portal_notification(world, balance) ->
     ]
     assert [notice.source_outbox_id for notice in notices] == ids
     assert all(notice.threshold is None and notice.occurred_at == T0 for notice in notices)
-    assert world.notification_emails(notices) == []
     assert all(_outbox_row(world, outbox_id).status is OutboxStatus.SENT for outbox_id in ids)
+    emails = world.notification_emails(notices)
+    assert [email["notification_type"] for email in emails] == [
+        kind.value for kind in PROJECT_NOTIFICATION_TYPES
+    ]
+    for email in emails:
+        assert set(email) == EMAIL_KEYS | {"project_name"}
+        assert (email["project_name"], email["balance"], email["threshold"]) == (
+            "Chatbot",
+            balance,
+            None,
+        )
+
+    sent = _send_emails(world, monkeypatch, notices)
+
+    case = "positive" if Decimal(balance) > 0 else "zero"
+    assert len(sent) == len(notices)
+    for email, kind in zip(sent, PROJECT_NOTIFICATION_TYPES, strict=True):
+        subject, body = SUBSCRIPTION_EXPECTED[kind.value][case]
+        assert email.subject == subject
+        # 期望正文写的是「Customer Chatbot / Contoh Sdn Bhd」，这里的项目与公司名不同。
+        assert email.body == body.replace("Customer Chatbot", "Chatbot").replace(
+            "Contoh Sdn Bhd", "Fictional a Sdn Bhd"
+        )
+
+
+def test_a_partial_suspension_sends_one_email_without_a_project(world, monkeypatch) -> None:
+    """两个 PARTIAL 类型：一条通知一封邮件，写「没有订阅额度的项目」，不写项目名称。"""
+    chatbot = world.tenant()
+    world.project(chatbot.public_id, "CRM")
+    world.fund(chatbot, "30")
+    mark = world.last_outbox_id()
+    world.clock.now = T0
+    world.open(chatbot)
+    world.deliver_notices(chatbot, after=mark)
+    middle = world.last_outbox_id()
+    world.fund(chatbot, "5")
+    world.deliver_notices(chatbot, after=middle)
+
+    notices = world.notices(chatbot, after=mark)
+    assert [notice.notification_type for notice in notices] == [
+        SUSPENDED_PARTIAL,
+        REACTIVATED_PARTIAL,
+    ]
+    sent = _send_emails(world, monkeypatch, notices)
+
+    assert [email.subject for email in sent] == [
+        SUBSCRIPTION_EXPECTED["SUSPENDED_PARTIAL"]["zero"][0],
+        SUBSCRIPTION_EXPECTED["REACTIVATED_PARTIAL"]["positive"][0],
+    ]
+    for email in sent:
+        assert "the projects without a subscription allowance" in email.body
+        assert "Chatbot" not in email.body and "CRM" not in email.body
+
+
+def test_the_project_name_snapshot_collapses_whitespace(world, monkeypatch) -> None:
+    """§2.6：项目名称只放正文；连续空白与换行在写邮件 payload 时压成一个空格。"""
+    tenant = world.tenant()
+    with world.factory() as session:
+        session.execute(
+            update(Project)
+            .where(Project.id == tenant.project_id)
+            .values(name="  Customer \n\n\t Chatbot   v2 ")
+        )
+        session.commit()
+    mark = world.last_outbox_id()
+    _add_event(
+        world,
+        tenant,
+        EVENT_SUBSCRIPTION_CHANGED,
+        _project_notice(tenant, NotificationType.ALLOWANCE_WARNING, "12.50000000"),
+    )
+
+    assert world.deliver_notices(tenant, after=mark) == ["notified"]
+
+    notices = world.notices(tenant, after=mark)
+    [payload] = world.notification_emails(notices)
+    assert payload["project_name"] == "Customer Chatbot v2"
+    [email] = _send_emails(world, monkeypatch, notices)
+    assert "Chatbot" not in email.subject
+    assert email.body.startswith("The project Customer Chatbot v2 of the Acuven Billing account")
+
+
+LOW_EVENT = {"balance": "45.00000000", "threshold": "50.00000000", "wallet_transaction": ZERO_UUID}
+
+
+@pytest.mark.parametrize("allowance", ["none", "enabled", "disabled-project"])
+def test_the_low_balance_email_mentions_the_allowance_only_for_an_enabled_project(
+    world, monkeypatch, allowance
+) -> None:
+    """§2.6「低余额邮件」：客户有**启用的**项目已公布有额度时 payload 多 `has_allowance: true`，正文
+    加一句；没有订阅、或有额度的项目已停用时，payload 与信都与改动前逐字相同。"""
+    tenant = world.tenant()
+    if allowance != "none":
+        world.fund(tenant, "100")
+        world.clock.now = T0
+        world.open(tenant)
+    if allowance == "disabled-project":
+        world.set_project_status(tenant, IntegrationStatus.DISABLED)
+    mark = world.last_outbox_id()
+    _add_event(world, tenant, EVENT_LOW_BALANCE, LOW_EVENT)
+
+    assert world.deliver_notices(tenant, after=mark) == ["notified"]
+
+    notices = world.notices(tenant, after=mark)
+    assert [notice.notification_type for notice in notices] == [NotificationType.LOW_BALANCE]
+    [payload] = world.notification_emails(notices)
+    if allowance == "enabled":
+        assert set(payload) == EMAIL_KEYS | {"has_allowance"}
+        assert payload["has_allowance"] is True
+    else:
+        assert set(payload) == EMAIL_KEYS
+    [email] = _send_emails(world, monkeypatch, notices)
+    assert email.subject == EXPECTED["LOW_BALANCE"][1]
+    sentence = (
+        "Projects with a subscription allowance can continue to be used until their allowance "
+        "is used up. "
+    )
+    assert (sentence in email.body) is (allowance == "enabled")
+    shown = (
+        "The prepaid balance of the Acuven Billing account for Fictional a Sdn Bhd has fallen to "
+        "RM 45.00, at or below your low-balance threshold of RM 50.00.\n"
+        "\n"
+        # 事件的 `created_at` 是 T0（2026-09-29 08:30 UTC）。
+        "This was recorded at 2026-09-29 16:30 Malaysia time, UTC+8 (2026-09-29 08:30 UTC).\n"
+        "\n"
+        "AI services billed to this account are suspended when the balance reaches RM 0.00. "
+        + (sentence if allowance == "enabled" else "")
+        + "To top up, please contact your Acuven contact.\n"
+        "\n"
+        "You can check your balance in the customer portal:\n"
+        "https://billing.example.com/portal/wallet"
+    )
+    assert email.body == shown
 
 
 def test_a_null_notice_is_settled_without_a_notification(world) -> None:
@@ -786,7 +981,9 @@ def test_a_free_renewal_restores_the_ai_with_one_notice(world, debt) -> None:
     assert world.deliver_notices(tenant, after=mark) == ["notified"]
     notices = world.notices(tenant, after=mark)
     assert _kinds(notices) == [(RESTORED, tenant.project_id, balance)]
-    assert world.notification_emails(notices) == []
+    assert [email["notification_type"] for email in world.notification_emails(notices)] == [
+        "ALLOWANCE_RESTORED"
+    ]
     assert world.balance(tenant) == balance
     assert world.fee_rows(tenant) == []
     # 开通那一刻也是「AI 已恢复」（钱包不为正、开通前已停），中间是「额度已用完」。
