@@ -1129,8 +1129,10 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
 ### `POST /api/v1/admin/customers/{customer_id}/internal-metering` —— 初始化内部计量租户
 
 仅 ADMIN 可调用；请求体为 `{"reason":"非空审计原因"}`。必须明确提供目标客户的 public ID，
-不会根据邮箱或公司名自动判定。只有尚无集成凭据、用量事件及钱包流水且余额为零的租户可启用；
-否则 409 `INTERNAL_METERING_NOT_ELIGIBLE`。成功后返回客户详情，模式为
+不会根据邮箱或公司名自动判定。只有尚无集成凭据、用量事件及钱包流水且余额为零、**也从没有过订阅**
+（任何项目、任何状态都算，含已 `ENDED` 的与月费为 0 的；设计闸门 #952 v9 §2.6）的租户可启用；
+否则 409 `INTERNAL_METERING_NOT_ELIGIBLE`。订阅在锁住钱包与客户行之后查，所以与开通订阅同时提交时
+只有一个成功：先开通的，本接口 409；先启用内部计量的，开通 409 `SUBSCRIPTION_NOT_ELIGIBLE`。成功后返回客户详情，模式为
 `INTERNAL_METERED_ONLY`，`status_version` 加一并写审计。重复调用幂等；本接口不支持切回预付。
 客户已关户（`CLOSED`）：409 `ACCOUNT_CLOSED`，什么都不写（AIH-TASK-210，设计闸门 #707）。在锁住钱包与
 客户行之后判定，先于 `INTERNAL_METERING_NOT_ELIGIBLE`，也先于「已是内部计量」的幂等返回：已是
@@ -1379,6 +1381,7 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
   "unresolved_payments": 1,
   "unresolved_payment_events": 0,
   "payment_events_truncated": false,
+  "open_subscriptions": 0,
   "blockers": ["ACCOUNT_CLOSURE_PAYMENTS_PENDING"]
 }
 ```
@@ -1392,7 +1395,8 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
 | `unresolved_payments` | int | `PENDING`、`REVIEW_REQUIRED`，或创建不满 7 天的 `EXPIRED` 支付数 |
 | `unresolved_payment_events` | int | 归属该客户支付的 `RECEIVED` / `PROCESSING` / `RETRY` 网关事件数 |
 | `payment_events_truncated` | bool | 网关事件的扫描到了上限（可能还有更多）；此时该类别按未结处理 |
-| `blockers` | string[] | 此刻关户会被拒绝的全部原因码，顺序同 `POST …/close` 的判定顺序：账户不是 `DISABLED` 时首项 `ACCOUNT_STATUS_TRANSITION_INVALID`；余额不为 0 时 `ACCOUNT_CLOSURE_BALANCE_NOT_ZERO`；之后按用量事件、AI 用量、支付、网关事件的顺序给出非零类别的码（网关事件截断时即使计数为 0 也给出）。`CLOSED` 时为空数组 |
+| `open_subscriptions` | int | 该客户各项目未结束（`ACTIVE`、`PAST_DUE`）的订阅数；`ENDED` 的不算（设计闸门 #952 v9 §2.6） |
+| `blockers` | string[] | 此刻关户会被拒绝的全部原因码，顺序同 `POST …/close` 的判定顺序：账户不是 `DISABLED` 时首项 `ACCOUNT_STATUS_TRANSITION_INVALID`；余额不为 0 时 `ACCOUNT_CLOSURE_BALANCE_NOT_ZERO`；之后按用量事件、AI 用量、支付、网关事件、订阅的顺序给出非零类别的码（网关事件截断时即使计数为 0 也给出）。`CLOSED` 时为空数组 |
 
 响应里只有上面这些字段：没有成本、毛利或个人数据。⚠️ **`blockers` 为空不保证随后的 `POST …/close`
 成功**：两次请求之间可能有新的用量或支付事件落库，关户在锁内重新判定。
@@ -1430,10 +1434,11 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
 | 409 | `ACCOUNT_CLOSURE_AI_USAGE_PENDING` | AI 模块 outbox 有该客户的 `PENDING` / `SENDING` / `HELD` 行 | 否 |
 | 409 | `ACCOUNT_CLOSURE_PAYMENTS_PENDING` | 有 `PENDING`、`REVIEW_REQUIRED` 或 7 天内创建的 `EXPIRED` 支付 | 否 |
 | 409 | `ACCOUNT_CLOSURE_PAYMENT_EVENTS_PENDING` | 有归属该客户的 `RECEIVED` / `PROCESSING` / `RETRY` 网关事件，或扫描到了上限 | 否 |
+| 409 | `ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN` | 还有未结束（`ACTIVE`、`PAST_DUE`）的订阅：先取消并等它 `ENDED` | 否 |
 | 500 | `INTERNAL_ERROR` | 客户没有钱包（数据缺陷）或数据库错误（含锁等待超时、死锁）；整个事务回滚 | 否 |
 
 **判定顺序**：422（请求校验）→ 404 → 已是 `CLOSED` 直接 200 → `ACCOUNT_STATUS_TRANSITION_INVALID` → 余额 →
-四类未结（按上表顺序）。同时不满足多条时只报第一条；要一次看全部，用 `closure-check`。409 的消息是固定英文句子，
+四类未结 → 未结束的订阅（按上表顺序）。同时不满足多条时只报第一条；要一次看全部，用 `closure-check`。409 的消息是固定英文句子，
 不带计数与金额。
 
 ### 关户之后

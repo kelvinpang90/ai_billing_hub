@@ -10,6 +10,7 @@ test_auth_api.py，这里只关心拿着令牌之后的事。
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import io
 import json
 import logging
@@ -56,6 +57,7 @@ from app.models.provider_prices import (
     ProviderPriceComponent,
     ProviderPriceVersion,
 )
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
 from app.models.tenancy import Project, Tenant
 from app.models.wallet import Wallet, WalletTransaction
 from app.repositories.integration_access import insert_credential
@@ -670,6 +672,89 @@ def test_internal_metering_refuses_a_tenant_with_issued_credentials(client, app,
     detail = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
     assert detail["billing_mode"] == "PREPAID"
     assert audits(app, AuditAction.INTERNAL_BILLING_MODE_SET) == []
+
+
+@pytest.mark.parametrize("status", list(SubscriptionStatus))
+def test_internal_metering_refuses_a_tenant_that_ever_had_a_subscription(
+    client, app, admin, status
+) -> None:
+    """设计闸门 #952 v9 §7「内部计量前置条件」：有过月费为 0 的订阅（不留账本，钱包仍是版本 0、
+    余额 0；任何状态都算）→ 409，什么都不写。"""
+    created = new_customer(client, admin)
+    project = new_project(client, admin, created["id"])
+    zero_fee_subscription(app, project["id"], status)
+    before = row_counts(app)
+    detail_before = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
+    assert (detail_before["wallet"]["balance"], detail_before["wallet"]["version"]) == (
+        "0.00000000",
+        0,
+    )
+
+    response = client.post(
+        f"{CUSTOMERS}/{created['id']}/internal-metering",
+        json={"reason": "Too late"},
+        headers=admin,
+    )
+
+    assert (response.status_code, error_code(response)) == (409, "INTERNAL_METERING_NOT_ELIGIBLE")
+    assert row_counts(app) == before
+    detail = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
+    assert detail == detail_before
+    assert audits(app, AuditAction.INTERNAL_BILLING_MODE_SET) == []
+
+
+def test_another_tenants_subscription_does_not_block_internal_metering(client, app, admin) -> None:
+    other = new_customer(client, admin, email="other@example.com")
+    theirs = new_project(client, admin, other["id"])
+    zero_fee_subscription(app, theirs["id"], SubscriptionStatus.ACTIVE)
+    created = new_customer(client, admin)
+
+    response = client.post(
+        f"{CUSTOMERS}/{created['id']}/internal-metering",
+        json={"reason": "Acuven internal AI validation"},
+        headers=admin,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["billing_mode"] == "INTERNAL_METERED_ONLY"
+
+
+def zero_fee_subscription(
+    application: FastAPI, project_id: str, status: SubscriptionStatus
+) -> None:
+    """A subscription with `monthly_fee = 0` on the project, written directly (no ledger row)."""
+    moment = utc_now().replace(microsecond=0)
+    ends_at = moment + dt.timedelta(days=30)
+    ended = status is SubscriptionStatus.ENDED
+    with application.state.session_factory() as session:
+        project = session.execute(
+            select(Project).where(Project.public_id == project_id)
+        ).scalar_one()
+        session.add(
+            ProjectSubscription(
+                public_id=str(uuid.uuid4()),
+                tenant_id=project.tenant_id,
+                project_id=project.id,
+                status=status,
+                monthly_fee=Decimal(0),
+                allowance_amount=Decimal(10),
+                anchor_at=moment,
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=ends_at,
+                next_charge_at=None if ended else ends_at - dt.timedelta(days=1),
+                cancel_at_period_end=False,
+                idempotency_key=f"internal-metering-test-{uuid.uuid4().hex}",
+                request_fingerprint="0" * 64,
+                allowance_available=status is SubscriptionStatus.ACTIVE,
+                past_due_at=moment if status is SubscriptionStatus.PAST_DUE else None,
+                ended_at=moment if ended else None,
+                created_by=None,
+                created_at=moment,
+                updated_at=moment,
+            )
+        )
+        session.commit()
 
 
 def new_project(

@@ -22,16 +22,21 @@
 `lock_open_subscription` 是这些事务的第一把锁（次序：订阅 → 钱包 → 账期 → 租户 → 项目），
 `lock_unexpired_periods` 是第三把；`has_subscription` 是普通读，
 只用来在没有未结束的订阅时分出 409 `SUBSCRIPTION_ENDED` 与 404。
+
+**关户与开通内部计量**（设计闸门 #952 v9 §2.6、§4，AIH-TASK-315）：`count_open_subscriptions`
+与 `tenant_has_subscription` 按租户读，都是普通读。⚠️ 调用方必须已持有该租户的钱包锁与租户锁，
+且本事务在拿到这两把锁之前没有做过普通读（REPEATABLE READ 的快照在第一次普通读时建立）：订阅的
+新增与状态变化都在钱包锁内提交，锁后建立的快照看得到之前已提交的全部。
 """
 
 from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, select
+from sqlalchemy import ColumnElement, SQLColumnExpression, and_, func, select
 from sqlalchemy.orm import Session
 
-from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod
+from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
 from app.models.tenancy import Project
 
 
@@ -130,6 +135,30 @@ def has_subscription(session: Session, tenant_id: int, project_id: int) -> bool:
     return session.execute(statement).first() is not None
 
 
+def count_open_subscriptions(session: Session, tenant_id: int) -> int:
+    """How many of the tenant's subscriptions are not `ENDED` (every project). A plain read."""
+    statement = (
+        select(func.count())
+        .select_from(ProjectSubscription)
+        .where(
+            ProjectSubscription.tenant_id == tenant_id,
+            ProjectSubscription.status != SubscriptionStatus.ENDED,
+        )
+    )
+    return int(session.execute(statement).scalar_one())
+
+
+def tenant_has_subscription(session: Session, tenant_id: int) -> bool:
+    """Whether the tenant has ever had a subscription, in any status, on any project.
+
+    A plain read.
+    """
+    statement = (
+        select(ProjectSubscription.id).where(ProjectSubscription.tenant_id == tenant_id).limit(1)
+    )
+    return session.execute(statement).first() is not None
+
+
 def lock_unexpired_periods(
     session: Session, subscription: ProjectSubscription, now: dt.datetime
 ) -> list[SubscriptionPeriod]:
@@ -179,6 +208,7 @@ def lock_usable_periods(
 __all__ = [
     "allowance_available",
     "allowance_by_project",
+    "count_open_subscriptions",
     "get_by_idempotency_key",
     "get_open_subscription",
     "has_subscription",
@@ -186,4 +216,5 @@ __all__ = [
     "lock_unexpired_periods",
     "lock_usable_periods",
     "open_subscription_of",
+    "tenant_has_subscription",
 ]

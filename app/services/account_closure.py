@@ -9,7 +9,8 @@
 入账先拿到钱包锁就先提交，关户随后锁内读到新余额；关户先提交，入账锁到租户时读到 `CLOSED`。
 
 ⚠️ **判定顺序**：已是 `CLOSED` → 什么都不写、返回；不是 `DISABLED` → 409；
-余额不恰好为 0 → 409；四类未结按表序第一个 → 409。写入复用
+余额不恰好为 0 → 409；四类未结按表序第一个 → 409；还有未结束的订阅（`ACTIVE`、`PAST_DUE`，
+排在四类之后；设计闸门 #952 v9 §2.6）→ 409 `ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN`。写入复用
 `account_status._record_transition`（状态、版本、`status_changed_at`、outbox、投递重排、
 `updated_at`、审计），与 `change_account_status` 写的同样。
 
@@ -44,6 +45,7 @@ from app.models.payments import (
 from app.models.tenancy import AccountStatus, Tenant
 from app.models.usage import UsageEvent, UsageEventStatus
 from app.models.wallet import Wallet
+from app.repositories import subscriptions as subscription_repository
 from app.repositories.tenancy import get_tenant_by_public_id
 from app.repositories.wallet import WALLET_MISSING, get_wallet_for_tenant
 from app.schemas.customers import CustomerDetail
@@ -91,6 +93,7 @@ USAGE_PENDING: Final = "ACCOUNT_CLOSURE_USAGE_PENDING"
 AI_USAGE_PENDING: Final = "ACCOUNT_CLOSURE_AI_USAGE_PENDING"
 PAYMENTS_PENDING: Final = "ACCOUNT_CLOSURE_PAYMENTS_PENDING"
 PAYMENT_EVENTS_PENDING: Final = "ACCOUNT_CLOSURE_PAYMENT_EVENTS_PENDING"
+SUBSCRIPTION_OPEN: Final = "ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN"
 BALANCE_NOT_ZERO: Final = "ACCOUNT_CLOSURE_BALANCE_NOT_ZERO"
 TRANSITION_INVALID: Final = "ACCOUNT_STATUS_TRANSITION_INVALID"
 
@@ -140,24 +143,36 @@ class AccountClosurePaymentEventsPending(AppError):
         )
 
 
-# 每个未结类别的错误码对应的异常（按表序）。
+class AccountClosureSubscriptionOpen(AppError):
+    def __init__(self) -> None:
+        super().__init__(
+            "The account has subscriptions that have not ended.",
+            code=SUBSCRIPTION_OPEN,
+            http_status=409,
+        )
+
+
+# 每个未结类别的错误码对应的异常（按表序；订阅排在原有四类之后）。
 _BLOCKER_ERRORS: Final[dict[str, Callable[[], AppError]]] = {
     USAGE_PENDING: AccountClosureUsagePending,
     AI_USAGE_PENDING: AccountClosureAiUsagePending,
     PAYMENTS_PENDING: AccountClosurePaymentsPending,
     PAYMENT_EVENTS_PENDING: AccountClosurePaymentEventsPending,
+    SUBSCRIPTION_OPEN: AccountClosureSubscriptionOpen,
 }
 
 
 @dataclass(frozen=True)
 class ClosureBlockers:
-    """The four unresolved counts of one tenant (design §2「契约三」)."""
+    """The unresolved counts of one tenant (design §2「契约三」; #952 v9 §2.6: subscriptions)."""
 
     usage_events: int
     ai_usage: int
     payments: int
     payment_events: int
     payment_events_truncated: bool
+    # 未结束（`ACTIVE`、`PAST_DUE`）的订阅，全部项目。
+    open_subscriptions: int
 
     def codes(self) -> tuple[str, ...]:
         """The error codes of the non-zero categories, in the table's order.
@@ -173,6 +188,8 @@ class ClosureBlockers:
             found.append(PAYMENTS_PENDING)
         if self.payment_events or self.payment_events_truncated:
             found.append(PAYMENT_EVENTS_PENDING)
+        if self.open_subscriptions:
+            found.append(SUBSCRIPTION_OPEN)
         return tuple(found)
 
 
@@ -200,7 +217,7 @@ def _count(session: Session, statement: Select[tuple[int]]) -> int:
 
 
 def closure_blockers(session: Session, *, tenant_id: int, now: dt.datetime) -> ClosureBlockers:
-    """Count the tenant's unresolved usage, AI usage, payments and gateway events.
+    """Count the tenant's unresolved usage, AI usage, payments, gateway events and subscriptions.
 
     全部普通读（不加锁）、只计数、都带本租户条件。不提交、不回滚，事务归调用方。
     """
@@ -245,6 +262,7 @@ def closure_blockers(session: Session, *, tenant_id: int, now: dt.datetime) -> C
         payments=payments,
         payment_events=payment_events,
         payment_events_truncated=truncated,
+        open_subscriptions=subscription_repository.count_open_subscriptions(session, tenant_id),
     )
 
 
@@ -451,6 +469,7 @@ __all__ = [
     "AccountClosureBalanceNotZero",
     "AccountClosurePaymentEventsPending",
     "AccountClosurePaymentsPending",
+    "AccountClosureSubscriptionOpen",
     "AccountClosureUsagePending",
     "ClosureBlockers",
     "ClosureCheck",

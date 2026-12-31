@@ -208,7 +208,7 @@ class CustomerDetail(CustomerSummary):
 class ClosureCheckView(BaseModel):
     """The `data` of GET `…/closure-check` (design gate #707 v4 §2「接口」): exactly these keys.
 
-    ⚠️ 只有账户状态、余额、四类计数、截断标志与原因码；没有成本、毛利、个人数据（INV-7）。
+    ⚠️ 只有账户状态、余额、各类计数、截断标志与原因码；没有成本、毛利、个人数据（INV-7）。
     `blockers` 的顺序同 POST `…/close` 的判定顺序，`CLOSED` 时为空。
     """
 
@@ -220,6 +220,8 @@ class ClosureCheckView(BaseModel):
     unresolved_payments: int
     unresolved_payment_events: int
     payment_events_truncated: bool
+    # 未结束（`ACTIVE`、`PAST_DUE`）的订阅（设计闸门 #952 v9 §2.6）。
+    open_subscriptions: int
     blockers: list[str]
 
 
@@ -392,6 +394,7 @@ def closure_check_view(check: ClosureCheck) -> ClosureCheckView:
         unresolved_payments=check.blockers.payments,
         unresolved_payment_events=check.blockers.payment_events,
         payment_events_truncated=check.blockers.payment_events_truncated,
+        open_subscriptions=check.blockers.open_subscriptions,
         blockers=list(check.codes),
     )
 
