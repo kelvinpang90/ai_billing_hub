@@ -18317,7 +18317,7 @@ tasks:
     title: 订阅通知的邮件：八种新通知各一个模板
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S8 的第二半：模板与渲染。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-319
     acceptance_criteria:
