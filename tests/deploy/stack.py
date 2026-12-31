@@ -487,6 +487,13 @@ class Container:
     image: str
     status: str
     health: str
+    started: str  # docker 记的启动时间；编号没变但重启过，也看得出来
+
+
+@dataclass(frozen=True)
+class Network:
+    id: str
+    subnet: str
 
 
 class Stack:
@@ -506,7 +513,7 @@ class Stack:
 
     def start(self) -> None:
         """The registry, the first commit and the two base images. No service runs yet."""
-        registry = f"{HOST}:{_free_port()}"
+        registry = f"{HOST}:{free_port()}"
         run(
             *("docker", "run", "-d", "--name", self._registry),
             *("--label", f"{LABEL}={self.project}", "-p", f"{registry}:5000", REGISTRY_IMAGE),
@@ -697,6 +704,44 @@ class Stack:
             encoding="utf-8",
         )
 
+    def on_subnet(self, subnet: str) -> dict[str, str]:
+        """The checked-out files with another subnet, everywhere the present one is written."""
+        present = self._compose_file()["networks"]["default"]["ipam"]["config"][0]["subnet"]
+        files = {}
+        for path in ("docker-compose.yml", EDGE_CONFIG):
+            text = (self.directory / path).read_text(encoding="utf-8")
+            assert present in text, path
+            files[path] = text.replace(present, subnet)
+        return files
+
+    def occupy(self, subnet: str) -> None:
+        """Another network on this host, which has nothing to do with the stack."""
+        self._docker_output(
+            *("network", "create", "--label", f"{LABEL}={self.project}", "--subnet", subnet),
+            f"{self.project}-other",
+        )
+
+    @contextmanager
+    def foreign_container(self) -> Iterator[str]:
+        """A container on the project network that is not part of the stack; yields its id."""
+        network = self.network()
+        assert network is not None
+        container = self._docker_output(
+            *("run", "-d", "--init", "--name", f"{self.project}-foreign"),
+            *("--label", f"{LABEL}={self.project}", "--network", network.id),
+            *(PROVIDER_IMAGE, "sleep", "infinity"),
+        ).strip()
+        try:
+            yield container
+        finally:
+            self._docker_output("rm", "-f", container)
+
+    def start_over(self) -> None:
+        """Remove the stack with its data, as if nothing had ever been deployed here."""
+        self._remove_stack()
+        (self.work / "last-good-deploy").unlink(missing_ok=True)
+        (self.directory / PINNED).unlink(missing_ok=True)
+
     # -- looking --
 
     def services(self) -> tuple[str, ...]:
@@ -720,10 +765,38 @@ class Stack:
             state["Config"]["Image"],
             state["State"]["Status"],
             state["State"].get("Health", {}).get("Status", "-"),
+            state["State"]["StartedAt"],
         )
+
+    def is_running(self, container: str) -> bool:
+        state = json.loads(self._docker_output("inspect", container))[0]["State"]
+        return state["Running"]
 
     def containers(self) -> dict[str, Container | None]:
         return {service: self.container(service) for service in self.services()}
+
+    def network(self) -> Network | None:
+        """The project network; None when there is none."""
+        found = self._docker_output(
+            *("network", "ls", "-q", "--no-trunc"),
+            *("--filter", f"label=com.docker.compose.project={self.project}"),
+        ).split()
+        if not found:
+            return None
+        (network,) = json.loads(self._docker_output("network", "inspect", *found))
+        (config,) = network["IPAM"]["Config"]
+        return Network(network["Id"], config["Subnet"])
+
+    def assert_names_resolve(self) -> None:
+        """Every service finds every service by its name, at the address that one has now."""
+        services = self.services()
+        addresses = {service: self.addresses(service) for service in services}
+        script = 'for name in "$@"; do echo "$name $(getent hosts "$name")"; done'
+        for service in services:
+            answer = self.compose("exec", "-T", service, "sh", "-c", script, "sh", *services)
+            found = {line.split()[0]: line.split()[1:2] for line in answer.splitlines()}
+            for name in services:
+                assert set(found[name]) & addresses[name], f"{service} finds {name}: {found[name]}"
 
     def aliases(self, container: Container) -> set[str]:
         """The names other containers of this stack can find it under."""
@@ -799,15 +872,18 @@ class Stack:
             assert ALIAS in self.aliases(containers[service]), f"{service} has no alias {ALIAS}"
         assert self.nginx_target() == "both"
 
-    def assert_both_answer(self, target: Target, name: str) -> None:
-        """Requests really reach both apis, judging by where the provider sees them come from."""
+    def assert_both_answer(self, target: Target, name: str) -> int:
+        """Requests really reach both apis, judging by where the provider sees them come from.
+
+        返回发了几个，个个成功。
+        """
         seen: set[str | None] = set()
         for number in range(40):
             result = ask(target, f"{name}-probe-{number}", 0)
             assert result.ok, result
             seen.add(self.api_at(self.provider_sources()[result.request_id]))
             if seen == set(APIS):
-                return
+                return number + 1
         raise AssertionError(f"40 requests in a row only reached {seen}")
 
     def nginx_target(self) -> str:
@@ -945,14 +1021,20 @@ class Stack:
             " WHERE table_schema = DATABASE() ORDER BY 1, 2"
         )
 
-    def kept_data(self) -> tuple[dict[str, str], int]:
-        """When each named volume was made, and how many usage events there are."""
+    def volumes(self) -> dict[str, str]:
+        """When each named volume was made."""
         names = self._docker_output(
             *("volume", "ls", "-q"),
             *("--filter", f"label=com.docker.compose.project={self.project}"),
         ).split()
+        if not names:
+            return {}
         volumes = json.loads(self._docker_output("volume", "inspect", *names))
-        return {volume["Name"]: volume["CreatedAt"] for volume in volumes}, self.usage_events()
+        return {volume["Name"]: volume["CreatedAt"] for volume in volumes}
+
+    def kept_data(self) -> tuple[dict[str, str], int]:
+        """When each named volume was made, and how many usage events there are."""
+        return self.volumes(), self.usage_events()
 
     def usage_events(self) -> int:
         return int(self.sql("SELECT COUNT(*) FROM usage_events"))
@@ -1032,22 +1114,31 @@ class Stack:
 
     def close(self) -> None:
         """Remove this run's containers, networks, volumes and images; nothing else."""
-        mine = f"label=com.docker.compose.project={self.project}"
         ours = f"label={LABEL}={self.project}"
-        for listing, removal in (
+        self._remove((("ps", "-aq", "--filter", ours), ("rm", "-f", "-v")))
+        self._remove_stack()
+        self._remove(
+            (("network", "ls", "-q", "--filter", ours), ("network", "rm")),
+            (("image", "ls", "-aq", "--filter", ours), ("image", "rm", "-f")),
+        )
+        for directory in (self.work, self._bin):
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def _remove_stack(self) -> None:
+        mine = f"label=com.docker.compose.project={self.project}"
+        self._remove(
             (("ps", "-aq", "--filter", mine), ("rm", "-f", "-v")),
-            (("ps", "-aq", "--filter", ours), ("rm", "-f", "-v")),
             (("network", "ls", "-q", "--filter", mine), ("network", "rm")),
             (("volume", "ls", "-q", "--filter", mine), ("volume", "rm")),
-            (("image", "ls", "-aq", "--filter", ours), ("image", "rm", "-f")),
-        ):
+        )
+
+    def _remove(self, *kinds: tuple[tuple[str, ...], tuple[str, ...]]) -> None:
+        for listing, removal in kinds:
             found = subprocess.run(["docker", *listing], capture_output=True, text=True).stdout
             if ids := list(dict.fromkeys(found.split())):
                 done = subprocess.run(["docker", *removal, *ids], capture_output=True, text=True)
                 if done.returncode != 0:
                     print(f"cleanup: docker {' '.join(removal)}: {done.stderr.strip()}")
-        for directory in (self.work, self._bin):
-            shutil.rmtree(directory, ignore_errors=True)
 
     # -- preparation --
 
@@ -1074,7 +1165,7 @@ class Stack:
         return value
 
     def _write_configuration(self) -> None:
-        self.port = _free_port()
+        self.port = free_port()
         # 运行账号的口令只许字母数字、至少 24 位
         values = {
             "COMPOSE_PROJECT_NAME": self.project,
@@ -1232,7 +1323,7 @@ def _runs(wrapper: Path) -> bool:
     return done.returncode == 0
 
 
-def _free_port() -> int:
+def free_port() -> int:
     """A port chosen here rather than by docker: on Docker Desktop its own choice of a published
     port is only reachable from Windows, not from where the script and the daemon run."""
     with socket.socket() as probe:
