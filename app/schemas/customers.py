@@ -351,7 +351,9 @@ def _customer_fields(tenant: Tenant) -> dict[str, Any]:
         "phone": tenant.phone,
         "billing_status": tenant.billing_status.value,
         "billing_mode": tenant.billing_mode.value,
-        "ai_service_enabled": ai_service_enabled(tenant),
+        # 租户级显示先按「没有额度」；「任一启用的项目有额度」由 AIH-TASK-321 接上
+        # （设计闸门 #952 v9 §2.4）。
+        "ai_service_enabled": ai_service_enabled(tenant, allowance_available=False),
         "account_status": tenant.account_status.value,
         "status_version": tenant.status_version,
         "created_at": tenant.created_at,

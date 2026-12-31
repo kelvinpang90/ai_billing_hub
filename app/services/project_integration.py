@@ -52,7 +52,7 @@ from app.models.tenancy import (
     Tenant,
     compose_effective_status,
 )
-from app.repositories import tenancy
+from app.repositories import subscriptions, tenancy
 from app.schemas.customers import ProjectView, project_view
 from app.services.auth import RequestContext, record_audit, utc_now
 from app.services.customers import CustomerNotFound
@@ -319,6 +319,8 @@ def _apply(
     now: dt.datetime,
 ) -> None:
     previous = project.integration_status
+    # 调用方已锁租户行：读到的公布值与这次 +1 的版本同一时刻（设计闸门 #952 v9 §2.4）。
+    allowance_available = subscriptions.allowance_available(session, tenant.id, project.id)
     before_state = {
         "integration_status": previous.value,
         "status_version": tenant.status_version,
@@ -332,6 +334,7 @@ def _apply(
             locked.billing_status,
             locked.billing_mode,
             target,
+            allowance_available=allowance_available,
         )
         payload = {
             "project_id": project.public_id,
