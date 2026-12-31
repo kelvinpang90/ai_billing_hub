@@ -235,6 +235,18 @@ class Versions:
             f'SAFE_AFTER = "{safe_after.sha}"\n',
         )
 
+    def fails(self, *, after_one: bool = False) -> dict[str, str]:
+        """The file of a migration that cannot run; `after_one` puts one that works before it.
+
+        改一张不存在的表。用 DDL：MySQL 执行它之前先提交，前一条迁移写下的版本就留在库里。
+        """
+        before = self.adds_a_column() if after_one else {}
+        for path, content in before.items():
+            self._write(path, content.encode())
+        return before | self._migration(
+            "29990103_deploy_test_fail", "ALTER TABLE deploy_test_missing ADD COLUMN extra INT"
+        )
+
     def _migration(self, name: str, statement: str, declaration: str = "") -> dict[str, str]:
         content = _MIGRATION.format(
             revision=name.split("_", 1)[1],
