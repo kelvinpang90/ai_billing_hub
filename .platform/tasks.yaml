@@ -18373,7 +18373,7 @@ tasks:
     title: 客户列表、详情和钱包页的 AI 状态计入订阅额度
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S10a：只改显示，不改放行。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-309
     acceptance_criteria:
