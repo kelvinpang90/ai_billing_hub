@@ -19954,7 +19954,7 @@ tasks:
     title: 部署测试：会中断的改动合并时被拦下，手动放行后整栈能恢复
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：网络、边缘 nginx 的定义变化与整栈恢复，跑整份部署脚本。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-344
     acceptance_criteria:
