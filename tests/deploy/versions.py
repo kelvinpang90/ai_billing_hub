@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
@@ -28,6 +29,25 @@ API_ROLE_VARIABLE = "DEPLOY_TEST_API"
 LABEL = "acuven.deploy-test"
 # 这些只在完整构建时进镜像，薄层带不进去：版本之间不许不同。
 _BAKED = ("app", "frontend", "pyproject.toml", "Dockerfile", "alembic.ini", "alembic/env.py")
+
+# 测试专用的一张表：先有一个迁移建它，后面的版本再删掉它的一列。不碰产品的表
+SCRATCH_TABLE = "deploy_test_scratch"
+_MIGRATION = """\
+revision = "{revision}"
+down_revision = "{down_revision}"
+branch_labels = None
+depends_on = None
+{declaration}
+
+def upgrade() -> None:
+    from alembic import op
+
+    op.execute("{statement}")
+
+
+def downgrade() -> None:
+    raise NotImplementedError
+"""
 
 _THIN_DOCKERFILE = """\
 ARG BASE
@@ -169,7 +189,7 @@ class Versions:
         remove: tuple[str, ...] = (),
         fault: Fault | None = None,
     ) -> Version:
-        """Commit a version on top of the previous one, build its images and push them.
+        """Commit a version on top of the checked-out one, build its images and push them.
 
         `files` 是「路径 → 新内容」（多加的迁移也写在这里），`from_commit` 是「路径 → 历史提交」，
         那几个文件取自本仓库的那个提交，`remove` 是要删掉的文件。改动会留给后面的版本；
@@ -199,6 +219,46 @@ class Versions:
             # 本机不留这个标签，部署脚本才是真的从仓库拉
             run("docker", "image", "rm", image)
         return version
+
+    def adds_a_column(self) -> dict[str, str]:
+        """The file of a migration that creates `SCRATCH_TABLE` with the column `retired`."""
+        return self._migration(
+            "29990101_deploy_test_add",
+            f"CREATE TABLE {SCRATCH_TABLE} (id INT PRIMARY KEY, retired INT)",
+        )
+
+    def drops_the_column(self, safe_after: Version) -> dict[str, str]:
+        """The file of a migration that drops it: safe once everything runs `safe_after`."""
+        return self._migration(
+            "29990102_deploy_test_drop",
+            f"ALTER TABLE {SCRATCH_TABLE} DROP COLUMN retired",
+            f'SAFE_AFTER = "{safe_after.sha}"\n',
+        )
+
+    def _migration(self, name: str, statement: str, declaration: str = "") -> dict[str, str]:
+        content = _MIGRATION.format(
+            revision=name.split("_", 1)[1],
+            down_revision=self._migration_head(),
+            statement=statement,
+            declaration=declaration,
+        )
+        return {f"{MIGRATIONS}/{name}.py": content}
+
+    def _migration_head(self) -> str:
+        """The only revision in the repository that no other migration builds on."""
+        revisions, below = set(), set()
+        for path in (self.repository / MIGRATIONS).glob("*.py"):
+            values = {}
+            for node in ast.parse(path.read_text(encoding="utf-8")).body:
+                target = node.targets[0] if isinstance(node, ast.Assign) else None
+                target = node.target if isinstance(node, ast.AnnAssign) else target
+                if isinstance(target, ast.Name) and target.id in ("revision", "down_revision"):
+                    values[target.id] = ast.literal_eval(node.value)
+            revisions.add(values["revision"])
+            down = values["down_revision"]
+            below.update(down if isinstance(down, tuple) else (down,))
+        (head,) = revisions - below
+        return head
 
     def _start_repository(self) -> str:
         """A repository with the files of the current checkout, uncommitted changes included."""
