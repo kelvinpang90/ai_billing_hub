@@ -18260,7 +18260,7 @@ tasks:
     title: 订阅通知：按项目判断该不该发停机通知，并写入门户通知
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S8 的第一半：消费事件、判定、写门户通知与邮件行。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-317
     acceptance_criteria:
