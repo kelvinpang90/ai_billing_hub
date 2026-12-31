@@ -17916,7 +17916,7 @@ tasks:
     title: 开通订阅的服务：收第一期月费并公布项目有额度
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S6b 的第一半：开通，以及收费与公布额度两个共用函数。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-312
     acceptance_criteria:
