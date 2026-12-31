@@ -14,7 +14,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.ai_api.billing_model import is_billing_only
 from app.ai_api.models import AiClientKey, AiClientKeyStatus
 from app.models.ai_catalog import AiModel, AiModelAlias, AiProvider, CatalogStatus
-from app.models.tenancy import EffectiveStatus, Project, Tenant, compose_effective_status
+from app.models.subscriptions import ProjectSubscription
+from app.models.tenancy import (
+    EffectiveStatus,
+    Project,
+    ReasonCode,
+    Tenant,
+    compose_effective_status,
+)
 
 DEFAULT_PROVIDER: Final = "anthropic"
 
@@ -75,18 +82,39 @@ def _authenticate_in(session: Session, *, client_id: str, token: str) -> Princip
     tenant = session.get(Tenant, key.tenant_id)
     if project is None or tenant is None or project.tenant_id != tenant.id:
         raise AuthenticationFailed
-    effective, _reason = compose_effective_status(
+    effective, reason = compose_effective_status(
         tenant.account_status,
         tenant.billing_status,
         tenant.billing_mode,
         project.integration_status,
-        # 先按「没有额度」判定：余额条件不满足时多读一次订阅行由 AIH-TASK-310 接上
-        # （设计闸门 #952 v9 §2.4）。
         allowance_available=False,
     )
+    if reason is ReasonCode.BALANCE_NOT_POSITIVE:
+        effective, _reason = compose_effective_status(
+            tenant.account_status,
+            tenant.billing_status,
+            tenant.billing_mode,
+            project.integration_status,
+            allowance_available=_allowance_available_in(session, project.id),
+        )
     if effective is EffectiveStatus.BLOCK_AI:
         raise ServiceBlocked
     return Principal(key.tenant_id, key.project_id, tenant.public_id, project.public_id)
+
+
+def _allowance_available_in(session: Session, project_id: int) -> bool:
+    """The published allowance of the project's open subscription (design gate #952 v9 §2.4).
+
+    只在余额条件不满足时才调用，正常客户不多一次查询。按 `open_slot` 唯一定位，已结束的订阅查不到；
+    普通读、不加锁，只看已公布的状态：不比较额度、不读账期。扫描停了、账期已过时公布值保持不变，
+    照样放行（§5「扫描停机跨过账期结束」）。
+    """
+    available = session.scalar(
+        select(ProjectSubscription.allowance_available).where(
+            ProjectSubscription.open_slot == project_id
+        )
+    )
+    return bool(available)
 
 
 def _resolve_model_in(
