@@ -3549,8 +3549,9 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 | `average_input_tokens`、`average_output_tokens` | 按合计重新算（不是各组平均值的平均）；没有 token 事件时 `null` |
 | `prepaid`、`internal_metered_only` | 与分组项同形同算法的两块 |
 | `payments` | 手续费块，见下；可为 `null` |
-| `gross_profit` | 毛利（扣手续费后）= `prepaid.billable_cost` − `prepaid.estimated_provider_cost_myr` − `payments.gateway_fee`；`payments` 为 `null` 时 `null` |
-| `gross_profit_rate` | `gross_profit` ÷ `prepaid.billable_cost`；计费额为 0 或 `payments` 为 `null` 时 `null` |
+| `subscription_fee_income` | 订阅费收入（AIH-TASK-308），见下文「额度抵扣额与订阅费收入」；`payments` 为 `null` 时 `null` |
+| `gross_profit` | 毛利（扣手续费后）= `prepaid.billable_cost` + `subscription_fee_income` − `prepaid.estimated_provider_cost_myr` − `payments.gateway_fee`；`payments` 为 `null` 时 `null` |
+| `gross_profit_rate` | `gross_profit` ÷ (`prepaid.billable_cost` + `subscription_fee_income`)；分母为 0 或 `payments` 为 `null` 时 `null` |
 | `gross_profit_on_provider_cost`、`gross_profit_on_provider_cost_rate` | 基于供应商成本的毛利（扣手续费后）与比率，见下文「对账后成本」 |
 | `reconciliation_coverage`、`unallocated_reconciled_months`、`unallocated_reconciled_cost_myr` | 覆盖的对账记录与不可分摊的已对账成本，见下文「对账后成本」 |
 
@@ -3568,7 +3569,8 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
   `paid_at`（`payments.period_basis`）。毛利（扣手续费后）把这两个期间的数相减：手续费单独成一个数，**不分摊**
   到任何分组行（按日 / 按月分组时也不放进当天 / 当月那一行）。
 - 手续费块为 `null` 的条件：带了 `project_id`、`provider`、`model`、`feature` 中任一参数（参数出现即算，含空串）。
-  手续费不能归属到项目、供应商、模型或功能，此时 `gross_profit` 与 `gross_profit_rate` 也为 `null`，用量合计照常。
+  手续费不能归属到项目、供应商、模型或功能，此时 `subscription_fee_income`、`gross_profit` 与 `gross_profit_rate`
+  也为 `null`，用量合计（含 `prepaid.allowance_covered_amount`）照常。
 - `customer_id`：不带时算全部租户的支付；带了只算该客户的支付；客户查不到时为全零（`paid_count = 0`、两个金额
   `"0.00000000"`、`gateway_fee_unknown_count = 0`），与分组为空一致。
 - `gateway_fee_unknown_count > 0` 时，那几笔的手续费**没有被扣**，`gross_profit` 偏高。
@@ -3585,6 +3587,34 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 查询使用已有的 `ix_usage_events_status_occurred`（状态与时间段）、`ix_usage_events_tenant_id`、
 `ix_usage_events_project_id` 与 `ix_usage_events_tenant_feature_occurred`；手续费块走 `payments` 上已有的索引
 （`payments` 没有 `paid_at` 索引）。没有新增迁移或索引。
+
+### 额度抵扣额与订阅费收入
+
+设计依据：设计闸门 #952 `APPROVED: design v9`，全文见
+[design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md) §2.6「毛利报表」。实现登记为 AIH-TASK-307（仓储）与
+AIH-TASK-308（接口与导出）。
+
+- **`prepaid.allowance_covered_amount`**（每个分组项与 `totals` 都有）：本块预付事件的 `allowance_covered_amount` 之和，
+  即由项目订阅额度抵掉、没有从钱包扣的金额；8 位小数字符串，没有订阅时 `"0.00000000"`。与用量同一口径（按
+  `occurred_at`、同一组筛选）。**只供参考，不在 `billable_cost` 里，也不进任何毛利**：额度抵掉的用量收入已经以订阅费
+  收入计入，再算一次就重复了。`prepaid` 块里的 `gross_margin`、`gross_margin_rate`、`gross_margin_on_provider_cost`、
+  `gross_margin_on_provider_cost_rate` 都不变、不含订阅费；内部计量块没有这个键。
+- **`totals.subscription_fee_income`**（**只在合计层**，分组项没有）：`created_at` 落在 `[occurred_from, occurred_to)`
+  的 `SUBSCRIPTION_FEE` 账本行金额取反之和（月费是扣款，取反后 ≥ 0），按账本入账时刻归期，与手续费按 `paid_at`
+  一样不按 `occurred_at`。与手续费同一规则：带 `customer_id` 时只算该客户（查不到时 `"0.00000000"`）；带了
+  `project_id`、`provider`、`model`、`feature` 中任一参数时为 `null`。用手工调账更正的月费**不冲减**它，与手工调账
+  不进毛利一致。
+- **合计层毛利**：
+  - `gross_profit` = `prepaid.billable_cost` + `subscription_fee_income` − `prepaid.estimated_provider_cost_myr` − `payments.gateway_fee`；
+  - `gross_profit_on_provider_cost` = `prepaid.billable_cost` + `subscription_fee_income` − `prepaid.provider_cost_myr` − `payments.gateway_fee`；
+  - 两个比率的分母都是「钱包用量收入 + 订阅费收入」= `prepaid.billable_cost` + `subscription_fee_income`，分母为 0 时
+    `null`。字段名不变。
+  - **没有订阅时**（抵扣额与订阅费收入都为 0）全部数字与加这两个字段之前相同。
+- 例：钱包用量收入 7.5、订阅费 42.5、估算成本 6.75、手续费 0 → `gross_profit` = `"43.25000000"`，
+  `gross_profit_rate` = 43.25 ÷ 50 = `"0.865"`；`prepaid.gross_margin` 仍是 `"0.75000000"`。
+- 订阅费收入与上面的毛利只在本管理端报表里，不出现在任何客户接口（INV-7 守卫）；客户在对账单上看到的是自己的订阅费
+  与抵扣额，不是这里的报表字段。
+- 订阅费收入是同一个只读会话里多一条 `wallet_transactions` 聚合（同一快照；手续费可归属时才查）；本任务没有新增迁移。
 
 ### 对账后成本（`pro_rata_estimated_cost`）
 
@@ -3612,9 +3642,9 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 - `totals` 的两块用合计层的覆盖额**按同一公式单独计算**（每块只舍入一次），**不由分组行相加**。因为每个分组各舍入一次，
   同一对账月完整落在区间内时，各分组的 `reconciled_provider_cost_myr` 之和与 R（及合计）至多差**组数 × 0.5×10⁻⁸**，
   组数越多误差越大。例：R = 1.00、三个分组估算相同，每组 `0.33333333`，合计 `1.00000000`。
-- `totals.gross_profit_on_provider_cost` = `prepaid.gross_margin_on_provider_cost` − `payments.gateway_fee`，
-  `gross_profit_on_provider_cost_rate` 为它 ÷ `prepaid.billable_cost`；`payments` 为 `null` 时两者都 `null`、
-  计费额为 0 时比率 `null`（与 `gross_profit` 同一规则）。
+- `totals.gross_profit_on_provider_cost` = `prepaid.gross_margin_on_provider_cost` + `subscription_fee_income` −
+  `payments.gateway_fee`，`gross_profit_on_provider_cost_rate` 为它 ÷ (`prepaid.billable_cost` + `subscription_fee_income`)；
+  `payments` 为 `null` 时两者都 `null`、分母为 0 时比率 `null`（与 `gross_profit` 同一规则，见上文「额度抵扣额与订阅费收入」）。
 - **UTC 月覆盖与马来西亚日 / 月分组**：对账期间按 UTC 自然月划分，分组按马来西亚日历（UTC+8）。分摊**逐事件按它所属的
   UTC 月**取系数，所以按马来西亚日 / 月分组时，一个马来西亚月可能同时含有已对账的 UTC 月与未对账的 UTC 月的事件
   （如马来西亚 1 月 1 日 00:00–08:00 属于 UTC 12 月），这样的组口径是 `mixed`；不会因为口径差把成本算错月。
@@ -3654,8 +3684,8 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 - **行**：每个分组一行 `GROUP`，顺序与 JSON 接口相同；最后恒有一行 `TOTAL`（没有任何分组时文件 = 表头 + `TOTAL`
   行，仍报手续费）。单元格取 JSON 接口的值转成文本：整数原样、金额与比率与 JSON 逐字相同（金额 8 位小数）、`null`
   写成空字段。格式（UTF-8 带 BOM、RFC 4180、行尾 `\r\n`、响应头 `Cache-Control: no-store` 等）同「客户导出」一节的「CSV 格式」。
-- **列**：表头恰好这 41 列，按这个顺序（第 1–31 列是 AIH-TASK-223 的原有列，逐字不变；第 32–41 列由 AIH-TASK-248
-  追加，见上文「对账后成本」）：
+- **列**：表头恰好这 43 列，按这个顺序（第 1–31 列是 AIH-TASK-223 的原有列，逐字不变；第 32–41 列由 AIH-TASK-248
+  追加，见上文「对账后成本」；第 42–43 列由 AIH-TASK-308 追加，见上文「额度抵扣额与订阅费收入」。已有列的次序不变）：
 
 | # | 列 | `GROUP` 行 | `TOTAL` 行 |
 | --- | --- | --- | --- |
@@ -3679,8 +3709,12 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
 | 39 | `reconciled_months` | 空 | `allocatable = true` 的覆盖记录，每条 `provider_code:YYYY-MM`，以 `;` 连接，顺序同 `totals.reconciliation_coverage`（如 `anthropic:2026-12;anthropic:2027-03`）；没有时空 |
 | 40 | `unallocated_reconciled_months` | 空 | `totals.unallocated_reconciled_months` 以 `;` 连接（如 `anthropic:2027-02`）；没有时空 |
 | 41 | `unallocated_reconciled_cost_myr` | 空 | `totals.unallocated_reconciled_cost_myr`（8 位小数）；`null` 时空 |
+| 42 | `prepaid_allowance_covered_amount` | 分组项 `prepaid.allowance_covered_amount` | `totals.prepaid.allowance_covered_amount` |
+| 43 | `subscription_fee_income` | 空 | `totals.subscription_fee_income`；`null`（带项目、供应商、模型或功能筛选）时空 |
 
-- 手续费与扣手续费后的毛利**只在 `TOTAL` 行**，不分摊到任何 `GROUP` 行；两个期间口径由第 28、29 列写明。
+- 手续费、订阅费收入与扣手续费后的毛利**只在 `TOTAL` 行**，不分摊到任何 `GROUP` 行；两个期间口径由第 28、29 列写明。
+  `TOTAL` 行第 25、26、37 列的毛利含第 43 列的订阅费收入（公式见上文「额度抵扣额与订阅费收入」）；第 42 列抵扣额只供
+  参考，不进第 16、17、25、26、34、37 列的任何毛利。第 42、43 列是金额（8 位小数），xlsx 里是文本单元格。
 - 第 14 列 `prepaid_billable_cost` 与 JSON 的 `prepaid.billable_cost` 同一口径：**收入含 Rebill 差额，按原事件的维度与
   `occurred_at` 归属；估算成本仍是事件处理时的快照**（见上文）。第 16、17、34 列与 `TOTAL` 行第 25、26、37 列随之变化；
   第 15、19、32、35 列不受 Rebill 影响。列与表头不变。
@@ -3698,7 +3732,7 @@ AIH-TASK-248 新增 `provider_cost_allocation` 与 `reconciliation_period_basis`
   不拼任何请求里的原始字符串。
 - **xlsx**（`format=xlsx`）：文件名主干与 CSV 相同、扩展名换成 `.xlsx`，即
   `usage-analytics_<group_by>_<from>_<to>.xlsx`，例 `usage-analytics_month_20260101T000000MYT_20270101T000000MYT.xlsx`；
-  一个工作表，名为 `usage-analytics`；表头（同样是上表的 41 列，与 CSV 共用同一个列常量）、行数、行序（`GROUP` 行在前、
+  一个工作表，名为 `usage-analytics`；表头（同样是上表的 43 列，与 CSV 共用同一个列常量）、行数、行序（`GROUP` 行在前、
   `TOTAL` 行恒在末尾）与每个单元格的值都与同参数的 CSV 相同。单元格类型、公式前缀、控制字符、响应头与求和写法同「客户导出」一节的 [xlsx 格式](#xlsx-格式)：金额、比率
   与平均值是文本单元格（与 CSV 逐字相同），整数列是这 10 列：`event_count`、`token_event_count`、`input_tokens`、
   `output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens`、`prepaid_event_count`、

@@ -1,7 +1,8 @@
 """Admin usage analytics CSV export end to end (AIH-TASK-223, design gate #709 v2 §2「接口二」, §7).
 
 `GET /api/v1/admin/usage-analytics/export`：参数与接口一相同、没有分页；每个分组一行 GROUP（顺序同
-接口一），末尾恒有一行 TOTAL；31 列，AIH-TASK-248（设计闸门 #756 v2）在其后追加 10 列共 41 列；
+接口一），末尾恒有一行 TOTAL；31 列，AIH-TASK-248（设计闸门 #756 v2）在其后追加 10 列共 41 列，
+AIH-TASK-308（设计闸门 #952 v9 §2.6）再追加额度抵扣额与订阅费收入共 43 列；
 复用客户导出的 CSV 模块、租约与 `ExportCsvResponse`。
 
 - 正常路径在 SQLite 与 MySQL 上各跑一遍：事件由真实计费 worker 记账（test_usage_billing.World），
@@ -39,8 +40,10 @@ from provider_cost_world import (
     build_unallocatable_world,
     mysql_factory,
     sqlite_shared_factory,
+    zero_uuid,
 )
 from provider_cost_world import World as ProviderCostWorld
+from rebill_world import A1, A2, B1, I1, A, B, RebillWorld, api_factory, build_world, rebill_api
 from sqlalchemy import create_engine, delete
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -74,7 +77,9 @@ from app.models.payments import Payment, PaymentGateway, PaymentStatus
 from app.models.tax_policy import TaxJurisdiction, TaxPolicyStatus, TaxPolicyType, TaxPolicyVersion
 from app.models.tenancy import BillingMode, Project, Tenant
 from app.models.usage import UsageEvent, UsageEventStatus
+from app.models.wallet import ReferenceType, TransactionType
 from app.repositories import usage_analytics as analytics_repository
+from app.repositories.wallet import post_transaction
 from app.schemas.usage_analytics import (
     USAGE_ANALYTICS_EXPORT_COLUMNS,
     USAGE_ANALYTICS_EXPORT_TEXT_COLUMNS,
@@ -143,8 +148,10 @@ PROVIDER_COST_COLUMNS = [
     "unallocated_reconciled_months",
     "unallocated_reconciled_cost_myr",
 ]
-# 表头恰好这 41 列，按这个顺序。多一列、少一列、换顺序都红。
-COLUMNS = [*COLUMNS_223, *PROVIDER_COST_COLUMNS]
+# AIH-TASK-308（设计闸门 #952 v9 §2.6「毛利报表」）在 41 列之后追加的 2 列，第 42–43 列。
+SUBSCRIPTION_COLUMNS = ["prepaid_allowance_covered_amount", "subscription_fee_income"]
+# 表头恰好这 43 列，按这个顺序。多一列、少一列、换顺序都红。
+COLUMNS = [*COLUMNS_223, *PROVIDER_COST_COLUMNS, *SUBSCRIPTION_COLUMNS]
 TEXT_COLUMNS = {"group_key", "group_name", "reconciled_months", "unallocated_reconciled_months"}
 # TOTAL 行在手续费不可归属时为空的列：第 21–26 与第 29 列。
 FEE_COLUMNS = [
@@ -224,7 +231,7 @@ def text(value: Any) -> str:
 
 
 def usage_values(view: dict[str, Any]) -> dict[str, Any]:
-    """Columns 5–20 and 32–36 from a JSON group item or `totals`.
+    """Columns 5–20, 32–36 and 42 from a JSON group item or `totals`.
 
     块里其余的新键对不上任何列名，`values.get(name)` 不会取到它们。
     """
@@ -280,6 +287,7 @@ def expected_total(totals: dict[str, Any], group_by: str, start: str, end: str) 
         "reconciled_months": ";".join(reconciled),
         "unallocated_reconciled_months": ";".join(totals["unallocated_reconciled_months"]),
         "unallocated_reconciled_cost_myr": totals["unallocated_reconciled_cost_myr"],
+        "subscription_fee_income": totals["subscription_fee_income"],
     }
     return [text(values.get(name)) for name in COLUMNS]
 
@@ -608,9 +616,10 @@ def test_a_customer_export_lists_the_groups_in_order_and_a_total_equal_to_the_js
     assert response.content.count(b"\n") == response.content.count(b"\r\n") == 4
     table = read_csv(response.content)
     assert table[0] == COLUMNS
-    assert len(table[0]) == 41
-    # AIH-TASK-248 只在末尾追加：前 31 列与 AIH-TASK-223 逐字相同。
+    assert len(table[0]) == 43
+    # AIH-TASK-248 与 AIH-TASK-308 只在末尾追加：已有列的次序逐字不变。
     assert table[0][:31] == COLUMNS_223
+    assert table[0][:41] == [*COLUMNS_223, *PROVIDER_COST_COLUMNS]
     groups, total = table[1:-1], table[-1]
     assert [row[0] for row in table[1:]] == ["GROUP", "GROUP", "TOTAL"]
     # 顺序同接口一：事件数倒序。
@@ -631,6 +640,16 @@ def test_a_customer_export_lists_the_groups_in_order_and_a_total_equal_to_the_js
     profit = Decimal(summary["prepaid_gross_margin"]) - Decimal("1.5")
     assert summary["gross_profit"] == f"{profit:.8f}"
     assert all(by_name(row)["gateway_fee"] == "" for row in groups)
+    # 没有订阅：抵扣额与订阅费收入为 0；订阅费收入只在 TOTAL 行。
+    assert (
+        summary["prepaid_allowance_covered_amount"],
+        summary["subscription_fee_income"],
+    ) == ("0.00000000", "0.00000000")
+    for row in groups:
+        assert (
+            by_name(row)["prepaid_allowance_covered_amount"],
+            by_name(row)["subscription_fee_income"],
+        ) == ("0.00000000", "")
 
 
 # --- 导出不可归属与空集 ----------------------------------------------------------------
@@ -646,8 +665,12 @@ def test_a_model_filter_leaves_the_fee_columns_of_the_total_empty(app) -> None:
     total = by_name(rows[-1])
     assert [total[name] for name in FEE_COLUMNS] == [""] * 7
     assert [COLUMNS.index(name) + 1 for name in FEE_COLUMNS] == [21, 22, 23, 24, 25, 26, 29]
-    # 第 37 列同一规则：`payments` 为 null 时空。
+    # 第 37、43 列同一规则：`payments` 为 null 时空；第 42 列抵扣额照常。
     assert total["gross_profit_on_provider_cost"] == ""
+    assert (total["subscription_fee_income"], total["prepaid_allowance_covered_amount"]) == (
+        "",
+        "0.00000000",
+    )
     assert (total["event_count"], total["prepaid_gross_margin"]) == ("2", "-0.25000000")
     assert (total["cost_basis"], total["usage_period_basis"]) == ("estimated", "occurred_at")
 
@@ -704,6 +727,8 @@ def test_an_empty_period_is_the_header_and_a_total_row_that_still_reports_fees(a
         "internal_provider_cost_basis": "estimated",
         "gross_profit_on_provider_cost": "0.00000000",
         "provider_cost_allocation": "pro_rata_estimated_cost",
+        "prepaid_allowance_covered_amount": "0.00000000",
+        "subscription_fee_income": "0.00000000",
     }
 
 
@@ -744,6 +769,7 @@ def test_the_period_text_is_whole_seconds_or_exactly_six_places() -> None:
         provider_cost_basis="estimated",
         gross_margin_on_provider_cost="0.00000000",
         gross_margin_on_provider_cost_rate=None,
+        allowance_covered_amount="0.00000000",
     )
     internal = UsageAnalyticsInternalMeteredOnly(
         event_count=0,
@@ -778,6 +804,7 @@ def test_the_period_text_is_whole_seconds_or_exactly_six_places() -> None:
                 gateway_fee="0.00000000",
                 gateway_fee_unknown_count=0,
             ),
+            subscription_fee_income="0.00000000",
             gross_profit="0.00000000",
             gross_profit_rate=None,
             gross_profit_on_provider_cost="0.00000000",
@@ -793,12 +820,15 @@ def test_the_period_text_is_whole_seconds_or_exactly_six_places() -> None:
     assert tuple(USAGE_ANALYTICS_EXPORT_COLUMNS) == tuple(COLUMNS)
     assert set(USAGE_ANALYTICS_EXPORT_TEXT_COLUMNS) == TEXT_COLUMNS
     for cells in (group, total):
-        assert len(cells) == 41
+        assert len(cells) == 43
         assert all(cell is None or type(cell) is str for cell in cells)
-        # 第 30–31 列（追加的 10 列在其后）。
+        # 第 30–31 列（追加的 12 列在其后）。
         assert cells[29:31] == ["2026-10-01T00:00:00.000001Z", "2026-11-01T00:00:00Z"]
     assert group[COLUMNS.index("fee_period_basis")] is None
     assert total[COLUMNS.index("fee_period_basis")] == "paid_at"
+    # 第 42 列两种行都有值；第 43 列只在 TOTAL 行。
+    assert group[41:] == ["0.00000000", None]
+    assert total[41:] == ["0.00000000", "0.00000000"]
 
 
 # --- 导出上限 ---------------------------------------------------------------------------
@@ -1090,7 +1120,7 @@ def test_the_appended_columns_of_an_allocated_month_in_csv_and_xlsx(cost_app, co
     assert as_xlsx.status_code == 200, as_xlsx.text
     table = read_csv(as_csv.content)
     assert table[0] == COLUMNS
-    assert len(table[0]) == 41
+    assert len(table[0]) == 43
     assert table[0][:31] == COLUMNS_223
     groups, total = table[1:-1], table[-1]
     start, end = DECEMBER["occurred_from"], DECEMBER["occurred_to"]
@@ -1129,12 +1159,12 @@ def test_the_appended_columns_of_an_allocated_month_in_csv_and_xlsx(cost_app, co
         "",
     ]
 
-    # xlsx 用同一个列常量：表头同为 41 列，逐格与 CSV 相同。
+    # xlsx 用同一个列常量：表头同为 43 列，逐格与 CSV 相同。
     values = read_values(as_xlsx.content, len(COLUMNS))
     assert values[0] == tuple(COLUMNS)
     assert len(values) == len(table)
     for xlsx_row, csv_row in zip(values, table, strict=True):
-        assert len(xlsx_row) == len(csv_row) == 41
+        assert len(xlsx_row) == len(csv_row) == 43
         for xlsx_value, csv_field in zip(xlsx_row, csv_row, strict=True):
             assert_matches_csv(xlsx_value, csv_field)
 
@@ -1183,6 +1213,7 @@ def test_the_two_month_columns_get_the_formula_guard() -> None:
         provider_cost_basis="estimated",
         gross_margin_on_provider_cost=zero,
         gross_margin_on_provider_cost_rate=None,
+        allowance_covered_amount=zero,
     )
     internal = UsageAnalyticsInternalMeteredOnly(
         event_count=0,
@@ -1215,6 +1246,7 @@ def test_the_two_month_columns_get_the_formula_guard() -> None:
         prepaid=prepaid,
         internal_metered_only=internal,
         payments=None,
+        subscription_fee_income=None,
         gross_profit=None,
         gross_profit_rate=None,
         gross_profit_on_provider_cost=None,
@@ -1240,3 +1272,112 @@ def test_the_two_month_columns_get_the_formula_guard() -> None:
         "'@evil:2027-02",
         "-5.00000000",
     ]
+
+
+# --- AIH-TASK-308：额度抵扣额与订阅费收入（设计闸门 #952 v9 §2.6「毛利报表」） ---
+#
+# 世界是 tests/backend/rebill_world.py（默认数量下每个事件完整价格 4.5、估算成本 2.25）；月费行经
+# `post_transaction` 直接写。SQLite 与真 MySQL 各跑一遍（MySQL 没设 `BILLING_TEST_DATABASE_URL`
+# 时 skip，**skipped 不是 passed**，CI 设了它）。时间一律注入。
+
+# 马来西亚 2026-11-01 00:00 到 2026-12-01 00:00。
+SUBSCRIPTION_WINDOW = {
+    "occurred_from": "2026-10-31T16:00:00Z",
+    "occurred_to": "2026-11-30T16:00:00Z",
+}
+
+
+@pytest.fixture(params=["sqlite", "mysql"])
+def subscription_db(request, monkeypatch):
+    yield from api_factory(request.param, monkeypatch)
+
+
+def post_subscription_fee(
+    world: RebillWorld, customer: str, amount: str, created_at: dt.datetime
+) -> None:
+    """One `SUBSCRIPTION_FEE` row (amount < 0) of the customer, booked at `created_at`."""
+    with world.factory() as session:
+        post_transaction(
+            session,
+            tenant_id=world.customers[customer].tenant_id,
+            transaction_type=TransactionType.SUBSCRIPTION_FEE,
+            amount=Decimal(amount),
+            reference_type=ReferenceType.SUBSCRIPTION_PERIOD,
+            reference_id=zero_uuid(world.number()),
+            now=created_at,
+        )
+        session.commit()
+
+
+@pytest.mark.parametrize("group_by", ["customer", "project", "month"])
+def test_both_exports_carry_the_allowance_and_the_fee_income_of_the_json(
+    tmp_path, subscription_db, group_by
+) -> None:
+    """第 42 列两种行都取 `prepaid.allowance_covered_amount`；第 43 列只在 TOTAL 行；CSV、xlsx 与
+    JSON 逐字相同。按项目筛选时第 43 列与手续费列同为空。"""
+    world = build_world(subscription_db)
+    api = rebill_api(tmp_path, world)
+    world.add_event(project=A1, occurred_at=dt.datetime(2026, 11, 10, 4), covered="1.5")
+    world.add_event(project=A2, occurred_at=dt.datetime(2026, 11, 12, 4))
+    world.add_event(project=B1, occurred_at=dt.datetime(2026, 11, 14, 4), covered="4.5")
+    world.add_event(project=I1, occurred_at=dt.datetime(2026, 11, 15, 4))
+    post_subscription_fee(world, A, "-30", dt.datetime(2026, 11, 5))
+    post_subscription_fee(world, B, "-12.5", dt.datetime(2026, 11, 6))
+    start, end = SUBSCRIPTION_WINDOW["occurred_from"], SUBSCRIPTION_WINDOW["occurred_to"]
+
+    for filters in ({}, {"project_id": world.projects[A1].public_id}):
+        params = {"group_by": group_by, **SUBSCRIPTION_WINDOW, **filters}
+        reply = api.client.get(PATH, params=params, headers=api.admin)
+        assert reply.status_code == 200, reply.text
+        data = reply.json()["data"]
+        as_csv = api.client.get(EXPORT, params=params, headers=api.admin)
+        as_xlsx = api.client.get(EXPORT, params={**params, "format": "xlsx"}, headers=api.admin)
+        assert as_csv.status_code == 200, as_csv.text
+        assert as_xlsx.status_code == 200, as_xlsx.text
+        table = read_csv(as_csv.content)
+        assert table[0] == COLUMNS
+        groups, total = table[1:-1], table[-1]
+        for row, item in zip(groups, data["items"], strict=True):
+            assert row == expected_group(item, group_by, start, end)
+            assert (
+                by_name(row)["prepaid_allowance_covered_amount"]
+                == (item["prepaid"]["allowance_covered_amount"])
+            )
+            assert by_name(row)["subscription_fee_income"] == ""
+        assert total == expected_total(data["totals"], group_by, start, end)
+        summary = by_name(total)
+        if filters:
+            assert (
+                summary["prepaid_allowance_covered_amount"],
+                summary["subscription_fee_income"],
+                summary["gross_profit"],
+                summary["gross_profit_on_provider_cost"],
+            ) == ("1.50000000", "", "", ""), group_by
+        else:
+            assert sum(
+                (Decimal(by_name(row)["prepaid_allowance_covered_amount"]) for row in groups),
+                Decimal(0),
+            ) == Decimal("6"), group_by
+            # 7.5 + 42.5 − 6.75 − 0，分母 50。
+            assert (
+                summary["prepaid_allowance_covered_amount"],
+                summary["subscription_fee_income"],
+                summary["prepaid_gross_margin"],
+                summary["gross_profit"],
+                summary["gross_profit_rate"],
+                summary["gross_profit_on_provider_cost"],
+            ) == (
+                "6.00000000",
+                "42.50000000",
+                "0.75000000",
+                "43.25000000",
+                "0.865",
+                "43.25000000",
+            ), group_by
+
+        values = read_values(as_xlsx.content, len(COLUMNS))
+        assert values[0] == tuple(COLUMNS)
+        assert len(values) == len(table)
+        for xlsx_row, csv_row in zip(values, table, strict=True):
+            for xlsx_value, csv_field in zip(xlsx_row, csv_row, strict=True):
+                assert_matches_csv(xlsx_value, csv_field)
