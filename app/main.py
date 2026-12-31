@@ -61,6 +61,7 @@ from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.nonce import NonceStore
 from app.core.ratelimit import TokenBucket
+from app.core.shutdown import wait_until_sent
 from app.services.integration_auth import SecretCache
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 finally:
                     runtime.executor.shutdown()
                     runtime.engine.dispose()
+            # 放在最后：上面的落库不等慢客户端，等到被强制停止也不丢别的东西。
+            await wait_until_sent()
 
     app = FastAPI(
         title="Acuven Central AI Billing Platform",

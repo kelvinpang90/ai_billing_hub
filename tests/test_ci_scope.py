@@ -29,6 +29,7 @@ class CodeChecksNeededTest(unittest.TestCase):
     def test_any_other_file_runs_the_checks(self) -> None:
         for other in (
             "app/main.py",
+            "app/core/shutdown.py",
             "frontend/src/main.tsx",
             "tests/backend/test_compose.py",
             ".github/workflows/ci.yml",
