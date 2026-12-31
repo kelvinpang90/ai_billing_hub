@@ -42,6 +42,7 @@ TASK_MODULES = [
     "app.tasks.payment_reconcile",
     "app.tasks.receipts",
     "app.tasks.retention",
+    "app.tasks.subscriptions",
 ]
 
 # Outbox 的周期恢复（spec §25、§98.1；Invariant 14）。
@@ -117,6 +118,14 @@ RECEIPT_SWEEP_EXPIRES_SECONDS = RECEIPT_SWEEP_SECONDS - 1
 # （INV-14）；三项开关全 `off`（缺省）时每一轮直接返回。
 RETENTION_PURGE_SCHEDULE = crontab(minute=17, hour=20)
 RETENTION_PURGE_EXPIRES_SECONDS = 3600
+
+# 订阅扫描（设计闸门 #952 v9 §2.4、§4，AIH-TASK-316）：每 60 秒一次，到期的续期、转欠费、
+# 结束，并公布额度的变化（用完后最多约 60 秒才公布「无额度」，§2.4 已接受）。⚠️ 续期只靠它：
+# 停了，提前 24 小时的续期窗口用完之后客户就断档（INV-1 由「公布值保持不变」兜住，但不会续期）。
+# `expires = 54`（周期的 0.9）：beat 停摆后再起来不一口气放出去；重叠运行安全（每份订阅
+# `SKIP LOCKED`，锁内重读）。
+SUBSCRIPTION_SWEEP_SECONDS = 60.0
+SUBSCRIPTION_SWEEP_EXPIRES_SECONDS = 54.0
 
 
 # Celery 给每个成功的任务打两行 INFO：前者 "Task … received"，后者 "Task … succeeded"。
@@ -255,6 +264,11 @@ def create_celery_app(settings: Settings) -> Celery:
                 "task": "app.tasks.retention.purge",
                 "schedule": RETENTION_PURGE_SCHEDULE,
                 "options": {"expires": RETENTION_PURGE_EXPIRES_SECONDS},
+            },
+            "subscription-sweep": {
+                "task": "app.tasks.subscriptions.sweep",
+                "schedule": SUBSCRIPTION_SWEEP_SECONDS,
+                "options": {"expires": SUBSCRIPTION_SWEEP_EXPIRES_SECONDS},
             },
         },
     )

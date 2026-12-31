@@ -15,7 +15,11 @@
 - app/services/subscriptions.py 的 `publish_allowance`（AIH-TASK-313）：每次公布值
   变化恰好一行，两个键有值，经 `bump_status_version` 的 `make_event` 写入；
 - 同一模块的 `cancel_subscription`（AIH-TASK-314）：管理员取消欠费的订阅，`SUBSCRIPTION_ENDED`。
-  欠费的订阅本来就没有额度，公布值不变、不推进版本，所以两个公布值键为 `None`（§2.6）。
+  欠费的订阅本来就没有额度，公布值不变、不推进版本，所以两个公布值键为 `None`（§2.6）；
+- app/services/subscription_sweep.py 的扫描（AIH-TASK-316）：`SUBSCRIPTION_PAYMENT_DUE`
+  （钱不够续期，同一期只一次），以及原来就没有额度时转欠费、结束的
+  `SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`，两个公布值键为 `None`；
+  公布值有变化的那几种（含 `ALLOWANCE_EXHAUSTED`）经 `publish_allowance` 写。
 """
 
 from __future__ import annotations

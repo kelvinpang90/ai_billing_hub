@@ -192,6 +192,7 @@ def test_the_periodic_tasks_include_the_ai_usage_delivery_sweep(
         "payment-reconcile-due",
         "receipts-issue-missing",
         "retention-purge",
+        "subscription-sweep",
     }
     assert "usage-billing-sweep" not in celery_app.conf.beat_schedule
     entry = celery_app.conf.beat_schedule["outbox-recovery"]
@@ -351,6 +352,27 @@ def test_the_retention_task_is_registered(celery_app) -> None:
     assert "app.tasks.retention.purge" in celery_app.tasks
 
 
+def test_the_subscription_sweep_runs_every_60_seconds(celery_app) -> None:
+    """设计闸门 #952 v9 §2.4：每 60 秒一次，`expires = 54` 短于周期。
+
+    beat 停摆后再起来，攒下的触发不一口气放出去；重叠运行只有一次效果（每份订阅
+    `SKIP LOCKED`、锁内重读，见 test_subscription_sweep.py）。
+    """
+    entry = celery_app.conf.beat_schedule["subscription-sweep"]
+
+    assert entry["task"] == "app.tasks.subscriptions.sweep"
+    assert entry["schedule"] == 60
+    assert entry["options"] == {"expires": 54}
+    assert entry["options"]["expires"] < entry["schedule"]
+
+
+def test_the_subscription_sweep_task_is_registered(celery_app) -> None:
+    import app.tasks.subscriptions  # noqa: F401
+
+    assert "app.tasks.subscriptions" in celery_app.conf.include
+    assert "app.tasks.subscriptions.sweep" in celery_app.tasks
+
+
 def test_the_sweep_does_not_pile_up_while_beat_is_down(celery_app) -> None:
     """⚠️ beat 停了一小时再起来时，攒下的几十次触发**不该**一口气全放出去。
 
@@ -377,6 +399,7 @@ def test_task_modules_are_listed_explicitly(celery_app) -> None:
         "app.tasks.payment_reconcile",
         "app.tasks.receipts",
         "app.tasks.retention",
+        "app.tasks.subscriptions",
     ]
     assert celery_app.conf.include == TASK_MODULES
 

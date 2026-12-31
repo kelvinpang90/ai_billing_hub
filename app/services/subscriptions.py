@@ -10,10 +10,10 @@ AIH-TASK-314 是改条款、取消与撤回（见下）。
   `subscription_allowance_changes`（版本号是推进之后的值）与一条
   `SUBSCRIPTION_ALLOWANCE_CHANGED` 审计。
 - `charge_period`：收费与建账期，开通、续期与 `PAST_DUE` 恢复共用（续期与恢复
-  由 AIH-TASK-316 接上）。次序写死：插入账期 → 订阅行跟上这一期 → 公布
-  「有额度」→ 最后经 `post_transaction` 扣月费。**先公布、后扣费**：扣到 0 时
-  停机事件的版本一定大于「有额度」的版本（§4「并发与幂等」）。月费为 0 不写
-  账本行（账本不收 0 金额）。
+  由 app/services/subscription_sweep.py 调用，AIH-TASK-316）。次序写死：插入账期 →
+  订阅行跟上这一期 → 公布「有额度」→ 最后经 `post_transaction` 扣月费。
+  **先公布、后扣费**：扣到 0 时停机事件的版本一定大于「有额度」的版本
+  （§4「并发与幂等」）。月费为 0 不写账本行（账本不收 0 金额）。
 
 **开通**（`open_subscription`）：
 
@@ -654,7 +654,7 @@ def _resolve(session: Session, customer_id: str, project_id: str) -> tuple[int, 
     return int(tenant.id), int(project.id)
 
 
-def _read_committed(session: Session) -> None:
+def read_committed(session: Session) -> None:
     """`READ COMMITTED` for this transaction on MySQL (written as app/services/usage_rebill.py).
 
     ⚠️ 必须是本会话的第一句：`execution_options` 只在为本事务取连接时生效一次。只在 mysql
@@ -665,7 +665,7 @@ def _read_committed(session: Session) -> None:
         session.connection(execution_options={"isolation_level": "READ COMMITTED"})
 
 
-def _lock_project_shared(session: Session, tenant_id: int, project_id: int) -> Project:
+def lock_project_shared(session: Session, tenant_id: int, project_id: int) -> Project:
     """`SELECT … FOR SHARE` the project under this tenant only (INV-8); SQLite ignores it."""
     statement = (
         select(Project)
@@ -717,11 +717,11 @@ def _open_once(
 ) -> OpenedSubscription:
     with session_scope(session_factory) as session:
         # 第 1 步。
-        _read_committed(session)
+        read_committed(session)
         # 钱包 → 租户 → 项目（共享）。同一客户的开通、扫描与扣款由钱包锁串行。
         wallet = lock_wallet(session, tenant_id)
         tenant = lock_tenant(session, tenant_id)
-        project = _lock_project_shared(session, tenant_id, project_row_id)
+        project = lock_project_shared(session, tenant_id, project_row_id)
         # 锁之后取时间、截到整秒：created_at 不早于它看到的最新状态。
         now = clock().replace(microsecond=0)
 
@@ -844,7 +844,7 @@ def _change(
         session.rollback()
 
     with session_scope(session_factory) as session:
-        _read_committed(session)
+        read_committed(session)
         # 订阅 → 钱包 → 账期 → 租户 → 项目（共享），与扫描同一条次序。
         subscription = subscription_repository.lock_open_subscription(
             session, tenant_id, project_row_id
@@ -863,7 +863,7 @@ def _change(
         now = clock().replace(microsecond=0)
         subscription_repository.lock_unexpired_periods(session, subscription, now)
         tenant = lock_tenant(session, tenant_id)
-        project = _lock_project_shared(session, tenant_id, project_row_id)
+        project = lock_project_shared(session, tenant_id, project_row_id)
 
         apply(
             session,
@@ -1106,6 +1106,30 @@ def _end_past_due(
     session.flush()
 
 
+def record_status_audit(
+    session: Session,
+    *,
+    subscription_public_id: str,
+    before: dict[str, object],
+    after: dict[str, object],
+    now: dt.datetime,
+) -> None:
+    """`SUBSCRIPTION_STATUS_CHANGED` with no actor and no reason (§2.5: written by the scan)."""
+    record_audit(
+        session,
+        action=AuditAction.SUBSCRIPTION_STATUS_CHANGED,
+        context=SYSTEM_CONTEXT,
+        now=now,
+        actor=None,
+        actor_role=SYSTEM_ACTOR_ROLE,
+        entity_type=ENTITY_SUBSCRIPTION,
+        entity_id=subscription_public_id,
+        before_state=before,
+        after_state=after,
+        reason=None,
+    )
+
+
 def _iso(moment: dt.datetime) -> str:
     """A naive UTC moment to the second, as the audit states write it."""
     return moment.replace(microsecond=0).isoformat()
@@ -1128,8 +1152,11 @@ __all__ = [
     "change_terms",
     "charge_period",
     "check_chargeable",
+    "lock_project_shared",
     "open_subscription",
     "publish_allowance",
+    "read_committed",
+    "record_status_audit",
     "request_fingerprint",
     "subscription_view",
     "withdraw_cancel",
