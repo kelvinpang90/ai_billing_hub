@@ -19837,7 +19837,7 @@ tasks:
     title: 部署测试：部署在任何一步被切断，再部署一次都能恢复
     purpose: >-
       按 docs/design/ZERO-DOWNTIME-DEPLOY.md（设计闸门 #916 已批准 v11），§8 任务拆分第 5 项：中途断开。由会话实现，不交给 Worker。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-344
     acceptance_criteria:
