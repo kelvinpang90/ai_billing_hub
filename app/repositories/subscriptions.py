@@ -12,6 +12,11 @@
 **用量扣额度**（设计闸门 #952 v9 §2.3，AIH-TASK-312）：`lock_usable_periods` 是唯一的例外，按
 `ends_at` 升序 `FOR UPDATE` 读该项目可动用的账期。⚠️ 调用方必须已持有该租户的钱包锁（次序：钱包 →
 账期 → 租户）；它不读、不锁 `project_subscriptions`。
+
+**开通的普通读**（设计闸门 #952 v9 §4「开通的步骤」第 2 步，AIH-TASK-313）：
+`get_by_idempotency_key` 与 `get_open_subscription` 都不加锁。⚠️ 调用方必须已在
+`READ COMMITTED` 下持有该租户的钱包锁与租户锁：同一客户的开通由钱包锁串行，锁后的
+普通读看得到之前已提交的订阅；加锁读会对不存在的键取间隙锁。
 """
 
 from __future__ import annotations
@@ -62,6 +67,33 @@ def allowance_by_project(session: Session, tenant_id: int) -> dict[int, bool]:
     return {int(project_id): bool(available) for project_id, available in rows}
 
 
+def get_by_idempotency_key(session: Session, idempotency_key: str) -> ProjectSubscription | None:
+    """The subscription opened under this key, whatever its tenant or status. A plain read.
+
+    键全局唯一（`uq_project_subscriptions_idempotency_key`），所以至多一行；
+    别的客户用过同一个键也查得到，由调用方按内容指纹判成冲突。
+    """
+    # ⚠️ `populate_existing=True`：会话里已有的对象也要换成库里刚读到的值。
+    statement = (
+        select(ProjectSubscription)
+        .where(ProjectSubscription.idempotency_key == idempotency_key)
+        .execution_options(populate_existing=True)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
+def get_open_subscription(
+    session: Session, tenant_id: int, project_id: int
+) -> ProjectSubscription | None:
+    """The project's subscription that is not `ENDED`, if any. A plain read."""
+    statement = (
+        select(ProjectSubscription)
+        .where(open_subscription_of(tenant_id, project_id))
+        .execution_options(populate_existing=True)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
 def lock_usable_periods(
     session: Session, *, tenant_id: int, project_id: int, occurred_at: dt.datetime
 ) -> list[SubscriptionPeriod]:
@@ -89,6 +121,8 @@ def lock_usable_periods(
 __all__ = [
     "allowance_available",
     "allowance_by_project",
+    "get_by_idempotency_key",
+    "get_open_subscription",
     "lock_usable_periods",
     "open_subscription_of",
 ]

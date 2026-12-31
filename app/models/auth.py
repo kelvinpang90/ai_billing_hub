@@ -369,6 +369,16 @@ class AuditAction(enum.StrEnum):
     # 与 `users.role` 的修改同一事务；操作者为空（CLI）；`entity_type = users`。`before` / `after`
     # 恰好一个键 `role`，不含邮箱。不在 spec §66 的清单里，按 `PROJECT_CREATE` 的先例补上。
     USER_ROLE_CHANGED = "USER_ROLE_CHANGED"
+    # AIH-TASK-313（设计闸门 #952 v9 §2.5「审计动作」）：写入方都是
+    # app/services/subscriptions.py；`entity_type = subscription`、`entity_id` 是订阅的
+    # public_id，一个动作一行。`SUBSCRIPTION_OPENED` 与订阅行、第 1 期、月费同一事务，
+    # 操作者为管理员，`before` 为空，`after` 为项目、状态与两个条款。
+    # `SUBSCRIPTION_ALLOWANCE_CHANGED` 与公布值、`status_version`、变化历史与
+    # `tenant.subscription_changed` 同一事务，只在公布值真的变化时写，前后状态只有
+    # `allowance_available`；扫描写的行没有操作者、原因为空。
+    # 其余四个订阅动作由各自的任务加。
+    SUBSCRIPTION_OPENED = "SUBSCRIPTION_OPENED"
+    SUBSCRIPTION_ALLOWANCE_CHANGED = "SUBSCRIPTION_ALLOWANCE_CHANGED"
 
 
 class AuditLog(Base):
