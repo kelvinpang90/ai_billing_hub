@@ -7,7 +7,13 @@
   那个确实停在钱包锁上，一次放开跑；
 - **开通与停用项目并发**，两种先后各跑一次：没有死锁；先停用则开通 409
   `SUBSCRIPTION_NOT_ELIGIBLE`、什么都不写；先开通则订阅保留、有额度，但 AI
-  被项目停用拦住。
+  被项目停用拦住；
+- **开通与内部计量并发**（AIH-TASK-315），两种先后各跑一次，再各同时起跑一次：月费为 0 的
+  开通与开通内部计量，只有一个成功、另一个 409；没有死锁；不会出现内部计量客户名下有订阅。
+  先开通：内部计量已查到客户（事务 0）、正等开通持有的钱包锁时，开通提交 —— 这正是
+  **内部计量的旧快照**一行：锁后的普通读看得到刚提交的订阅，409 `INTERNAL_METERING_NOT_ELIGIBLE`、
+  不写库。先内部计量：内部计量停在锁后查订阅之后，开通等钱包锁，拿到后读到已不是 `PREPAID`，
+  409 `SUBSCRIPTION_NOT_ELIGIBLE`。客户没有集成凭据、钱包从未动过，只差订阅这一条。
 
 ⚠️ 只能对着真 MySQL 跑：SQLite 没有行锁，也没有隔离级别可设。需要
 `BILLING_TEST_DATABASE_URL`，CI 设了；本地没设时整个文件 skip ——
@@ -35,13 +41,17 @@ from decimal import Decimal
 from typing import Any, Final
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import OperationalError
 from subscription_world import FEE, OPEN_CONTEXT, AllowanceWorld
 from test_usage_billing import T0
 
+from app.models.auth import AuditAction, AuditLog
+from app.models.integration import IntegrationCredential
 from app.models.subscriptions import SubscriptionStatus
 from app.models.tenancy import (
     AccountStatus,
+    BillingMode,
     EffectiveStatus,
     IntegrationStatus,
     Project,
@@ -49,8 +59,11 @@ from app.models.tenancy import (
     Tenant,
     compose_effective_status,
 )
+from app.models.wallet import Wallet
 from app.repositories import subscriptions as subscription_repository
+from app.schemas.customers import CustomerDetail
 from app.services import project_integration
+from app.services.internal_billing import InternalMeteringNotEligible, enable_internal_metering
 from app.services.project_integration import change_integration_status
 from app.services.subscriptions import OpenedSubscription, SubscriptionNotEligible
 
@@ -66,6 +79,7 @@ POLL_SECONDS: Final = 0.05
 GATE_SECONDS: Final = 30.0
 JOIN_SECONDS: Final = 60.0
 DISABLE_REASON: Final = "Fictional project disabled during an opening"
+INTERNAL_REASON: Final = "Fictional internal metering during an opening"
 
 
 class Gate:
@@ -350,3 +364,197 @@ def test_opening_and_disabling_running_freely_never_deadlock(allowance_mysql_wor
     assert len(subscriptions) == (1 if isinstance(opened, OpenedSubscription) else 0)
     assert _project_effective(world, tenant)[0] is EffectiveStatus.BLOCK_AI
     assert world.verify(tenant) == []
+
+
+# --- 开通与内部计量并发 -----------------------------------------------------------------
+
+
+def _uncredentialed(world: AllowanceWorld):
+    """A new customer whose only bar to internal metering could be a subscription.
+
+    世界建项目时顺带发一把集成凭据（内部计量因此不可开通）：这里删掉它。
+    钱包未动过（版本 0、余额 0），没有用量。
+    """
+    tenant = world.tenant()
+    with world.factory() as session:
+        session.execute(
+            delete(IntegrationCredential).where(IntegrationCredential.tenant_id == tenant.id)
+        )
+        session.commit()
+    return tenant
+
+
+def _enable_internal(world: AllowanceWorld, tenant) -> object:
+    return enable_internal_metering(
+        world.factory,
+        actor=world.admin,
+        customer_id=tenant.public_id,
+        reason=INTERNAL_REASON,
+        context=OPEN_CONTEXT,
+        now=T0,
+    )
+
+
+def _open_free(world: AllowanceWorld, tenant) -> object:
+    return world.open(tenant, fee="0")
+
+
+def _internal_audits(world: AllowanceWorld, tenant) -> int:
+    statement = (
+        select(func.count())
+        .select_from(AuditLog)
+        .where(
+            AuditLog.action == AuditAction.INTERNAL_BILLING_MODE_SET,
+            AuditLog.entity_id == tenant.public_id,
+        )
+    )
+    with world.factory() as session:
+        return int(session.execute(statement).scalar_one())
+
+
+def _wallet(world: AllowanceWorld, tenant) -> tuple[Decimal, int]:
+    with world.factory() as session:
+        wallet = session.execute(select(Wallet).where(Wallet.tenant_id == tenant.id)).scalar_one()
+        return wallet.balance, wallet.version
+
+
+def _assert_one_winner(world: AllowanceWorld, tenant, outcomes: dict[str, object]) -> str:
+    """Exactly one side succeeded, the other is its 409; no deadlock; never both at once."""
+    for name, outcome in outcomes.items():
+        assert not isinstance(outcome, OperationalError), (name, outcome)
+    opened, internal = outcomes["open"], outcomes["internal"]
+    assert isinstance(opened, OpenedSubscription | SubscriptionNotEligible), opened
+    assert isinstance(internal, CustomerDetail | InternalMeteringNotEligible), internal
+    winners = [
+        name
+        for name, outcome in (("open", opened), ("internal", internal))
+        if not isinstance(outcome, BaseException)
+    ]
+    assert len(winners) == 1, outcomes
+    for loser in (opened, internal):
+        if isinstance(loser, BaseException):
+            assert loser.http_status == 409  # type: ignore[attr-defined]
+    row = world.tenant_row(tenant)
+    subscriptions = world.subscriptions_of(tenant)
+    # 不会出现内部计量客户名下有订阅。
+    assert not (row.billing_mode is BillingMode.INTERNAL_METERED_ONLY and subscriptions)
+    if winners == ["open"]:
+        assert row.billing_mode is BillingMode.PREPAID
+        assert len(subscriptions) == 1
+        assert _internal_audits(world, tenant) == 0
+    else:
+        assert row.billing_mode is BillingMode.INTERNAL_METERED_ONLY
+        assert subscriptions == []
+        assert _internal_audits(world, tenant) == 1
+    # 月费为 0：不写账本，钱包始终未动。
+    assert world.fee_rows(tenant) == []
+    assert _wallet(world, tenant) == (Decimal(0), 0)
+    return winners[0]
+
+
+def test_an_opening_committed_while_internal_metering_waits_makes_it_409(
+    allowance_mysql_world, monkeypatch
+) -> None:
+    """§7「内部计量的旧快照」与「开通与内部计量并发」先开通：内部计量已查到客户、正等钱包锁时，
+    开通提交；内部计量锁后的普通读看得到这份订阅 → 409，不写库。"""
+    world = allowance_mysql_world
+    tenant = _uncredentialed(world)
+    gate = Gate()
+    monkeypatch.setattr(
+        subscription_repository,
+        "get_by_idempotency_key",
+        gate.wrap(subscription_repository.get_by_idempotency_key),
+    )
+    outcomes: dict[str, object] = {}
+    opener = _run(outcomes, "open", lambda: _open_free(world, tenant))
+    internal = _run(outcomes, "internal", lambda: _enable_internal(world, tenant))
+
+    opener.start()
+    try:
+        gate.wait_reached()
+        before = world.tenant_row(tenant)
+        internal.start()
+        # 内部计量的事务 0 已取到客户 id，主事务等在开通持有的钱包锁上。
+        _wait_until_waiting_on(world, "wallets")
+    finally:
+        gate.released.set()
+        _join(opener, internal)
+
+    assert isinstance(outcomes["open"], OpenedSubscription), outcomes["open"]
+    refused = outcomes["internal"]
+    assert isinstance(refused, InternalMeteringNotEligible), refused
+    assert (refused.code, refused.http_status) == ("INTERNAL_METERING_NOT_ELIGIBLE", 409)
+    assert _assert_one_winner(world, tenant, outcomes) == "open"
+    after = world.tenant_row(tenant)
+    # 内部计量什么都没写：版本只因开通公布额度 +1，没有计费模式的出站事件。
+    assert after.status_version == before.status_version + 1
+    assert world.outbox(tenant, "tenant.billing_mode_changed") == []
+    [subscription] = world.subscriptions_of(tenant)
+    assert subscription.monthly_fee == Decimal(0)
+    assert subscription.status is SubscriptionStatus.ACTIVE
+    assert world.verify(tenant) == []
+
+
+def test_internal_metering_committed_first_makes_the_opening_409(
+    allowance_mysql_world, monkeypatch
+) -> None:
+    """§7「开通与内部计量并发」先内部计量：内部计量停在锁后查订阅之后（钱包、租户锁都在手里），
+    开通等钱包锁；内部计量提交后，开通锁内读到 `INTERNAL_METERED_ONLY` → 409，什么都不写。"""
+    world = allowance_mysql_world
+    tenant = _uncredentialed(world)
+    gate = Gate()
+    monkeypatch.setattr(
+        subscription_repository,
+        "tenant_has_subscription",
+        gate.wrap(subscription_repository.tenant_has_subscription, after=True),
+    )
+    outcomes: dict[str, object] = {}
+    internal = _run(outcomes, "internal", lambda: _enable_internal(world, tenant))
+    opener = _run(outcomes, "open", lambda: _open_free(world, tenant))
+
+    internal.start()
+    try:
+        gate.wait_reached()
+        opener.start()
+        _wait_until_waiting_on(world, "wallets")
+    finally:
+        gate.released.set()
+        _join(internal, opener)
+
+    assert isinstance(outcomes["internal"], CustomerDetail), outcomes["internal"]
+    refused = outcomes["open"]
+    assert isinstance(refused, SubscriptionNotEligible), refused
+    assert _assert_one_winner(world, tenant, outcomes) == "internal"
+    footprint = world.footprint(tenant)
+    assert (footprint["subscriptions"], footprint["periods"], footprint["changes"]) == (0, 0, 0)
+    assert footprint["audits"] == 0
+
+
+@pytest.mark.parametrize("first", ["open", "internal"])
+def test_opening_and_internal_metering_running_freely_have_one_winner(
+    allowance_mysql_world, first
+) -> None:
+    """不停在任何地方、同时出发：无论谁先，恰好一个成功、另一个 409，没有死锁或锁等待超时。"""
+    world = allowance_mysql_world
+    tenant = _uncredentialed(world)
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, object] = {}
+
+    def after_barrier(action: Callable[[], object]) -> Callable[[], object]:
+        def run() -> object:
+            barrier.wait(GATE_SECONDS)
+            return action()
+
+        return run
+
+    actions = {
+        "open": after_barrier(lambda: _open_free(world, tenant)),
+        "internal": after_barrier(lambda: _enable_internal(world, tenant)),
+    }
+    order = [first, *(name for name in actions if name != first)]
+    threads = [_run(outcomes, name, actions[name]) for name in order]
+    for thread in threads:
+        thread.start()
+    _join(*threads)
+
+    _assert_one_winner(world, tenant, outcomes)

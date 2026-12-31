@@ -5,8 +5,9 @@ Design gate #707 v4 §2「接口」, the §7 rows of AIH-TASK-213.
 
 - **鉴权**：两个接口匿名 401、CUSTOMER 403，且不写库（全部管理端路由的枚举用例在
   test_admin_customers_api.py，这里对关户再显式测一次，客户是能被关掉的 `DISABLED`、余额 0）；
-- **`closure-check`**：字段恰好是设计列出的八个；`blockers` 顺序同 POST 的判定顺序；
-  `CLOSED` 时为空；网关事件扫描到上限时的截断标志；只读、不写审计；404；没有钱包 500；
+- **`closure-check`**：字段恰好是设计列出的九个（设计闸门 #952 v9 §2.6 加
+  `open_subscriptions`）；`blockers` 顺序同 POST 的判定顺序；`CLOSED` 时为空；
+  网关事件扫描到上限时的截断标志；只读、不写审计；404；没有钱包 500；
 - **`close`**：200（状态、版本、`status_changed_at`、审计带去空白的原因、一条出站事件）、
   已关户 200 不写、各 409（各自什么都不写）、404、
   422（缺原因、空白、256 码点、多余字段 `account_status`，且 422 先于 404）、没有钱包 500；
@@ -44,8 +45,10 @@ from test_account_closure_service import (
     add_ai_usage,
     add_gateway_event,
     add_payment,
+    add_subscription,
     add_usage,
     disabled,
+    end_subscriptions,
     set_balance,
     snapshot,
     status_audits,
@@ -63,6 +66,7 @@ from app.main import create_app
 from app.models.auth import AuditLog, User, UserRole, UserStatus
 from app.models.base import Base
 from app.models.payments import PaymentEventProcessingStatus, PaymentStatus
+from app.models.subscriptions import SubscriptionStatus
 from app.models.tenancy import AccountStatus
 from app.models.usage import UsageEventStatus
 from app.models.wallet import Wallet
@@ -81,6 +85,8 @@ CHECK_FIELDS = {
     "unresolved_payments",
     "unresolved_payment_events",
     "payment_events_truncated",
+    # 设计闸门 #952 v9 §2.6（AIH-TASK-315）。
+    "open_subscriptions",
     "blockers",
 }
 DETAIL_FIELDS = {
@@ -105,6 +111,7 @@ USAGE_PENDING = "ACCOUNT_CLOSURE_USAGE_PENDING"
 AI_USAGE_PENDING = "ACCOUNT_CLOSURE_AI_USAGE_PENDING"
 PAYMENTS_PENDING = "ACCOUNT_CLOSURE_PAYMENTS_PENDING"
 PAYMENT_EVENTS_PENDING = "ACCOUNT_CLOSURE_PAYMENT_EVENTS_PENDING"
+SUBSCRIPTION_OPEN = "ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN"
 
 # 全零占位值（secret-scan）：一个不存在的客户。
 ZERO_UUID = "00000000-0000-4000-8000-000000000000"
@@ -297,12 +304,13 @@ def test_the_check_has_exactly_the_listed_fields(client, admin, world) -> None:
         "unresolved_payments": 0,
         "unresolved_payment_events": 0,
         "payment_events_truncated": False,
+        "open_subscriptions": 0,
         "blockers": [],
     }
 
 
 def test_the_blockers_follow_the_order_of_the_close(client, admin, world) -> None:
-    """Every condition unmet at once: all six codes, in the order POST checks them."""
+    """Every condition unmet at once: all seven codes, in the order POST checks them."""
     tenant = world.tenant()
     set_balance(world, tenant, Decimal("12.50000000"))
     add_usage(world, tenant, UsageEventStatus.RECEIVED)
@@ -314,6 +322,7 @@ def test_the_blockers_follow_the_order_of_the_close(client, admin, world) -> Non
         PaymentEventProcessingStatus.RECEIVED,
         metadata={"client_reference_id": payment.public_id},
     )
+    add_subscription(world, tenant, SubscriptionStatus.ACTIVE)
     before = snapshot(world, tenant)
     audits = audit_count(world)
 
@@ -327,6 +336,7 @@ def test_the_blockers_follow_the_order_of_the_close(client, admin, world) -> Non
         "unresolved_payments": 1,
         "unresolved_payment_events": 1,
         "payment_events_truncated": False,
+        "open_subscriptions": 1,
         "blockers": [
             TRANSITION_INVALID,
             BALANCE_NOT_ZERO,
@@ -334,6 +344,7 @@ def test_the_blockers_follow_the_order_of_the_close(client, admin, world) -> Non
             AI_USAGE_PENDING,
             PAYMENTS_PENDING,
             PAYMENT_EVENTS_PENDING,
+            SUBSCRIPTION_OPEN,
         ],
     }
     # 只读：不写库、不写审计。
@@ -491,6 +502,10 @@ def _payment_event(world: BillingWorld, tenant: Tenancy) -> None:
     add_gateway_event(world, PaymentEventProcessingStatus.PROCESSING, payment_id=payment.id)
 
 
+def _subscription(status: SubscriptionStatus) -> Callable[[BillingWorld, Tenancy], None]:
+    return lambda world, tenant: add_subscription(world, tenant, status)
+
+
 @pytest.mark.parametrize(
     ("make", "code"),
     [
@@ -502,6 +517,8 @@ def _payment_event(world: BillingWorld, tenant: Tenancy) -> None:
         (_ai_usage, AI_USAGE_PENDING),
         (_payment, PAYMENTS_PENDING),
         (_payment_event, PAYMENT_EVENTS_PENDING),
+        (_subscription(SubscriptionStatus.ACTIVE), SUBSCRIPTION_OPEN),
+        (_subscription(SubscriptionStatus.PAST_DUE), SUBSCRIPTION_OPEN),
     ],
     ids=[
         "enabled",
@@ -512,6 +529,8 @@ def _payment_event(world: BillingWorld, tenant: Tenancy) -> None:
         "ai-usage",
         "payment",
         "payment-event",
+        "subscription-active",
+        "subscription-past-due",
     ],
 )
 def test_each_unmet_condition_is_409_and_writes_nothing(client, admin, world, make, code) -> None:
@@ -535,6 +554,22 @@ def test_only_the_first_unmet_condition_is_reported(client, admin, world) -> Non
     response = client.post(close_url(tenant.public_id), json={"reason": REASON}, headers=admin)
 
     assert (response.status_code, error_code(response)) == (409, BALANCE_NOT_ZERO)
+
+
+def test_an_ended_subscription_lets_the_account_close(client, admin, world) -> None:
+    """设计闸门 #952 v9 §7「关户前置条件」：订阅 ENDED 后关户成功。"""
+    tenant = disabled(world)
+    add_subscription(world, tenant, SubscriptionStatus.ACTIVE)
+    refused = client.post(close_url(tenant.public_id), json={"reason": REASON}, headers=admin)
+    assert (refused.status_code, error_code(refused)) == (409, SUBSCRIPTION_OPEN)
+    end_subscriptions(world, tenant)
+
+    data = checked(client, admin, tenant)
+    assert (data["open_subscriptions"], data["blockers"]) == (0, [])
+    response = client.post(close_url(tenant.public_id), json={"reason": REASON}, headers=admin)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["account_status"] == "CLOSED"
 
 
 def test_closing_an_unknown_customer_is_404(client, admin, world) -> None:

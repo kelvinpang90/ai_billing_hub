@@ -63,7 +63,12 @@ REASON = "Closure ticket CL-0002: refunded and settled"
 CLOSE_AT = dt.datetime(2026, 10, 6, 9, 0, 0)
 
 NOTHING = ClosureBlockers(
-    usage_events=0, ai_usage=0, payments=0, payment_events=0, payment_events_truncated=False
+    usage_events=0,
+    ai_usage=0,
+    payments=0,
+    payment_events=0,
+    payment_events_truncated=False,
+    open_subscriptions=0,
 )
 
 # 暂停点最多停这么久；到点还没人放行，被停住的那一方报错退出。

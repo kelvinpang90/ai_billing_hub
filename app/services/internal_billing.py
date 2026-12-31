@@ -2,6 +2,12 @@
 
 ⚠️ 计费模式的跃迁与 `status_version` +1、`status_changed_at`、`tenant.billing_mode_changed`
 outbox、审计同一事务（INV-13；设计闸门 #241 v6 §2「`status_version` 递增点收拢」）。
+
+⚠️ **两个事务**（设计闸门 #952 v9 §2.6「开通内部计量」，照 app/services/account_closure.py）：
+事务 0 只读、只按 `public_id` 取 `tenants.id`；主事务锁钱包（X）→ 锁租户（X）→ 判定 → 写。主事务
+在两把锁之前不做普通读，REPEATABLE READ 的快照因此晚于锁：订阅的开通在钱包锁内提交，锁后的普通读
+看得到刚提交的订阅。**有过任何状态的订阅**（月费为 0 的不留账本，钱包检查发现不了）→ 409
+`INTERNAL_METERING_NOT_ELIGIBLE`，与其余几条资格同一个错误码。
 """
 
 from __future__ import annotations
@@ -26,7 +32,8 @@ from app.models.tenancy import (
 )
 from app.models.usage import UsageEvent
 from app.models.wallet import Wallet
-from app.repositories.tenancy import bump_status_version, get_tenant_by_public_id
+from app.repositories import subscriptions as subscription_repository
+from app.repositories.tenancy import bump_status_version
 from app.schemas.customers import CustomerDetail, customer_detail
 from app.services.auth import RequestContext, record_audit, utc_now
 from app.services.customers import CustomerNotFound
@@ -41,7 +48,7 @@ AGGREGATE_TENANT: Final = "tenant"
 class InternalMeteringNotEligible(AppError):
     def __init__(self) -> None:
         super().__init__(
-            "Internal metering must be enabled before wallet or usage activity.",
+            "Internal metering must be enabled before wallet, usage or subscription activity.",
             code="INTERNAL_METERING_NOT_ELIGIBLE",
             http_status=409,
         )
@@ -60,15 +67,19 @@ def enable_internal_metering(
     if actor.role is not UserRole.ADMIN:
         raise PermissionError("admin required")
     moment = (now or utc_now()).replace(microsecond=0)
+    # 事务 0（只读、短）：只取内部 id。
     with session_scope(factory) as session:
-        found = get_tenant_by_public_id(session, customer_id)
-        if found is None:
-            raise CustomerNotFound
+        tenant_id = session.execute(
+            select(Tenant.id).where(Tenant.public_id == customer_id)
+        ).scalar_one_or_none()
+    if tenant_id is None:
+        raise CustomerNotFound
+    with session_scope(factory) as session:
         # Match post_transaction's lock order: wallet, then tenant. A concurrent
         # top-up cannot slip between our eligibility check and the mode change.
         wallet = session.execute(
             select(Wallet)
-            .where(Wallet.tenant_id == found.id)
+            .where(Wallet.tenant_id == tenant_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         ).scalar_one_or_none()
@@ -76,7 +87,7 @@ def enable_internal_metering(
             raise RuntimeError("WALLET_MISSING")
         tenant = session.execute(
             select(Tenant)
-            .where(Tenant.id == found.id)
+            .where(Tenant.id == tenant_id)
             .with_for_update()
             .execution_options(populate_existing=True)
         ).scalar_one()
@@ -98,11 +109,14 @@ def enable_internal_metering(
             .limit(1)
             .with_for_update()
         ).first()
+        # 主事务的第一次普通读：快照在两把锁都拿到之后建立（设计闸门 #952 v9 §2.6、§4）。
+        ever_subscribed = subscription_repository.tenant_has_subscription(session, tenant.id)
         if (
             existing_usage is not None
             or existing_credential is not None
             or wallet.version != 0
             or wallet.balance != 0
+            or ever_subscribed
         ):
             raise InternalMeteringNotEligible
         previous = tenant.billing_mode

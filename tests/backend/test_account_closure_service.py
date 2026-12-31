@@ -9,7 +9,10 @@
 - **前置条件逐条**：每条各自的 409、什么都不写；设计列出的终结状态都不挡；
 - **判定顺序**、**网关事件扫描上限**（上限注入为 3）、**已关户**、**跨租户**；
 - **事务中途失败**（SQLite 与真 MySQL）：审计写入时注入数据库错误；
-- **Redis/Celery 丢失**：不注入任何 Celery 依赖照常成功。
+- **Redis/Celery 丢失**：不注入任何 Celery 依赖照常成功；
+- **关户前置条件**（设计闸门 #952 v9 §7，AIH-TASK-315）：仍有 `ACTIVE`、`PAST_DUE` 订阅时 409
+  `ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN`、排在原有几类之后；`ENDED` 后关户成功。订阅行经
+  subscription_world.py 的 `subscribe` 直接写库，只在 SQLite 上跑。
 
 世界沿用 test_usage_billing.py 的 `World`（客户、钱包、项目、集成凭据与投递行都经服务建）；
 支付、网关事件与 AI 模块 outbox 行在这里直接写表造。前置条件各行只在 SQLite 上跑。
@@ -33,6 +36,7 @@ import pytest
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from subscription_world import AllowanceWorld, PeriodSpec
 from test_usage_billing import T0, ZERO_TOKENS, Tenancy, _mysql_factory, _sqlite_factory
 from test_usage_billing import World as BillingWorld
 
@@ -47,6 +51,7 @@ from app.models.payments import (
     PaymentGatewayEvent,
     PaymentStatus,
 )
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
 from app.models.tax_policy import TaxJurisdiction, TaxPolicyStatus, TaxPolicyType, TaxPolicyVersion
 from app.models.tenancy import AccountStatus, Tenant
 from app.models.usage import UsageEvent, UsageEventStatus
@@ -57,6 +62,7 @@ from app.services.account_closure import (
     AccountClosureBalanceNotZero,
     AccountClosurePaymentEventsPending,
     AccountClosurePaymentsPending,
+    AccountClosureSubscriptionOpen,
     AccountClosureUsagePending,
     ClosureBlockers,
     close_account,
@@ -87,9 +93,17 @@ AI_USAGE_PENDING = "ACCOUNT_CLOSURE_AI_USAGE_PENDING"
 PAYMENTS_PENDING = "ACCOUNT_CLOSURE_PAYMENTS_PENDING"
 PAYMENT_EVENTS_PENDING = "ACCOUNT_CLOSURE_PAYMENT_EVENTS_PENDING"
 
+SUBSCRIPTION_OPEN = "ACCOUNT_CLOSURE_SUBSCRIPTION_OPEN"
+
 NOTHING = ClosureBlockers(
-    usage_events=0, ai_usage=0, payments=0, payment_events=0, payment_events_truncated=False
+    usage_events=0,
+    ai_usage=0,
+    payments=0,
+    payment_events=0,
+    payment_events_truncated=False,
+    open_subscriptions=0,
 )
+PERIOD = PeriodSpec(T0, T0 + dt.timedelta(days=30), Decimal(10))
 
 # 设计 §7 列出的七种非终结用量状态（不由被测代码推导：新增的状态要在这里显式加上）。
 UNRESOLVED_USAGE = [
@@ -288,6 +302,29 @@ def add_payment(
         return PaymentRef(int(row.id), public_id, session_id, intent_id)
 
 
+def add_subscription(
+    world: BillingWorld, tenant: Tenancy, status: SubscriptionStatus, project: Tenancy | None = None
+) -> None:
+    """A subscription of `project` (default: the tenant's own), written directly with one period."""
+    AllowanceWorld(world).subscribe(project or tenant, PERIOD, status=status)
+
+
+def end_subscriptions(world: BillingWorld, tenant: Tenancy) -> None:
+    """End every subscription of the tenant, as the scan or a cancel leaves them."""
+    with world.factory() as session:
+        session.execute(
+            update(ProjectSubscription)
+            .where(ProjectSubscription.tenant_id == tenant.id)
+            .values(
+                status=SubscriptionStatus.ENDED,
+                allowance_available=False,
+                next_charge_at=None,
+                ended_at=CLOSE_AT - dt.timedelta(days=1),
+            )
+        )
+        session.commit()
+
+
 def set_payment_status(world: BillingWorld, payment: PaymentRef, status: PaymentStatus) -> None:
     with world.factory() as session:
         session.execute(update(Payment).where(Payment.id == payment.id).values(status=status))
@@ -324,6 +361,19 @@ def add_gateway_event(
         session.add(row)
         session.commit()
         return int(row.id)
+
+
+def set_gateway_event_status(
+    world: BillingWorld, event_id: int, status: PaymentEventProcessingStatus
+) -> None:
+    processed_at = CLOSE_AT - dt.timedelta(hours=1) if status in EVENT_FINAL else None
+    with world.factory() as session:
+        session.execute(
+            update(PaymentGatewayEvent)
+            .where(PaymentGatewayEvent.id == event_id)
+            .values(processing_status=status, processed_at=processed_at)
+        )
+        session.commit()
 
 
 # --- 读回 -----------------------------------------------------------------------
@@ -591,6 +641,13 @@ def _payment(status: PaymentStatus, age: dt.timedelta) -> Callable[[BillingWorld
     return make
 
 
+def _subscription(status: SubscriptionStatus) -> Callable[[BillingWorld, Tenancy], None]:
+    def make(world: BillingWorld, tenant: Tenancy) -> None:
+        add_subscription(world, tenant, status)
+
+    return make
+
+
 def _event(
     status: PaymentEventProcessingStatus, by: str, event_type: str = "checkout.session.completed"
 ) -> Callable[[BillingWorld, Tenancy], None]:
@@ -692,6 +749,16 @@ _BLOCKING: list[Any] = [
         PAYMENT_EVENTS_PENDING,
         id="dispute-event-by-payment-intent",
     ),
+    # 设计闸门 #952 v9 §7「关户前置条件」：账户已停用，仍有 ACTIVE、PAST_DUE 订阅。
+    *[
+        pytest.param(
+            _subscription(status),
+            AccountClosureSubscriptionOpen,
+            SUBSCRIPTION_OPEN,
+            id=f"subscription-{status}",
+        )
+        for status in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE)
+    ],
 ]
 
 
@@ -735,17 +802,28 @@ def test_each_category_counts_its_own_rows(world) -> None:
         PaymentEventProcessingStatus.RECEIVED,
         metadata={"client_reference_id": paid.public_id, "object_id": paid.session_id},
     )
+    # 订阅按租户数：两个项目各一份未结束的，再加一份已结束的（不算）。
+    second = world.project(tenant.public_id, "CRM")
+    add_subscription(world, tenant, SubscriptionStatus.ENDED)
+    add_subscription(world, tenant, SubscriptionStatus.ACTIVE)
+    add_subscription(world, tenant, SubscriptionStatus.PAST_DUE, project=second)
 
     found = blockers(world, tenant)
 
     assert found == ClosureBlockers(
-        usage_events=7, ai_usage=2, payments=1, payment_events=2, payment_events_truncated=False
+        usage_events=7,
+        ai_usage=2,
+        payments=1,
+        payment_events=2,
+        payment_events_truncated=False,
+        open_subscriptions=2,
     )
     assert found.codes() == (
         USAGE_PENDING,
         AI_USAGE_PENDING,
         PAYMENTS_PENDING,
         PAYMENT_EVENTS_PENDING,
+        SUBSCRIPTION_OPEN,
     )
 
 
@@ -823,18 +901,20 @@ def test_non_string_references_are_ignored(world) -> None:
 
 
 def test_only_the_first_unmet_condition_is_reported(world) -> None:
-    """设计 §2：CLOSED → 不是 DISABLED → 余额 → 用量 → AI outbox → 支付 → 网关事件。"""
+    """设计 §2：CLOSED → 不是 DISABLED → 余额 → 用量 → AI outbox → 支付 → 网关事件 →
+    未结束的订阅（设计闸门 #952 v9 §2.6：排在原有几类之后）。"""
     tenant = world.tenant()  # ENABLED
     set_balance(world, tenant, Decimal("5"))
     usage = add_usage(world, tenant, UsageEventStatus.RECEIVED)
     ai_row = add_ai_usage(world, tenant, AiUsageOutboxStatus.PENDING)
     pending = add_payment(world, tenant, PaymentStatus.PENDING)
     paid = add_payment(world, tenant, PaymentStatus.PAID)
-    add_gateway_event(
+    event_id = add_gateway_event(
         world,
         PaymentEventProcessingStatus.RECEIVED,
         metadata={"client_reference_id": paid.public_id},
     )
+    add_subscription(world, tenant, SubscriptionStatus.ACTIVE)
     assert check(world, tenant).codes == (
         TRANSITION_INVALID,
         BALANCE_NOT_ZERO,
@@ -842,6 +922,7 @@ def test_only_the_first_unmet_condition_is_reported(world) -> None:
         AI_USAGE_PENDING,
         PAYMENTS_PENDING,
         PAYMENT_EVENTS_PENDING,
+        SUBSCRIPTION_OPEN,
     )
 
     steps: list[tuple[Callable[[], None] | None, type[Exception]]] = [
@@ -863,6 +944,12 @@ def test_only_the_first_unmet_condition_is_reported(world) -> None:
             lambda: set_payment_status(world, pending, PaymentStatus.FAILED),
             AccountClosurePaymentEventsPending,
         ),
+        (
+            lambda: set_gateway_event_status(
+                world, event_id, PaymentEventProcessingStatus.PROCESSED
+            ),
+            AccountClosureSubscriptionOpen,
+        ),
     ]
     for fix, error in steps:
         if fix is not None:
@@ -871,6 +958,9 @@ def test_only_the_first_unmet_condition_is_reported(world) -> None:
         with pytest.raises(error):
             close(world, tenant)
         assert snapshot(world, tenant) == before
+    # 订阅结束之后才能关。
+    end_subscriptions(world, tenant)
+    assert close(world, tenant).account_status == "CLOSED"
 
 
 # --- 网关事件扫描上限 ---------------------------------------------------------------
@@ -1041,10 +1131,64 @@ def test_the_check_reads_everything_and_writes_nothing(world) -> None:
     assert view.account_status is AccountStatus.ENABLED
     assert view.balance == Decimal("0.00000001")
     assert view.blockers == ClosureBlockers(
-        usage_events=0, ai_usage=1, payments=0, payment_events=0, payment_events_truncated=False
+        usage_events=0,
+        ai_usage=1,
+        payments=0,
+        payment_events=0,
+        payment_events_truncated=False,
+        open_subscriptions=0,
     )
     assert view.codes == (TRANSITION_INVALID, BALANCE_NOT_ZERO, AI_USAGE_PENDING)
     assert snapshot(world, tenant) == before
+
+
+def test_the_check_counts_open_subscriptions(world) -> None:
+    tenant = disabled(world)
+    add_subscription(world, tenant, SubscriptionStatus.PAST_DUE)
+
+    view = check(world, tenant)
+
+    assert view.blockers.open_subscriptions == 1
+    assert view.codes == (SUBSCRIPTION_OPEN,)
+
+
+# --- 订阅（设计闸门 #952 v9 §2.6、§7「关户前置条件」） ------------------------------------
+
+
+@pytest.mark.parametrize("status", [SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE])
+def test_an_open_subscription_blocks_until_it_has_ended(world, status) -> None:
+    """账户已停用：仍有 ACTIVE / PAST_DUE 订阅时 409、什么都不写；ENDED 之后关户成功。"""
+    tenant = disabled(world)
+    add_subscription(world, tenant, status)
+    before = snapshot(world, tenant)
+
+    with pytest.raises(AccountClosureSubscriptionOpen) as raised:
+        close(world, tenant)
+
+    assert (raised.value.code, raised.value.http_status) == (SUBSCRIPTION_OPEN, 409)
+    assert snapshot(world, tenant) == before
+
+    end_subscriptions(world, tenant)
+    assert blockers(world, tenant) == NOTHING
+    assert close(world, tenant).account_status == "CLOSED"
+
+
+def test_an_ended_subscription_does_not_block(world) -> None:
+    tenant = disabled(world)
+    add_subscription(world, tenant, SubscriptionStatus.ENDED)
+
+    assert blockers(world, tenant) == NOTHING
+    assert close(world, tenant).account_status == "CLOSED"
+
+
+def test_another_tenants_open_subscription_does_not_count(world) -> None:
+    other = disabled(world, "b")
+    add_subscription(world, other, SubscriptionStatus.ACTIVE)
+    ours = disabled(world)
+
+    assert blockers(world, ours) == NOTHING
+    assert close(world, ours).account_status == "CLOSED"
+    assert check(world, other).codes == (SUBSCRIPTION_OPEN,)
 
 
 # --- 事务中途失败（SQLite 与 MySQL） ----------------------------------------------------
