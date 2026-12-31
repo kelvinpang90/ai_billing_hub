@@ -110,6 +110,7 @@ from app.core.xlsx_export import XLSX_MEDIA_TYPE, write_xlsx, xlsx_response
 from app.models.statements import MonthlyStatement, StatementStatus
 from app.models.tenancy import Tenant
 from app.repositories import notifications as notifications_repository
+from app.repositories import subscriptions as subscription_repository
 from app.repositories import tenancy as tenancy_repository
 from app.repositories import usage_events as usage_repository
 from app.repositories import wallet as wallet_repository
@@ -251,7 +252,9 @@ def customer_wallet(request: Request) -> ApiResponse[CustomerWalletView]:
             # 每个客户都有钱包（建客户同事务、迁移 0006 回填）。缺了是数据不一致，照管理端客户详情
             # 的先例走 500；消息只是问题码，不含任何客户数据。
             raise RuntimeError(wallet_repository.WALLET_MISSING)
-        view = customer_wallet_view(summary)
+        # 租户级显示（设计闸门 #952 v9 §2.4）：任一启用的项目已公布有额度。普通读，只用于显示。
+        allowance = subscription_repository.has_enabled_allowance(session, principal.tenant_id)
+        view = customer_wallet_view(summary, allowance_available=allowance)
     return success(view, request_id=current_request_id())
 
 

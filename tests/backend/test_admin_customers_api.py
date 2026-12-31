@@ -22,7 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select, text, update
+from sqlalchemy import create_engine, event, func, select, text, update
 from sqlalchemy.pool import StaticPool
 
 from app.ai_api.models import AiClientKey, AiClientKeyStatus
@@ -58,7 +58,7 @@ from app.models.provider_prices import (
     ProviderPriceVersion,
 )
 from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
-from app.models.tenancy import AccountStatus, Project, Tenant
+from app.models.tenancy import AccountStatus, IntegrationStatus, Project, Tenant
 from app.models.wallet import Wallet, WalletTransaction
 from app.repositories.integration_access import insert_credential
 from app.repositories.webhook_signing import insert_pending
@@ -83,8 +83,10 @@ CUSTOMER_FIELDS = {
     "created_at",
     "updated_at",
 }
-DETAIL_FIELDS = CUSTOMER_FIELDS | {"wallet"}
+# `allowance_projects`：设计闸门 #952 v9 §2.4（AIH-TASK-321），只在详情里，每项恰好两个键。
+DETAIL_FIELDS = CUSTOMER_FIELDS | {"wallet", "allowance_projects"}
 WALLET_FIELDS = {"currency", "balance", "version"}
+ALLOWANCE_PROJECT_FIELDS = {"project_id", "name"}
 PROJECT_FIELDS = {
     "id",
     "name",
@@ -741,7 +743,13 @@ def test_an_internal_tenant_with_a_subscription_keeps_the_idempotent_return(
     repeated = client.post(url, json={"reason": "Repeated request"}, headers=admin)
 
     assert repeated.status_code == 200, repeated.text
-    assert repeated.json()["data"] == first.json()["data"]
+    # 订阅是两次请求之间写进去的：只有 `allowance_projects` 不同（AIH-TASK-321，真实值）。
+    again = dict(repeated.json()["data"])
+    assert again.pop("allowance_projects") == [{"project_id": project["id"], "name": "Chatbot"}]
+    assert again == {
+        key: value for key, value in first.json()["data"].items() if key != "allowance_projects"
+    }
+    assert first.json()["data"]["allowance_projects"] == []
     assert row_counts(app) == before
     assert len(audits(app, AuditAction.INTERNAL_BILLING_MODE_SET)) == 1
 
@@ -1120,6 +1128,8 @@ def test_an_admin_creates_a_customer_with_an_empty_wallet(client, app, admin, ad
     # 新租户默认 ENABLED，不是跃迁：版本仍是 0（AIH-TASK-020 设计 §9）。
     assert data["account_status"] == "ENABLED"
     assert data["wallet"] == {"currency": "MYR", "balance": "0.00000000", "version": 0}
+    # 没有订阅：空列表，AI 状态照旧按余额（AIH-TASK-321）。
+    assert (data["allowance_projects"], data["ai_service_enabled"]) == ([], False)
 
     assert row_counts(app) == {**NO_ROWS, "tenants": 1, "wallets": 1, "audit_logs": 1}
     [audit] = audits(app, AuditAction.CUSTOMER_CREATE)
@@ -1527,6 +1537,152 @@ def test_listing_defaults_to_the_first_page_of_twenty(client, admin) -> None:
     page = client.get(CUSTOMERS, headers=admin).json()["data"]
 
     assert (page["page"], page["page_size"], page["total"]) == (1, 20, 1)
+
+
+# --- 订阅额度的租户级显示（AIH-TASK-321，设计闸门 #952 v9 §2.4） ------------------------
+# 余额都是 0（`SUSPENDED`）：AI 状态只取决于额度与账户状态。
+# 订阅直接写库（`zero_fee_subscription`）：`ACTIVE` 的已公布有额度，
+# `PAST_DUE` / `ENDED` 的没有（CHECK 的要求）。
+
+
+def shown_detail(client: TestClient, headers: dict[str, str], customer_id: str) -> dict:
+    response = client.get(f"{CUSTOMERS}/{customer_id}", headers=headers)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert set(data) == DETAIL_FIELDS
+    assert all(set(item) == ALLOWANCE_PROJECT_FIELDS for item in data["allowance_projects"])
+    assert (data["wallet"]["balance"], data["billing_status"]) == ("0.00000000", "SUSPENDED")
+    return data
+
+
+def listed_items(client: TestClient, headers: dict[str, str]) -> dict[str, dict]:
+    response = client.get(CUSTOMERS, headers=headers)
+    assert response.status_code == 200, response.text
+    items = response.json()["data"]["items"]
+    assert all(set(item) == CUSTOMER_FIELDS for item in items)
+    return {item["id"]: item for item in items}
+
+
+def set_project_status(application: FastAPI, project_id: str, status: IntegrationStatus) -> None:
+    """Write the project's integration status directly (fixture data, not a transition)."""
+    with application.state.session_factory() as session:
+        session.execute(
+            update(Project).where(Project.public_id == project_id).values(integration_status=status)
+        )
+        session.commit()
+
+
+def test_one_project_with_an_allowance_turns_ai_on_at_a_zero_balance(client, app, admin) -> None:
+    created = new_customer(client, admin)
+    chatbot = new_project(client, admin, created["id"])
+    new_project(client, admin, created["id"], name="CRM")
+    zero_fee_subscription(app, chatbot["id"], SubscriptionStatus.ACTIVE)
+
+    detail = shown_detail(client, admin, created["id"])
+    listing = listed_items(client, admin)
+
+    # 只列有额度的那个项目；CRM 没有订阅，不在里面。
+    assert detail["allowance_projects"] == [{"project_id": chatbot["id"], "name": "Chatbot"}]
+    assert detail["ai_service_enabled"] is True
+    assert listing[created["id"]]["ai_service_enabled"] is True
+
+
+@pytest.mark.parametrize(
+    "status", [None, SubscriptionStatus.PAST_DUE, SubscriptionStatus.ENDED], ids=str
+)
+def test_no_project_with_an_allowance_keeps_ai_off(client, app, admin, status) -> None:
+    """没有订阅、欠费、已结束：都不算有额度。没有订阅时除了空列表，响应与以前相同。"""
+    created = new_customer(client, admin)
+    chatbot = new_project(client, admin, created["id"])
+    new_project(client, admin, created["id"], name="CRM")
+    if status is not None:
+        zero_fee_subscription(app, chatbot["id"], status)
+
+    detail = shown_detail(client, admin, created["id"])
+    listing = listed_items(client, admin)
+
+    assert (detail["allowance_projects"], detail["ai_service_enabled"]) == ([], False)
+    assert listing[created["id"]]["ai_service_enabled"] is False
+    if status is None:
+        unchanged = {key: value for key, value in detail.items() if key != "allowance_projects"}
+        assert unchanged == {key: created[key] for key in unchanged}
+
+
+def test_an_allowance_on_a_disabled_project_does_not_count(client, app, admin) -> None:
+    """停用的项目有额度也不算；别的客户的额度也不算到这个客户头上（INV-8）。"""
+    created = new_customer(client, admin)
+    chatbot = new_project(client, admin, created["id"])
+    zero_fee_subscription(app, chatbot["id"], SubscriptionStatus.ACTIVE)
+    set_project_status(app, chatbot["id"], IntegrationStatus.DISABLED)
+    other = new_customer(client, admin, email="other@example.com")
+    theirs = new_project(client, admin, other["id"])
+    zero_fee_subscription(app, theirs["id"], SubscriptionStatus.ACTIVE)
+
+    detail = shown_detail(client, admin, created["id"])
+    their_detail = shown_detail(client, admin, other["id"])
+    listing = listed_items(client, admin)
+
+    assert (detail["allowance_projects"], detail["ai_service_enabled"]) == ([], False)
+    assert listing[created["id"]]["ai_service_enabled"] is False
+    assert their_detail["allowance_projects"] == [{"project_id": theirs["id"], "name": "Chatbot"}]
+    assert listing[other["id"]]["ai_service_enabled"] is True
+
+
+@pytest.mark.parametrize("status", [AccountStatus.DISABLED, AccountStatus.CLOSED], ids=str)
+def test_an_allowance_never_lifts_an_account_block(client, app, admin, status) -> None:
+    """有额度也不能绕过管理员的停用：项目照常列出，AI 状态仍为假。"""
+    created = new_customer(client, admin)
+    chatbot = new_project(client, admin, created["id"])
+    zero_fee_subscription(app, chatbot["id"], SubscriptionStatus.ACTIVE)
+    set_tenant(app, created["id"], account_status=status)
+
+    detail = shown_detail(client, admin, created["id"])
+    listing = listed_items(client, admin)
+
+    assert detail["allowance_projects"] == [{"project_id": chatbot["id"], "name": "Chatbot"}]
+    assert detail["ai_service_enabled"] is False
+    assert listing[created["id"]]["ai_service_enabled"] is False
+
+
+def test_the_listing_reads_the_allowance_in_a_fixed_number_of_statements(
+    client, app, admin
+) -> None:
+    """列表一次查完整页的额度：一个客户与五个客户的语句数相同，结果逐个正确。"""
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        statements.append(statement)
+
+    def count_listing() -> tuple[int, dict[str, dict]]:
+        statements.clear()
+        event.listen(app.state.engine, "before_cursor_execute", record)
+        try:
+            listing = listed_items(client, admin)
+        finally:
+            event.remove(app.state.engine, "before_cursor_execute", record)
+        return len(statements), listing
+
+    with_allowance: dict[str, bool] = {}
+
+    def add_customer(number: int, status: SubscriptionStatus | None) -> None:
+        created = new_customer(client, admin, email=f"ops{number}@example.com")
+        project = new_project(client, admin, created["id"])
+        if status is not None:
+            zero_fee_subscription(app, project["id"], status)
+        with_allowance[created["id"]] = status is SubscriptionStatus.ACTIVE
+
+    add_customer(0, SubscriptionStatus.ACTIVE)
+    one, first_listing = count_listing()
+    for number, status in enumerate(
+        [None, SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE, SubscriptionStatus.ENDED],
+        start=1,
+    ):
+        add_customer(number, status)
+    five, listing = count_listing()
+
+    assert len(first_listing) == 1 and len(listing) == 5
+    assert five == one
+    assert {key: item["ai_service_enabled"] for key, item in listing.items()} == with_allowance
 
 
 # --- 编辑客户（AIH-TASK-009） ---------------------------------------------------
