@@ -42,6 +42,10 @@
 **租户级显示**（设计闸门 #952 v9 §2.4，AIH-TASK-321）：`allowance_projects`（客户详情）与
 `tenants_with_enabled_allowance`（客户列表，一页一次）与 `has_enabled_allowance` 同一口径：启用的
 项目、未结束的订阅、已公布有额度。普通读，只用于显示，不进出站事件与放行判定。
+
+**管理端 GET**（设计闸门 #952 v9 §2.5「管理端 GET」，AIH-TASK-322）：`subscription_to_show`
+取未结束的那份，没有就取最近一份（按 `id` 最大）；`list_periods` 与 `count_periods` 只读这一份
+订阅的账期，按 `sequence` 从大到小分页。都是普通读，不加锁。
 """
 
 from __future__ import annotations
@@ -246,6 +250,64 @@ def has_subscription(session: Session, tenant_id: int, project_id: int) -> bool:
     return session.execute(statement).first() is not None
 
 
+def subscription_to_show(
+    session: Session, tenant_id: int, project_id: int
+) -> ProjectSubscription | None:
+    """The project's open subscription, else its newest one (largest `id`), else `None`.
+
+    A plain read（管理端 GET）。
+    """
+    current = get_open_subscription(session, tenant_id, project_id)
+    if current is not None:
+        return current
+    statement = (
+        select(ProjectSubscription)
+        .where(
+            ProjectSubscription.project_id == project_id,
+            ProjectSubscription.tenant_id == tenant_id,
+        )
+        .order_by(ProjectSubscription.id.desc())
+        .limit(1)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
+def _periods_of(subscription: ProjectSubscription) -> ColumnElement[bool]:
+    return and_(
+        SubscriptionPeriod.subscription_id == subscription.id,
+        SubscriptionPeriod.tenant_id == subscription.tenant_id,
+        SubscriptionPeriod.project_id == subscription.project_id,
+    )
+
+
+def list_periods(
+    session: Session, subscription: ProjectSubscription, *, offset: int, limit: int
+) -> list[SubscriptionPeriod]:
+    """One page of the subscription's periods, newest first (`sequence` descending).
+
+    A plain read.
+    """
+    # 边界由接口层校验（422）；这里只挡住调用方写错。
+    if offset < 0 or limit < 1:
+        raise ValueError("offset must not be negative and limit must be at least 1")
+    statement = (
+        select(SubscriptionPeriod)
+        .where(_periods_of(subscription))
+        .order_by(SubscriptionPeriod.sequence.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return list(session.execute(statement).scalars().all())
+
+
+def count_periods(session: Session, subscription: ProjectSubscription) -> int:
+    """How many periods the subscription has. A plain read."""
+    statement = (
+        select(func.count()).select_from(SubscriptionPeriod).where(_periods_of(subscription))
+    )
+    return int(session.execute(statement).scalar_one())
+
+
 def count_open_subscriptions(session: Session, tenant_id: int) -> int:
     """How many of the tenant's subscriptions are not `ENDED` (every project). A plain read."""
     statement = (
@@ -359,15 +421,18 @@ __all__ = [
     "allowance_by_project",
     "allowance_projects",
     "count_open_subscriptions",
+    "count_periods",
     "get_by_idempotency_key",
     "get_open_subscription",
     "has_enabled_allowance",
     "has_subscription",
+    "list_periods",
     "lock_open_subscription",
     "lock_subscription_skip_locked",
     "lock_unexpired_periods",
     "lock_usable_periods",
     "open_subscription_of",
+    "subscription_to_show",
     "sweep_candidates",
     "tenant_has_subscription",
     "tenants_with_enabled_allowance",

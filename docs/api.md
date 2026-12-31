@@ -14,6 +14,7 @@
 - [管理端客户管理](#管理端客户管理)（AIH-TASK-006）
 - [管理端手工调账](#管理端手工调账)（AIH-TASK-011）
 - [管理端钱包流水](#管理端钱包流水)（AIH-TASK-084）：序号游标分页，是下面「分页」的例外
+- [管理端项目订阅](#管理端项目订阅)（AIH-TASK-322）：开通、改条款、取消、撤回与查看；开通立即从钱包扣第一期月费
 - [管理端集成 API 凭据](#管理端集成-api-凭据)与[集成请求签名](#集成请求签名)（AIH-TASK-012）
 - [管理端出站 webhook 签名密钥](#管理端出站-webhook-签名密钥)与[状态 webhook 签名](#状态-webhook-签名)（AIH-TASK-019）
 - [管理端项目集成状态与状态 webhook 地址](#管理端项目集成状态与状态-webhook-地址)、[状态 webhook 的接收与对账契约](#状态-webhook-签名)与[集成：有效 AI 服务状态](#集成有效-ai-服务状态)的新字段（AIH-TASK-050）
@@ -1792,6 +1793,165 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
 | 422 | `VALIDATION_ERROR` | 查询参数超出上面的规则 |
 | 500 | `INTERNAL_ERROR` | 意外错误，带 `request_id` |
 | 503 | `DATABASE_UNAVAILABLE` 等 | 数据库不可用，沿用通用处理 |
+
+---
+
+## 管理端项目订阅
+
+设计依据：设计闸门 #952 `APPROVED: design v9`，全文见 [design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)（§2.5、§4、§6）。实现登记为 AIH-TASK-322（S10b）。规则在 `app/services/subscriptions.py`，接口在 `app/api/admin_subscriptions.py`。
+
+一份订阅属于某个客户的某个项目：每月从钱包扣固定月费，该项目得到一个月的 AI 额度；额度不是钱，不进余额，只给这一个项目用，到期作废。额度用完后的用量照旧从钱包扣。续期、转欠费、结束由每 60 秒一次的订阅扫描完成（不经这些接口），见 [runbook.md「订阅扫描停止」](runbook.md#订阅扫描停止)。
+
+| 方法与路径 | 成功 | 错误 |
+| --- | --- | --- |
+| `POST /api/v1/admin/customers/{customer_id}/projects/{project_id}/subscription` | 201 首次 / 200 重放，订阅对象 | 401 / 403 / 404 / 409 / 422 / 500 / 503 |
+| `PATCH …/subscription` | 200，订阅对象 | 401 / 403 / 404 / 409 / 422 / 500 / 503 |
+| `POST …/subscription/cancel` | 200，订阅对象 | 401 / 403 / 404 / 409 / 422 / 500 / 503 |
+| `POST …/subscription/resume` | 200，订阅对象 | 401 / 403 / 404 / 409 / 422 / 500 / 503 |
+| `GET …/subscription` | 200，订阅与一页账期 | 401 / 403 / 404 / 422 / 500 / 503 |
+
+- 四个写接口只有 ADMIN 能调；`ADMIN_READONLY` 与客户会话 403 `ADMIN_REQUIRED`。GET 的角色范围与客户详情相同（ADMIN 与 ADMIN_READONLY）。
+- `{customer_id}`、`{project_id}` 是客户与项目的 `public_id`。客户与项目只来自路径，操作者只来自令牌：请求体不能带客户、项目、状态或任何 id（多余字段 422）。
+- 动作作用于该项目**未结束**（`ACTIVE` 或 `PAST_DUE`）的那一份订阅；一个项目同时至多一份。
+- 请求体与查询参数由框架在鉴权**之前**校验：没带令牌、参数又不合法的请求拿到 422。422 只列字段名、不回显值。
+- 原因进审计（`reason` 列），不进应用日志。⚠️ 只写业务说明，不写客户的联系人、电话、邮箱等个人数据。
+
+### 请求体
+
+**开通**（`POST …/subscription`）：
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `monthly_fee` | 是 | **JSON 字符串**，十进制、≥ 0：1–12 位整数，可选的 `.` 加 1–8 位小数，不带符号与指数。含税。`"0"` 表示月费在平台外收，平台只发额度（不看余额，钱包为负也照发） |
+| `allowance_amount` | 是 | 同上格式，**> 0**（`"0"`、`"0.00000000"` 都是 422）。每期的额度，含税 |
+| `reason` | 是 | 去掉首尾空白后长度 1–255，存去掉首尾空白后的值 |
+| `idempotency_key` | 是 | 小写 uuid（36 字符，带连字符）。前端每次打开开通表单时生成一个，超时重发时带同一个。键全局唯一 |
+
+金额是 JSON 数字、带 `+` 或 `-`、带指数（`"1e2"`）、超过 12 位整数或 8 位小数、用全角数字时一律 422，**不舍入**。
+
+**改条款**（`PATCH …/subscription`）：
+
+| 字段 | 必填 | 规则 |
+| --- | --- | --- |
+| `monthly_fee` | 与下一项至少给一个 | 格式同开通，≥ 0 |
+| `allowance_amount` | 与上一项至少给一个 | 格式同开通，> 0 |
+| `reason` | 是 | 同开通 |
+
+两个都没给 422 `VALIDATION_ERROR`；只给一个时另一个不变。「不改」就是不带这个字段，显式的 `null` 是 422。
+
+**取消、撤回**（`POST …/cancel`、`POST …/resume`）：只有 `reason`，规则同开通。
+
+### 订阅对象
+
+写接口的 `data`，以及 GET 的 `data.subscription`：
+
+```json
+{
+  "subscription_id": "5e2a9d4c-1b3f-4a6e-8c7d-9f0e1a2b3c4d",
+  "project_id": "00000000-0000-4000-8000-000000000001",
+  "status": "ACTIVE",
+  "monthly_fee": "300.00000000",
+  "allowance_amount": "100.00000000",
+  "allowance_available": true,
+  "cancel_at_period_end": false,
+  "next_charge_at": "2027-01-30T08:30:00",
+  "current_ends_at": "2027-01-31T08:30:00",
+  "shortfall_at": null,
+  "past_due_at": null,
+  "ended_at": null,
+  "created_at": "2026-12-31T08:30:00"
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `subscription_id` | 订阅的 `public_id`（审计的 `entity_id`） |
+| `project_id` | 项目的 `public_id` |
+| `status` | `ACTIVE` / `PAST_DUE`（到期没续成）/ `ENDED` |
+| `monthly_fee` / `allowance_amount` | **下一次续期**按它们收与发，恰好 8 位小数的字符串。已收费的账期不受改条款影响，看账期的 `fee` / `allowance_granted` |
+| `allowance_available` | 已公布的「本项目有没有额度」，AI 放行只看它。欠费、已结束时一定为 `false` |
+| `cancel_at_period_end` | 已申请到期取消 |
+| `next_charge_at` | 下次收费时刻（账期结束前 24 小时）；`ENDED` 时为 `null` |
+| `current_ends_at` | 最近一个账期的结束时刻。下一期已提前收费时是下一期的结束时刻，取消在这一刻生效 |
+| `shortfall_at` | 因余额不足没续成的那一期首次发生的时刻；续上后清空 |
+| `past_due_at` | 转 `PAST_DUE` 的时刻，欠费满 30 天从它算起；恢复时清空 |
+| `ended_at` | 结束时刻 |
+| `created_at` | 开通时刻 |
+
+时刻都是 UTC、不带时区、整秒。每个对象恰好上面 13 个键：不返回幂等键、请求指纹、内部自增 id、`created_by`，也没有任何成本或毛利。
+
+### 账期对象
+
+GET 的 `data.periods.items[]`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `sequence` | 第几期，从 1 起 |
+| `starts_at` / `ends_at` | 账期区间，左闭右开，UTC |
+| `usable_from` | 从何时起可以动用：收费时刻与 `starts_at` 中较早的一个（下一期提前 24 小时收费后即可动用） |
+| `fee` / `allowance_granted` | 收费当时的月费与额度快照，8 位小数的字符串 |
+| `allowance_used` | 已用额度 |
+| `warned_at` / `exhausted_at` | 用到 80%、用完的时刻；没到为 `null` |
+
+每项恰好上面 9 个键。
+
+### `POST …/subscription` —— 开通
+
+在一个事务里：锁钱包、租户、项目 → 先判幂等键 → 再判该项目有没有未结束的订阅 → 判「可收费」→ 建订阅与第 1 期、公布「有额度」、最后扣第一期月费（账本类型 `SUBSCRIPTION_FEE`，来源 `SUBSCRIPTION_PERIOD`，`reference_id` 是账期的 `public_id`；月费为 0 不写账本行）。审计 `SUBSCRIPTION_OPENED` 与 `SUBSCRIPTION_ALLOWANCE_CHANGED` 各一条。
+
+- **首次**：201，订阅对象。账期从开通那一刻起按马来西亚时间按月算，不折算首月。
+- **重放**：同一个幂等键、同样的客户、项目、月费、额度与原因：200，返回那份订阅**现在**的状态（哪怕它已改过条款、已结束），什么都不写。
+- **扣完月费余额为 0**：客户的计费状态转 `SUSPENDED`，但这个项目已公布有额度，AI 照常可用；停机事件消费时按项目判定，所有启用的项目都有额度时不发「服务已暂停」。同一客户没有额度的项目照旧停用，通知写明是哪种情况。
+
+### `PATCH …/subscription` —— 改条款
+
+`ACTIVE`、`PAST_DUE` 都能改。只改订阅行的月费与额度：从下一次收费起生效；下一期已提前收费时从再下一期起；`PAST_DUE` 恢复时从恢复的那一期起。本期不退不补。给的值与现在相同（`"30"` 与 `"30.00000000"` 算相同）：200，不写库、不写审计。有变化时审计 `SUBSCRIPTION_TERMS_CHANGED` 一条，改前改后只含变了的字段。
+
+### `POST …/subscription/cancel` —— 到期取消
+
+- `ACTIVE`：只把 `cancel_at_period_end` 设为 `true`，到 `current_ends_at` 由扫描结束（不再收下一期）。下一期已提前收费时，在下一期结束时生效。已经是 `true`：200，不写库。审计 `SUBSCRIPTION_CANCEL_REQUESTED`。
+- `PAST_DUE`：当场 `ENDED`，写 `ended_at`、清空 `next_charge_at`，`cancel_at_period_end` 不变；审计只写一条 `SUBSCRIPTION_STATUS_CHANGED`，客户收到「订阅已结束」通知。
+
+### `POST …/subscription/resume` —— 撤回取消
+
+只在 `ACTIVE`、取消生效之前可以撤回：把 `cancel_at_period_end` 设回 `false`，照常续期。没申请过取消：200，不写库。审计 `SUBSCRIPTION_CANCEL_WITHDRAWN`。`PAST_DUE` 时 409 `SUBSCRIPTION_STATE_CONFLICT`。
+
+### `GET …/subscription` —— 查看
+
+只读：不加锁、不写库、不写审计。
+
+```json
+{
+  "subscription": { "subscription_id": "…", "status": "ACTIVE", "…": "…" },
+  "periods": { "items": [ { "sequence": 2, "…": "…" }, { "sequence": 1, "…": "…" } ], "page": 1, "page_size": 20, "total": 2 }
+}
+```
+
+- `subscription`：该项目未结束的那份；没有就是最近一份（按开通先后，最新的那份，可能是 `ENDED`）；从没有过订阅时为 `null`。
+- `periods`：只含这一份订阅的账期，按 `sequence` 从大到小（新到旧），用通用的「分页」结构。查询参数 `page`（1–10000，默认 1）、`page_size`（1–100，默认 20），超出 422。
+- 从没有过订阅时也是 200：`subscription` 为 `null`、`periods` 为空页（`total` 为 0），不是 404。
+
+### 错误
+
+| HTTP | `error.code` | 哪些接口 | 什么时候 | 写库 |
+| --- | --- | --- | --- | --- |
+| 401 | `TOKEN_INVALID` | 全部 | 没有令牌或令牌无效 | 否 |
+| 403 | `ADMIN_REQUIRED` | 全部 | 不是管理员；写接口另含只读管理员 | 否 |
+| 404 | `CUSTOMER_NOT_FOUND` | 全部 | 路径里的客户不存在 | 否 |
+| 404 | `PROJECT_NOT_FOUND` | 全部 | 项目不存在，或不属于路径里的客户（两种分不出来） | 否 |
+| 404 | `SUBSCRIPTION_NOT_FOUND` | 改条款、取消、撤回 | 这个项目从没有过订阅 | 否 |
+| 409 | `IDEMPOTENCY_CONFLICT` | 开通 | 这个幂等键已经用过，但客户、项目、月费、额度或原因不同（含别的客户用过同一个键）。先于下面几条判定 | 否 |
+| 409 | `SUBSCRIPTION_ALREADY_OPEN` | 开通 | 该项目已有未结束的订阅 | 否 |
+| 409 | `ACCOUNT_CLOSED` | 开通 | 客户已关户。先于 `SUBSCRIPTION_NOT_ELIGIBLE` | 否 |
+| 409 | `SUBSCRIPTION_NOT_ELIGIBLE` | 开通 | 客户是内部计量，或账户、项目未启用 | 否 |
+| 409 | `SUBSCRIPTION_INSUFFICIENT_BALANCE` | 开通 | 月费 > 0 且余额小于月费。订阅、账期、账本、审计都不写 | 否 |
+| 409 | `SUBSCRIPTION_ENDED` | 改条款、取消、撤回 | 该项目有过订阅，但都已结束（含等锁期间刚被扫描结束） | 否 |
+| 409 | `SUBSCRIPTION_STATE_CONFLICT` | 撤回 | 当前状态不允许，例如欠费时撤回取消 | 否 |
+| 422 | `VALIDATION_ERROR` | 全部 | 请求体或查询参数不合上面的规则 | 否 |
+| 500 | `INTERNAL_ERROR` | 全部 | 意外错误，带 `request_id`；整个事务回滚 | 否 |
+| 503 | `DATABASE_UNAVAILABLE` 等 | 全部 | 数据库不可用，沿用通用处理 | 否 |
+
+开通的判定次序：幂等键 → 已有未结束的订阅 → `ACCOUNT_CLOSED` → `SUBSCRIPTION_NOT_ELIGIBLE` → `SUBSCRIPTION_INSUFFICIENT_BALANCE`，全部在写入任何行之前。任何一步失败（包括提交失败）整个事务回滚；带同一个幂等键重发即可，若其实已经提交，重发走重放。
 
 ---
 

@@ -138,6 +138,8 @@ PROVIDER_COSTS_ROUTE = "/api/v1/admin/provider-cost-reconciliations"
 PROVIDER_COST_MONTHS_ROUTE = PROVIDER_COSTS_ROUTE + "/months"
 # AIH-TASK-256 的 Rebill（设计闸门 #830 v12 §2「管理端接口」）。
 REBILLS_ROUTE = "/api/v1/admin/rebills"
+# AIH-TASK-322 的项目订阅（设计闸门 #952 v9 §2.5）。
+SUBSCRIPTION_ROUTE = PROJECT_ROUTE + "/subscription"
 EXPECTED_ADMIN_ROUTES = {
     ("POST", "/api/v1/admin/customers"),
     ("GET", "/api/v1/admin/customers"),
@@ -251,6 +253,12 @@ EXPECTED_ADMIN_ROUTES = {
     ("POST", REBILLS_ROUTE),
     ("GET", REBILLS_ROUTE),
     ("GET", REBILLS_ROUTE + "/{rebill_id}"),
+    # AIH-TASK-322 的项目订阅（设计闸门 #952 v9 §2.5）。
+    ("POST", SUBSCRIPTION_ROUTE),
+    ("PATCH", SUBSCRIPTION_ROUTE),
+    ("POST", SUBSCRIPTION_ROUTE + "/cancel"),
+    ("POST", SUBSCRIPTION_ROUTE + "/resume"),
+    ("GET", SUBSCRIPTION_ROUTE),
 }
 
 # AI 目录的鉴权用例预先插入的行共用这个 public_id（全零占位值；各表的 public_id 各自唯一）。
@@ -417,6 +425,18 @@ VALID_BODIES = {
         "reason": "Probe",
         "idempotency_key": "00000000-0000-4000-8000-000000000000",
     },
+    # 项目订阅（AIH-TASK-322）：请求体合法，保证 422 不会先于 401 / 403 出现。客户与项目是真实的、
+    # 启用的；月费 0 不看余额，漏了鉴权的开通会真的建出订阅并写审计与出站事件。其余三个写接口会
+    # 走到 404 `SUBSCRIPTION_NOT_FOUND`，同样过不了 401 / 403。
+    ("POST", SUBSCRIPTION_ROUTE): {
+        "monthly_fee": "0",
+        "allowance_amount": "10",
+        "reason": "Probe",
+        "idempotency_key": "00000000-0000-4000-8000-000000000000",
+    },
+    ("PATCH", SUBSCRIPTION_ROUTE): {"monthly_fee": "1", "reason": "Probe"},
+    ("POST", SUBSCRIPTION_ROUTE + "/cancel"): {"reason": "Probe"},
+    ("POST", SUBSCRIPTION_ROUTE + "/resume"): {"reason": "Probe"},
 }
 
 # 鉴权用例预先插入的凭据行（全零占位值：它只用来填路径，从不参与签名）。

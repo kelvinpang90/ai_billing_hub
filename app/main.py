@@ -35,6 +35,7 @@ from app.api.admin_provider_cost_reconciliations import (
 from app.api.admin_provider_prices import router as admin_provider_prices_router
 from app.api.admin_rebills import router as admin_rebills_router
 from app.api.admin_statements import router as admin_statements_router
+from app.api.admin_subscriptions import router as admin_subscriptions_router
 from app.api.admin_usage_analytics import router as admin_usage_analytics_router
 from app.api.admin_usage_events import router as admin_usage_events_router
 from app.api.admin_wallet_reconciliation import router as admin_wallet_reconciliation_router
@@ -190,6 +191,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_wallet_reconciliation_router)
     # 月度对账单的列表、详情与按客户补生成（AIH-TASK-159，设计闸门 #565 v6 §2「管理端接口」）。
     app.include_router(admin_statements_router)
+    # 项目订阅的开通、改条款、取消、撤回与查看（AIH-TASK-322，设计闸门 #952 v9 §2.5）：
+    # 合并即开放开通（§8「顺序」）。
+    app.include_router(admin_subscriptions_router)
     # 管理端支付的列表、详情与复核结案（AIH-TASK-183，设计闸门 #585 v3 §2「管理端接口」）：
     # 与开关无关，总是注册。
     app.include_router(admin_payments_router)
