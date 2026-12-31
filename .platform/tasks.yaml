@@ -17693,7 +17693,7 @@ tasks:
     title: 有效状态公式计入项目的订阅额度，对外推送的状态同步更新
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S5 的第一半：改唯一的公式与全部调用处。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-304
     acceptance_criteria:
