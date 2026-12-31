@@ -103,16 +103,21 @@ class CustomerWalletTransactionPage(BaseModel):
     next_before_sequence: int | None
 
 
-def customer_wallet_view(summary: WalletSummary) -> CustomerWalletView:
+def customer_wallet_view(
+    summary: WalletSummary, *, allowance_available: bool
+) -> CustomerWalletView:
+    """`allowance_available`: whether any enabled project of the tenant has a published allowance.
+
+    租户级显示（设计闸门 #952 v9 §2.4），与管理端客户详情同一口径；为真且账户启用时
+    `ai_service` 为 `ALLOW_AI`、`ai_service_reason` 为空。只用于显示。
+    """
     # 租户级：项目维度以 `ENABLED` 代入，与 `ai_service_enabled` 同一公式（设计 §2）。
     effective, reason = compose_effective_status(
         summary.account_status,
         summary.billing_status,
         summary.billing_mode,
         IntegrationStatus.ENABLED,
-        # 先按「没有额度」显示；「任一启用的项目有额度」由 AIH-TASK-321 接上
-        # （设计闸门 #952 v9 §2.4）。
-        allowance_available=False,
+        allowance_available=allowance_available,
     )
     threshold = summary.low_balance_threshold
     return CustomerWalletView(

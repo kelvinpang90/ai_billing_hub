@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
@@ -201,8 +202,19 @@ class CustomerSummary(BaseModel):
     updated_at: dt.datetime
 
 
+class AllowanceProjectView(BaseModel):
+    """One enabled project with a published allowance (design gate #952 v9 §2.4)."""
+
+    # 项目的 `public_id`。
+    project_id: str
+    name: str
+
+
 class CustomerDetail(CustomerSummary):
     wallet: WalletView
+    # 启用且已公布有额度的项目，最早建的在前；没有就是空列表（设计闸门 #952 v9 §2.4）。
+    # 只用于显示：非空时 `ai_service_enabled` 的余额条件按满足算。
+    allowance_projects: list[AllowanceProjectView]
 
 
 class ClosureCheckView(BaseModel):
@@ -344,7 +356,7 @@ def money_text(value: Decimal) -> str:
     return format(quantize_money(value), "f")
 
 
-def _customer_fields(tenant: Tenant) -> dict[str, Any]:
+def _customer_fields(tenant: Tenant, *, allowance_available: bool) -> dict[str, Any]:
     return {
         "id": tenant.public_id,
         "company_name": tenant.company_name,
@@ -353,9 +365,9 @@ def _customer_fields(tenant: Tenant) -> dict[str, Any]:
         "phone": tenant.phone,
         "billing_status": tenant.billing_status.value,
         "billing_mode": tenant.billing_mode.value,
-        # 先按「没有额度」显示；「任一启用的项目有额度」由 AIH-TASK-321 接上
-        # （设计闸门 #952 v9 §2.4）。
-        "ai_service_enabled": ai_service_enabled(tenant, allowance_available=False),
+        # 租户级显示（设计闸门 #952 v9 §2.4）：`allowance_available` 是「任一启用的项目已公布
+        # 有额度」。只用于显示，不进出站事件与放行判定。
+        "ai_service_enabled": ai_service_enabled(tenant, allowance_available=allowance_available),
         "account_status": tenant.account_status.value,
         "status_version": tenant.status_version,
         "created_at": tenant.created_at,
@@ -369,18 +381,26 @@ def low_balance_threshold_view(threshold: Decimal | None) -> LowBalanceThreshold
     )
 
 
-def customer_summary(tenant: Tenant) -> CustomerSummary:
-    return CustomerSummary(**_customer_fields(tenant))
+def customer_summary(tenant: Tenant, *, allowance_available: bool) -> CustomerSummary:
+    """`allowance_available`: whether any enabled project has a published allowance."""
+    return CustomerSummary(**_customer_fields(tenant, allowance_available=allowance_available))
 
 
-def customer_detail(tenant: Tenant, wallet: Wallet) -> CustomerDetail:
+def customer_detail(
+    tenant: Tenant, wallet: Wallet, allowance_projects: Sequence[tuple[str, str]]
+) -> CustomerDetail:
+    """`allowance_projects`: `(public_id, name)` from `subscriptions.allowance_projects`."""
     return CustomerDetail(
-        **_customer_fields(tenant),
+        **_customer_fields(tenant, allowance_available=bool(allowance_projects)),
         wallet=WalletView(
             currency=wallet.currency,
             balance=money_text(wallet.balance),
             version=wallet.version,
         ),
+        allowance_projects=[
+            AllowanceProjectView(project_id=project_id, name=name)
+            for project_id, name in allowance_projects
+        ],
     )
 
 

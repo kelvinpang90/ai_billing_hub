@@ -29,6 +29,7 @@ from app.models.auth import AuditAction, User
 from app.models.base import quantize_money
 from app.models.integration import ProjectStatusDelivery
 from app.models.tenancy import AccountStatus, Project, Tenant
+from app.repositories import subscriptions as subscription_repository
 from app.repositories import tenancy
 from app.repositories.wallet import WALLET_MISSING, create_wallet, get_wallet_for_tenant
 from app.schemas.customers import (
@@ -136,7 +137,9 @@ def create_customer(
                 "wallet_currency": wallet.currency,
             },
         )
-        detail = customer_detail(tenant, wallet)
+        detail = customer_detail(
+            tenant, wallet, subscription_repository.allowance_projects(session, tenant.id)
+        )
     return detail
 
 
@@ -152,7 +155,10 @@ def _detail(session: Session, tenant: Tenant) -> CustomerDetail:
         # 每个客户都有钱包（建客户同事务、迁移 0006 回填既有租户）。缺了是数据
         # 不一致，按意外异常走 500；消息只是问题码，不含任何客户数据。
         raise RuntimeError(WALLET_MISSING)
-    return customer_detail(tenant, wallet)
+    # 租户级显示（设计闸门 #952 v9 §2.4）：普通读，只用于显示。
+    return customer_detail(
+        tenant, wallet, subscription_repository.allowance_projects(session, tenant.id)
+    )
 
 
 def update_customer(
@@ -265,13 +271,21 @@ def set_low_balance_threshold(
 def list_customers(
     session_factory: sessionmaker[Session], *, page: int, page_size: int
 ) -> Page[CustomerSummary]:
-    """Newest first."""
+    """Newest first.
+
+    「任一启用的项目有额度」一次查完整页（设计闸门 #952 v9 §2.4），不逐个客户查。
+    """
     with session_factory() as session:
         rows, total = tenancy.list_tenants(
             session, offset=_offset(page, page_size), limit=page_size
         )
+        with_allowance = subscription_repository.tenants_with_enabled_allowance(
+            session, [row.id for row in rows]
+        )
         return Page[CustomerSummary](
-            items=[customer_summary(row) for row in rows],
+            items=[
+                customer_summary(row, allowance_available=row.id in with_allowance) for row in rows
+            ],
             page=page,
             page_size=page_size,
             total=total,
