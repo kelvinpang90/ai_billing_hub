@@ -17637,7 +17637,7 @@ tasks:
     title: 毛利统计第二层：管理端接口与导出加额度抵扣、订阅费收入
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S9 的接口层。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-307
     acceptance_criteria:
