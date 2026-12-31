@@ -120,12 +120,17 @@ def compose_effective_status(
     billing_status: BillingStatus,
     billing_mode: BillingMode,
     integration_status: IntegrationStatus,
+    *,
+    allowance_available: bool,
 ) -> tuple[EffectiveStatus, ReasonCode | None]:
     """The one formula for the effective status (design #241 §2): first match blocks.
 
     ⚠️ 判定顺序固定：管理员动作（账户 1–3、项目 4）排在余额（5）前面，充值后集成方看到的
     仍是管理员停用的原因（spec §24：充值不得重开被管理员停用的租户 / 项目）。内部计量的
     租户不受余额停用影响。
+
+    `allowance_available` 是本项目未结束订阅已公布的「有额度」（设计闸门 #952 v9 §2.4），
+    只在余额那一步起作用：有额度也不能绕过管理员的停用。⚠️ 刻意不设默认值，漏传时类型检查报错。
     """
     if account_status is AccountStatus.CLOSED:
         return EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_CLOSED
@@ -135,21 +140,27 @@ def compose_effective_status(
         return EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_PENDING_ACTIVATION
     if integration_status is IntegrationStatus.DISABLED:
         return EffectiveStatus.BLOCK_AI, ReasonCode.PROJECT_INTEGRATION_DISABLED
-    if billing_mode is BillingMode.PREPAID and billing_status is not BillingStatus.ACTIVE:
+    if (
+        billing_mode is BillingMode.PREPAID
+        and billing_status is not BillingStatus.ACTIVE
+        and not allowance_available
+    ):
         return EffectiveStatus.BLOCK_AI, ReasonCode.BALANCE_NOT_POSITIVE
     return EffectiveStatus.ALLOW_AI, None
 
 
-def ai_service_enabled(tenant: Tenant) -> bool:
+def ai_service_enabled(tenant: Tenant, *, allowance_available: bool) -> bool:
     """Internal tenants bypass balance suspension, never an admin or safety disable.
 
     租户级：项目维度按 `ENABLED` 传入 `compose_effective_status`，不另写一份公式（设计 §2）。
+    `allowance_available` 由调用方给出，原样传给公式（设计闸门 #952 v9 §2.4）。
     """
     effective, _reason = compose_effective_status(
         tenant.account_status,
         tenant.billing_status,
         tenant.billing_mode,
         IntegrationStatus.ENABLED,
+        allowance_available=allowance_available,
     )
     return effective is EffectiveStatus.ALLOW_AI
 

@@ -55,6 +55,7 @@ from app.core.crypto import DecryptionFailed, EncryptionNotConfigured, load_keyr
 from app.core.database import session_scope
 from app.core.fx_source import urllib_transport
 from app.models.integration import ProjectStatusDelivery
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
 from app.models.tenancy import (
     AccountStatus,
     BillingMode,
@@ -207,6 +208,7 @@ def claim_next(
     租户与项目只做一致性读，与投递行出自同一次读取。
     """
     delivery = ProjectStatusDelivery
+    subscription = ProjectSubscription
     with session_scope(factory) as session:
         now = _seconds(clock())
         statement = (
@@ -224,6 +226,9 @@ def claim_next(
                 Tenant.status_version,
                 Tenant.status_changed_at,
                 Tenant.created_at,
+                # 与版本同一条语句读出：正文的有效状态对应它带的 `status_version`
+                # （设计闸门 #952 v9 §2.4）。没有未结束的订阅时为 NULL，即没有额度。
+                subscription.allowance_available,
             )
             .select_from(delivery)
             .join(
@@ -231,6 +236,13 @@ def claim_next(
                 (Project.id == delivery.project_id) & (Project.tenant_id == delivery.tenant_id),
             )
             .join(Tenant, Tenant.id == delivery.tenant_id)
+            # 一个项目至多一份未结束的订阅（`open_slot` 唯一），外连接不会多出行。
+            .outerjoin(
+                subscription,
+                (subscription.project_id == delivery.project_id)
+                & (subscription.tenant_id == delivery.tenant_id)
+                & (subscription.status != SubscriptionStatus.ENDED),
+            )
             .where(*_due(now))
             .order_by(delivery.next_attempt_at, delivery.project_id)
             .limit(1)
@@ -275,7 +287,11 @@ def _payload(row, version: int) -> dict[str, object]:
     billing_mode = BillingMode(row.billing_mode)
     integration_status = IntegrationStatus(row.integration_status)
     effective, reason_code = compose_effective_status(
-        account_status, billing_status, billing_mode, integration_status
+        account_status,
+        billing_status,
+        billing_mode,
+        integration_status,
+        allowance_available=bool(row.allowance_available),
     )
     effective_at = row.status_changed_at or row.created_at
     return {

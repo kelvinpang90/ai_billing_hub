@@ -211,11 +211,14 @@ def _record_transition(
     def make_event(locked: Tenant) -> DomainOutbox:
         # bump 在版本 +1 之后才调用：payload 里一定是新版本。按名字取 `_status_event`，
         # 测试对它的替换照常生效。
+        # ⚠️ 租户级事件不读订阅（设计闸门 #952 v9 §2.4、§2.6）：`effective_status` 的含义是
+        # 「没有额度的项目的有效状态」。对外推送的状态由 status_delivery 逐项目重算。
         effective, _reason = compose_effective_status(
             locked.account_status,
             locked.billing_status,
             locked.billing_mode,
             IntegrationStatus.ENABLED,
+            allowance_available=False,
         )
         payload = {
             "account_status": wanted.value,

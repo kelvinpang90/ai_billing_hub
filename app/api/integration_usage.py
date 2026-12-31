@@ -27,6 +27,7 @@ from starlette.concurrency import run_in_threadpool
 from app.api.auth import request_context
 from app.core.logging import current_request_id
 from app.models.tenancy import Project, Tenant, compose_effective_status
+from app.repositories import subscriptions
 from app.schemas.envelope import ApiResponse, success
 from app.schemas.usage_ingest import UsageEventBatchReceipt, UsageEventReceipt
 from app.services import usage_ingest
@@ -87,6 +88,8 @@ def _effective_status(
             tenant.billing_status,
             tenant.billing_mode,
             project.integration_status,
+            # 与租户、项目同一个只读事务（设计闸门 #952 v9 §2.4）。
+            allowance_available=subscriptions.allowance_available(session, tenant.id, project.id),
         )
         result = EffectiveServiceStatus(
             tenant_id=tenant.public_id,

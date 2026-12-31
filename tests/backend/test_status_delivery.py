@@ -52,6 +52,7 @@ from app.core.database import create_session_factory, session_scope
 from app.models.auth import AuditLog, DomainOutbox, User, UserRole, UserStatus
 from app.models.base import Base
 from app.models.integration import ProjectStatusDelivery, ProjectWebhookSecret, WebhookSecretStatus
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
 from app.models.tenancy import (
     AccountStatus,
     BillingStatus,
@@ -63,7 +64,7 @@ from app.models.tenancy import (
     compose_effective_status,
 )
 from app.models.wallet import ReferenceType, TransactionType, Wallet
-from app.repositories import tenancy
+from app.repositories import subscriptions, tenancy
 from app.repositories.wallet import create_wallet, post_transaction
 from app.services import status_delivery, webhook_signing
 from app.services.account_status import change_account_status
@@ -222,6 +223,10 @@ def _clean(engine: Engine) -> None:
         # 投递行引用项目（RESTRICT），先删它。
         connection.execute(
             delete(ProjectStatusDelivery).where(ProjectStatusDelivery.tenant_id.in_(ours))
+        )
+        # 订阅同样引用项目（RESTRICT）。这里只写订阅行，不建账期与变化历史，所以删得掉。
+        connection.execute(
+            delete(ProjectSubscription).where(ProjectSubscription.tenant_id.in_(ours))
         )
         connection.execute(delete(Project).where(Project.tenant_id.in_(ours)))
         connection.execute(delete(Wallet).where(Wallet.tenant_id.in_(ours)))
@@ -1085,6 +1090,7 @@ def test_a_disabled_project_is_not_pushed(factory, settings) -> None:
             tenant.billing_status,
             tenant.billing_mode,
             project.integration_status,
+            allowance_available=subscriptions.allowance_available(session, tenant.id, project.id),
         )
     assert effective == (EffectiveStatus.BLOCK_AI, ReasonCode.PROJECT_INTEGRATION_DISABLED)
 
@@ -1102,6 +1108,102 @@ def test_a_disabled_project_is_not_pushed(factory, settings) -> None:
         effective_at=enabled_at.isoformat(),
     )
     assert scene.project.delivery()["delivered_version"] == 3
+
+
+def add_subscription(
+    factory, tenant_id: int, project_id: int, status: SubscriptionStatus, *, allowance: bool
+) -> None:
+    """Direct db write of one subscription row (the writers belong to later tasks), no version."""
+    with factory() as session:
+        session.add(
+            ProjectSubscription(
+                public_id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                project_id=project_id,
+                status=status,
+                monthly_fee=Decimal("300"),
+                allowance_amount=Decimal("100"),
+                anchor_at=NOW,
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=NOW + dt.timedelta(days=30),
+                next_charge_at=None if status is SubscriptionStatus.ENDED else NOW,
+                cancel_at_period_end=False,
+                idempotency_key=str(uuid.uuid4()),
+                request_fingerprint="f" * 64,
+                allowance_available=allowance,
+                ended_at=NOW if status is SubscriptionStatus.ENDED else None,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        session.commit()
+
+
+def test_a_zero_balance_project_with_allowance_is_pushed_allow_ai(factory, settings) -> None:
+    """设计闸门 #952 v9 §2.4：余额 0（`SUSPENDED`）、本项目已公布有额度 → 推送 `ALLOW_AI`；
+    `billing_status` 照旧是 `SUSPENDED`。同一客户没有额度的项目、订阅已结束的项目仍是
+    `BLOCK_AI` / `BALANCE_NOT_POSITIVE`。
+    """
+    scene = Scene(factory, settings)
+    crm = scene.add_project()
+    ended = scene.add_project()
+    add_subscription(
+        factory, scene.tenant_id, scene.project.pk, SubscriptionStatus.ACTIVE, allowance=True
+    )
+    add_subscription(factory, scene.tenant_id, ended.pk, SubscriptionStatus.ENDED, allowance=False)
+    receiver = Receiver()
+
+    assert scene.dispatch(receiver).claimed == 3
+
+    by_project = {payload["project_id"]: payload for payload in receiver.payloads()}
+    assert by_project[scene.project.public_id] == expected_payload(
+        scene, 0, effective_status="ALLOW_AI", reason_code=None
+    )
+    for other in (crm, ended):
+        payload = by_project[other.public_id]
+        assert payload["billing_status"] == "SUSPENDED"
+        assert (payload["effective_status"], payload["reason_code"]) == (
+            "BLOCK_AI",
+            "BALANCE_NOT_POSITIVE",
+        )
+        assert payload["status_version"] == 0
+
+
+@pytest.mark.parametrize("status", [SubscriptionStatus.ACTIVE, SubscriptionStatus.PAST_DUE])
+def test_an_open_subscription_without_allowance_is_still_blocked(
+    factory, settings, status: SubscriptionStatus
+) -> None:
+    """只看已公布的 `allowance_available`：订阅未结束但没有额度，与没有订阅相同。"""
+    scene = Scene(factory, settings)
+    add_subscription(factory, scene.tenant_id, scene.project.pk, status, allowance=False)
+    receiver = Receiver()
+
+    scene.dispatch(receiver)
+
+    [payload] = receiver.payloads()
+    assert payload == expected_payload(scene, 0)
+
+
+def test_the_allowance_does_not_override_an_admin_disable_in_the_push(factory, settings) -> None:
+    """设计 §2.4：有额度也不能绕过管理员的停用，推送的原因码仍是 `ACCOUNT_DISABLED`。"""
+    scene = Scene(factory, settings)
+    add_subscription(
+        factory, scene.tenant_id, scene.project.pk, SubscriptionStatus.ACTIVE, allowance=True
+    )
+    scene.set_account(AccountStatus.DISABLED, now=LATER)
+    receiver = Receiver()
+
+    scene.dispatch(receiver, Clock(LATER))
+
+    [payload] = receiver.payloads()
+    assert payload == expected_payload(
+        scene,
+        1,
+        account_status="DISABLED",
+        reason_code="ACCOUNT_DISABLED",
+        effective_at=LATER.isoformat(),
+    )
 
 
 def test_a_new_version_cuts_the_backoff_short(factory, settings) -> None:
