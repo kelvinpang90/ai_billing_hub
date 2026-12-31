@@ -336,14 +336,14 @@
 | `balance` | 恰好 8 位小数的有符号字符串，原样来自 `wallets.balance`，可为负 |
 | `billing_mode` | `PREPAID` / `INTERNAL_METERED_ONLY` |
 | `billing_status` | `ACTIVE`（余额 > 0）/ `SUSPENDED`（余额 ≤ 0，恰好为 0 也是 `SUSPENDED`） |
-| `ai_service` | `ALLOW_AI` / `BLOCK_AI`：AI 服务现在是否可用。与集成方的[有效 AI 服务状态](#集成有效-ai-服务状态)同一公式，在客户级算（项目维度按 `ENABLED` 代入） |
-| `ai_service_reason` | `ai_service` 为 `BLOCK_AI` 时是 `ACCOUNT_CLOSED` / `ACCOUNT_DISABLED` / `ACCOUNT_PENDING_ACTIVATION` / `BALANCE_NOT_POSITIVE` 之一，`ALLOW_AI` 时为 `null`。管理员动作排在余额之前：被停用且余额为负时是 `ACCOUNT_DISABLED`。不会出现 `PROJECT_INTEGRATION_DISABLED`：单个项目被停用不在这里体现 |
+| `ai_service` | `ALLOW_AI` / `BLOCK_AI`：AI 服务现在是否可用。与集成方的[有效 AI 服务状态](#集成有效-ai-服务状态)同一公式，在客户级算（项目维度按 `ENABLED` 代入）。余额条件与管理端客户对象的 `ai_service_enabled` 同一口径（设计闸门 #952 v9 §2.4）：钱包为正、或内部计量、或**任一启用的项目已公布有订阅额度**。所以余额为 0 但有这样的项目时是 `ALLOW_AI`；这只是客户级的显示，没有额度的项目在余额 ≤ 0 时照样停用 |
+| `ai_service_reason` | `ai_service` 为 `BLOCK_AI` 时是 `ACCOUNT_CLOSED` / `ACCOUNT_DISABLED` / `ACCOUNT_PENDING_ACTIVATION` / `BALANCE_NOT_POSITIVE` 之一，`ALLOW_AI` 时为 `null`（包括因订阅额度而放行时）。管理员动作排在余额之前：被停用且余额为负时是 `ACCOUNT_DISABLED`，有订阅额度也一样。不会出现 `PROJECT_INTEGRATION_DISABLED`：单个项目被停用不在这里体现（停用的项目也不算有额度） |
 | `low_balance_threshold` | 管理员给这个客户设的低余额提醒线：恰好 8 位小数的字符串，原样来自 `tenants.low_balance_threshold`；未设置（不提醒）为 `null` |
 | `low_balance` | 布尔：`billing_mode` 为 `PREPAID`、阈值非空、且 `balance ≤ low_balance_threshold` 时为 `true`，否则 `false` |
 
 - 恰好这 8 个键：没有钱包 `version`、`status_version`、任何内部 id。账户状态与只读标志见 `/customer/me`，这里不重复。
 - `INTERNAL_METERED_ONLY` 的客户余额通常为 0、`billing_status` 为 `SUSPENDED`，但 `ai_service` 照常是 `ALLOW_AI`：判断 AI 能不能用看 `ai_service`，不要只看 `billing_status`。
-- 余额、三个状态与阈值出自同一条查询，不会读到「余额已变、状态未变」的组合。
+- 余额、三个状态与阈值出自同一条查询，不会读到「余额已变、状态未变」的组合。「有没有订阅额度」是同一个只读会话里紧接着的另一条普通读，只影响 `ai_service` 与 `ai_service_reason`。
 - `low_balance` 的判定在后端用十进制精确比较算出（不经浮点、不在 SQL 里算），前端只看这个布尔，不自己比较金额：
   - **只有 `PREPAID` 才算**：`INTERNAL_METERED_ONLY` 恒为 `false`（阈值照常返回），与[低余额事件](#低余额事件)只对预付客户同一口径。
   - **等号算低余额**：余额恰好等于阈值时为 `true`（spec §48「at-or-below」）；高出最小单位（`0.00000001`）就是 `false`。
@@ -1083,7 +1083,8 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
   "status_version": 0,
   "created_at": "2026-09-20T08:30:00",
   "updated_at": "2026-09-20T08:30:00",
-  "wallet": { "currency": "MYR", "balance": "0.00000000", "version": 0 }
+  "wallet": { "currency": "MYR", "balance": "0.00000000", "version": 0 },
+  "allowance_projects": []
 }
 ```
 
@@ -1095,14 +1096,15 @@ AIH-TASK-020 加的（见[管理端账户状态](#管理端账户状态)），�
 | `email` | 联系邮箱，不是登录账号，不要求唯一 |
 | `billing_status` | 由余额驱动：`ACTIVE`（余额 > 0）或 `SUSPENDED`（余额 ≤ 0）。新客户余额为 0，所以是 `SUSPENDED` |
 | `billing_mode` | 默认为 `PREPAID`；Acuven 自用租户可在首次使用前受控设为 `INTERNAL_METERED_ONLY` |
-| `ai_service_enabled` | 按模式、余额和管理员账户状态计算的有效 AI 权限；内部模式免余额停用，但不免管理员禁用 |
+| `ai_service_enabled` | 按模式、余额、订阅额度和管理员账户状态计算的有效 AI 权限，客户级（项目维度按 `ENABLED` 代入）；内部模式免余额停用，但不免管理员禁用。**余额条件**是钱包为正、或内部计量、或**任一启用的项目已公布有订阅额度**（设计闸门 #952 v9 §2.4）：余额为 0 但有一个这样的项目时为 `true`。有额度也不免管理员停用：账户 `DISABLED`、`CLOSED`、`PENDING_ACTIVATION` 时仍为 `false`。只是显示口径：每个项目实际能不能调用按项目单独判定，没有额度的项目在余额 ≤ 0 时照样停用 |
+| `allowance_projects` | **仅客户详情**。启用（`integration_status = ENABLED`）且未结束的订阅已公布「有额度」的项目，每项恰好 `project_id`（项目的 `public_id`）与 `name` 两个键，最早建的在前；没有就是 `[]`。没有订阅的客户恒为 `[]`，其余字段与以前相同。停用的项目、欠费或已结束的订阅、额度已用完并经扫描公布为无的都不在里面；公布最多晚约 60 秒（设计 §2.4）。只用于显示，不进任何出站事件，也不决定通知 |
 | `account_status` | 管理员控制的账户生命周期，与 `billing_status` 互相独立：`PENDING_ACTIVATION`、`ENABLED`、`DISABLED`、`CLOSED` 之一。新客户与迁移前已有的客户都是 `ENABLED`；`ENABLED` / `DISABLED` 由账户状态接口产生（AIH-TASK-020），`CLOSED` 只由关户接口产生（AIH-TASK-213，见[管理端关户](#管理端关户)），`PENDING_ACTIVATION` 现在没有产生路径 |
 | `status_version` | 计费状态、账户状态、计费模式或该客户任一项目的集成状态每真实跃迁一次 +1，各维共用、只增不减。新客户是 0 |
 | `wallet.currency` | V1 只有 `MYR` |
 | `wallet.balance` | 8 位小数的字符串 |
 | `wallet.version` | 钱包的账本序号，新钱包是 0 |
 
-**客户列表项**：客户详情去掉 `wallet`。
+**客户列表项**：客户详情去掉 `wallet` 与 `allowance_projects`。`ai_service_enabled` 同一口径，整页的额度一次查完，不逐个客户查。
 
 响应里只有上面这些字段：不含内部自增 id、低余额阈值，也不含任何成本或毛利。
 

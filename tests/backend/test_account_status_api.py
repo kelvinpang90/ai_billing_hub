@@ -14,12 +14,14 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import inspect
 import io
 import json
 import logging
 import textwrap
 import uuid
+from decimal import Decimal
 
 import pytest
 from fastapi import FastAPI
@@ -44,7 +46,8 @@ from app.models.auth import (
     UserStatus,
 )
 from app.models.base import Base
-from app.models.tenancy import AccountStatus, Tenant
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
+from app.models.tenancy import AccountStatus, Project, Tenant
 from app.models.wallet import Wallet, WalletTransaction
 from app.services import account_status
 from app.services.auth import utc_now
@@ -67,7 +70,8 @@ CUSTOMER_FIELDS = {
     "created_at",
     "updated_at",
 }
-DETAIL_FIELDS = CUSTOMER_FIELDS | {"wallet"}
+# `allowance_projects`：设计闸门 #952 v9 §2.4（AIH-TASK-321），只在详情里。
+DETAIL_FIELDS = CUSTOMER_FIELDS | {"wallet", "allowance_projects"}
 WALLET_FIELDS = {"currency", "balance", "version"}
 ENVELOPE_FIELDS = {"success", "data", "error", "request_id"}
 
@@ -552,6 +556,76 @@ def test_detail_and_list_show_the_account_status(client, app, admin) -> None:
     for forbidden in ("low_balance_threshold", "tenant_id", "cost", "margin"):
         assert forbidden not in json.dumps(detail)
         assert forbidden not in json.dumps(listing)
+
+
+def new_project(client: TestClient, headers: dict[str, str], customer_id: str) -> dict:
+    response = client.post(
+        f"{CUSTOMERS}/{customer_id}/projects", json={"name": "Chatbot"}, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+def published_allowance(application: FastAPI, project_id: str) -> None:
+    """An ACTIVE subscription with a published allowance on the project, written directly."""
+    moment = utc_now().replace(microsecond=0)
+    ends_at = moment + dt.timedelta(days=30)
+    with application.state.session_factory() as session:
+        project = session.execute(
+            select(Project).where(Project.public_id == project_id)
+        ).scalar_one()
+        session.add(
+            ProjectSubscription(
+                public_id=str(uuid.uuid4()),
+                tenant_id=project.tenant_id,
+                project_id=project.id,
+                status=SubscriptionStatus.ACTIVE,
+                monthly_fee=Decimal(0),
+                allowance_amount=Decimal(10),
+                anchor_at=moment,
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=ends_at,
+                next_charge_at=ends_at - dt.timedelta(days=1),
+                cancel_at_period_end=False,
+                idempotency_key=f"account-status-test-{uuid.uuid4().hex}",
+                request_fingerprint="0" * 64,
+                allowance_available=True,
+                created_by=None,
+                created_at=moment,
+                updated_at=moment,
+            )
+        )
+        session.commit()
+
+
+def test_an_allowance_shows_ai_on_until_the_account_is_disabled(client, app, admin) -> None:
+    """设计闸门 #952 v9 §2.4（AIH-TASK-321）：余额 0、一个项目已公布有额度 → `ai_service_enabled`
+    为真；停用账户 → 为假，项目仍列在 `allowance_projects` 里；再启用 → 又为真。
+
+    这个口径只用于显示：两条出站事件的 `effective_status` 仍按「没有额度」算
+    （余额 0 → `BLOCK_AI`）。
+    """
+    created = new_customer(client, admin)
+    project = new_project(client, admin, created["id"])
+    published_allowance(app, project["id"])
+    listed = [{"project_id": project["id"], "name": "Chatbot"}]
+    before = client.get(f"{CUSTOMERS}/{created['id']}", headers=admin).json()["data"]
+    assert (before["wallet"]["balance"], before["billing_status"]) == ("0.00000000", "SUSPENDED")
+    assert (before["ai_service_enabled"], before["allowance_projects"]) == (True, listed)
+
+    disabled = change(client, admin, created["id"], to("DISABLED"))
+    enabled = change(client, admin, created["id"], to("ENABLED"))
+
+    assert disabled.status_code == 200, disabled.text
+    assert set(disabled.json()["data"]) == DETAIL_FIELDS
+    assert disabled.json()["data"]["ai_service_enabled"] is False
+    assert disabled.json()["data"]["allowance_projects"] == listed
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["data"]["ai_service_enabled"] is True
+    assert enabled.json()["data"]["allowance_projects"] == listed
+    payloads = [json.loads(event.payload_json) for event in events(app)]
+    assert [payload["effective_status"] for payload in payloads] == ["BLOCK_AI", "BLOCK_AI"]
 
 
 # --- 与计费状态互相独立 ------------------------------------------------------------

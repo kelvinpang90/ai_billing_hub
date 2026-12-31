@@ -8,6 +8,11 @@ AIH-TASK-110（设计闸门 #433 v2 §2「接口三」、§7）：钱包多 `low
 两个键。阈值直接写库准备数据，不经 AIH-TASK-109 的管理端接口；「同一快照」同样在
 test_wallet_repository.py。
 
+AIH-TASK-321（设计闸门 #952 v9 §2.4）：`ai_service` 的余额条件计入
+「任一启用的项目已公布有订阅额度」。
+余额 0 时：一个项目有额度、全部没有（无订阅、欠费、已结束）、有额度的项目已停用、账户停用各一例；
+订阅直接写库（subscription_world 的 `AllowanceWorld.subscribe`），MySQL 那一半用它的工厂清订阅表。
+
 账本行由真实的 `post_transaction` 与计费 worker 写入（test_usage_billing.World）：
 - SQLite：`create_all` 建表，再装上 test_usage_billing 那条代替触发器推进钱包的测试触发器；
 - MySQL：表与触发器都走迁移，需要 `BILLING_TEST_DATABASE_URL`，没设时 MySQL 那一半 skip ——
@@ -25,6 +30,7 @@ test_wallet_repository.py。
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import itertools
 import os
 import re
@@ -37,6 +43,8 @@ from sqlalchemy import create_engine, delete, event, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from subscription_world import AllowanceWorld, PeriodSpec
+from subscription_world import _mysql_factory as subscription_mysql_factory
 from test_usage_billing import (
     _SQLITE_LEDGER_TRIGGER,
     T0,
@@ -64,7 +72,8 @@ from app.models.auth import (
     UserStatus,
 )
 from app.models.base import Base
-from app.models.tenancy import AccountStatus, BillingMode, Tenant
+from app.models.subscriptions import SubscriptionStatus
+from app.models.tenancy import AccountStatus, BillingMode, IntegrationStatus, Tenant
 from app.models.usage import UsageEvent
 from app.models.wallet import (
     REFERENCE_TYPE_FOR,
@@ -412,6 +421,18 @@ def mysql_portal(monkeypatch, tmp_path) -> Iterator[Portal]:
     yield from _portal(_mysql_factory(monkeypatch), tmp_path)
 
 
+@pytest.fixture(params=["sqlite", "mysql"])
+def subscribed(request, monkeypatch, tmp_path) -> Iterator[Portal]:
+    """Like `both`, but MySQL also truncates the subscription tables (AIH-TASK-321).
+
+    订阅与账期引用租户和项目，MySQL 上用 subscription_world 的工厂：前后先清这几张表，再清场。
+    """
+    factories = (
+        subscription_mysql_factory(monkeypatch) if request.param == "mysql" else _sqlite_factory()
+    )
+    yield from _portal(factories, tmp_path)
+
+
 def five_rows(portal: Portal) -> tuple[Tenancy, list[str]]:
     """Sequences 1–5: AI usage, credit adjustment, debit adjustment, system correction, AI usage.
 
@@ -635,6 +656,104 @@ def test_an_internal_metered_tenant_is_allowed_at_a_zero_balance(both: Portal) -
         "low_balance_threshold": None,
         "low_balance": False,
     }
+
+
+# --- 订阅额度（设计闸门 #952 v9 §2.4，AIH-TASK-321） ------------------------------------------
+# 租户级显示：任一启用的项目已公布有额度，余额条件就算满足。
+# 订阅直接写库（AllowanceWorld.subscribe），`ACTIVE` 的已公布有额度，
+# `PAST_DUE` / `ENDED` 的没有。余额都是 0。
+
+ALLOWANCE_PERIOD = PeriodSpec(T0, T0 + dt.timedelta(days=30), Decimal(10))
+
+
+def _with_crm(portal: Portal) -> tuple[Tenancy, Tenancy]:
+    """A customer with two projects: the first one's `Chatbot` and a second `CRM`."""
+    chatbot = portal.tenant()
+    crm = portal.world.project(chatbot.public_id, "CRM")
+    return chatbot, crm
+
+
+def test_one_project_with_an_allowance_allows_ai_at_a_zero_balance(subscribed: Portal) -> None:
+    """余额 0、两个项目里只有一个有额度 → `ALLOW_AI`，原因为空；钱包其余字段不变。只读。"""
+    chatbot, _crm = _with_crm(subscribed)
+    AllowanceWorld(subscribed.world).subscribe(chatbot, ALLOWANCE_PERIOD)
+    headers = subscribed.customer(chatbot)
+    before = subscribed.footprint()
+
+    data = subscribed.wallet(headers)
+
+    assert data == {
+        "currency": "MYR",
+        "balance": "0.00000000",
+        "billing_mode": "PREPAID",
+        "billing_status": "SUSPENDED",
+        "ai_service": "ALLOW_AI",
+        "ai_service_reason": None,
+        "low_balance_threshold": None,
+        "low_balance": False,
+    }
+    assert subscribed.footprint() == before
+
+
+@pytest.mark.parametrize(
+    "status", [None, SubscriptionStatus.PAST_DUE, SubscriptionStatus.ENDED], ids=str
+)
+def test_no_project_with_an_allowance_blocks_ai_at_a_zero_balance(
+    subscribed: Portal, status: SubscriptionStatus | None
+) -> None:
+    """没有订阅、欠费、已结束：都没有额度，与以前相同（`BALANCE_NOT_POSITIVE`）。"""
+    chatbot, crm = _with_crm(subscribed)
+    if status is not None:
+        AllowanceWorld(subscribed.world).subscribe(crm, ALLOWANCE_PERIOD, status=status)
+    headers = subscribed.customer(chatbot)
+
+    data = subscribed.wallet(headers)
+
+    assert (data["billing_status"], data["ai_service"], data["ai_service_reason"]) == (
+        "SUSPENDED",
+        "BLOCK_AI",
+        "BALANCE_NOT_POSITIVE",
+    )
+
+
+def test_an_allowance_on_a_disabled_project_does_not_count(subscribed: Portal) -> None:
+    """有额度的项目已停用：不算；别的客户的额度也不算到自己头上（INV-8）。"""
+    chatbot, _crm = _with_crm(subscribed)
+    world = AllowanceWorld(subscribed.world)
+    world.subscribe(chatbot, ALLOWANCE_PERIOD)
+    world.set_project_status(chatbot, IntegrationStatus.DISABLED)
+    theirs = subscribed.tenant()
+    world.subscribe(theirs, ALLOWANCE_PERIOD)
+    headers = subscribed.customer(chatbot)
+    their_headers = subscribed.customer(theirs)
+
+    data = subscribed.wallet(headers)
+    their_data = subscribed.wallet(their_headers)
+
+    assert (data["ai_service"], data["ai_service_reason"]) == ("BLOCK_AI", "BALANCE_NOT_POSITIVE")
+    assert (their_data["ai_service"], their_data["ai_service_reason"]) == ("ALLOW_AI", None)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (AccountStatus.DISABLED, "ACCOUNT_DISABLED"),
+        (AccountStatus.CLOSED, "ACCOUNT_CLOSED"),
+        (AccountStatus.PENDING_ACTIVATION, "ACCOUNT_PENDING_ACTIVATION"),
+    ],
+)
+def test_an_allowance_never_lifts_an_account_block(
+    subscribed: Portal, status: AccountStatus, reason: str
+) -> None:
+    """有额度也不能绕过管理员的停用：原因码照旧是账户的那一个。"""
+    chatbot = subscribed.tenant()
+    AllowanceWorld(subscribed.world).subscribe(chatbot, ALLOWANCE_PERIOD)
+    subscribed.set_account_status(chatbot, status)
+    headers = subscribed.customer(chatbot)
+
+    data = subscribed.wallet(headers)
+
+    assert (data["ai_service"], data["ai_service_reason"]) == ("BLOCK_AI", reason)
 
 
 # --- 低余额（设计闸门 #433 v2 §2「接口三」、§7） ---------------------------------------------

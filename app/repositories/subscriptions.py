@@ -38,11 +38,16 @@
 
 **低余额邮件**（设计闸门 #952 v9 §2.6，AIH-TASK-320）：`has_enabled_allowance` 也是结算事务里的
 普通读，读的是结算那一刻已公布的值（设计写明「结算这条事件时读」）。
+
+**租户级显示**（设计闸门 #952 v9 §2.4，AIH-TASK-321）：`allowance_projects`（客户详情）与
+`tenants_with_enabled_allowance`（客户列表，一页一次）与 `has_enabled_allowance` 同一口径：启用的
+项目、未结束的订阅、已公布有额度。普通读，只用于显示，不进出站事件与放行判定。
 """
 
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Collection
 
 from sqlalchemy import ColumnElement, SQLColumnExpression, and_, case, func, or_, select
 from sqlalchemy.orm import Session
@@ -141,6 +146,46 @@ def has_enabled_allowance(session: Session, tenant_id: int) -> bool:
         .limit(1)
     )
     return session.execute(statement).first() is not None
+
+
+def allowance_projects(session: Session, tenant_id: int) -> list[tuple[str, str]]:
+    """`(project public_id, name)` of the tenant's enabled projects with a published allowance.
+
+    租户级显示（设计闸门 #952 v9 §2.4，AIH-TASK-321）：客户详情的 `allowance_projects`，与
+    `has_enabled_allowance` 同一口径。按项目的内部 id 升序（最早建的在前）。A plain read.
+    ⚠️ 只用于显示：不进出站事件、不决定放行与通知。
+    """
+    statement = (
+        select(Project.public_id, Project.name)
+        .join(ProjectSubscription, open_subscription_of(Project.tenant_id, Project.id))
+        .where(
+            Project.tenant_id == tenant_id,
+            Project.integration_status == IntegrationStatus.ENABLED,
+            ProjectSubscription.allowance_available.is_(True),
+        )
+        .order_by(Project.id)
+    )
+    return [(str(public_id), str(name)) for public_id, name in session.execute(statement)]
+
+
+def tenants_with_enabled_allowance(session: Session, tenant_ids: Collection[int]) -> set[int]:
+    """Which of `tenant_ids` have an enabled project with a published allowance, in one read.
+
+    客户列表（AIH-TASK-321）用它一次取完一页，语句数不随客户数增加。空集合不查库。A plain read.
+    """
+    if not tenant_ids:
+        return set()
+    statement = (
+        select(Project.tenant_id)
+        .join(ProjectSubscription, open_subscription_of(Project.tenant_id, Project.id))
+        .where(
+            Project.tenant_id.in_(list(tenant_ids)),
+            Project.integration_status == IntegrationStatus.ENABLED,
+            ProjectSubscription.allowance_available.is_(True),
+        )
+        .distinct()
+    )
+    return {int(tenant_id) for tenant_id in session.execute(statement).scalars()}
 
 
 def get_by_idempotency_key(session: Session, idempotency_key: str) -> ProjectSubscription | None:
@@ -312,6 +357,7 @@ __all__ = [
     "allowance_available",
     "allowance_before_version",
     "allowance_by_project",
+    "allowance_projects",
     "count_open_subscriptions",
     "get_by_idempotency_key",
     "get_open_subscription",
@@ -324,4 +370,5 @@ __all__ = [
     "open_subscription_of",
     "sweep_candidates",
     "tenant_has_subscription",
+    "tenants_with_enabled_allowance",
 ]

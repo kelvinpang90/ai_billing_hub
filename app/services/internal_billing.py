@@ -96,7 +96,7 @@ def enable_internal_metering(
         if tenant.account_status is AccountStatus.CLOSED:
             raise AccountClosed
         if tenant.billing_mode is BillingMode.INTERNAL_METERED_ONLY:
-            return customer_detail(tenant, wallet)
+            return _detail(session, tenant, wallet)
         existing_usage = session.execute(
             select(UsageEvent.id)
             .where(UsageEvent.tenant_id == tenant.id)
@@ -157,7 +157,17 @@ def enable_internal_metering(
             after_state={"billing_mode": BillingMode.INTERNAL_METERED_ONLY.value},
             reason=reason,
         )
-        return customer_detail(tenant, wallet)
+        return _detail(session, tenant, wallet)
+
+
+def _detail(session: Session, tenant: Tenant, wallet: Wallet) -> CustomerDetail:
+    """The customer detail with the tenant-level display of the allowance (design #952 v9 §2.4).
+
+    ⚠️ 只用于显示：普通读，在钱包锁与租户锁之后才读；出站事件仍传 `allowance_available=False`。
+    """
+    return customer_detail(
+        tenant, wallet, subscription_repository.allowance_projects(session, tenant.id)
+    )
 
 
 def _mode_event(tenant: Tenant, payload: dict[str, object], now: dt.datetime) -> DomainOutbox:

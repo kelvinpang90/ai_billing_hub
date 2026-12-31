@@ -11,6 +11,8 @@ Design gate #707 v4 §2「接口」, the §7 rows of AIH-TASK-213.
 - **`close`**：200（状态、版本、`status_changed_at`、审计带去空白的原因、一条出站事件）、
   已关户 200 不写、各 409（各自什么都不写）、404、
   422（缺原因、空白、256 码点、多余字段 `account_status`，且 422 先于 404）、没有钱包 500；
+- **客户详情的额度显示**（设计闸门 #952 v9 §2.4，AIH-TASK-321）：关户后 `allowance_projects` 为空；
+  账户停用时有额度的项目照常列出，`ai_service_enabled` 仍为假；
 - **账户状态接口不变**：`CLOSED` 作目标 422，从 `CLOSED` 出发 409；
 - **余额边界**：余额 0 与 `0.00000001` 时 `balance` 为 `"0.00000000"` 与 `"0.00000001"`，
   后者 `blockers` 含 `ACCOUNT_CLOSURE_BALANCE_NOT_ZERO`。
@@ -103,6 +105,8 @@ DETAIL_FIELDS = {
     "created_at",
     "updated_at",
     "wallet",
+    # 设计闸门 #952 v9 §2.4（AIH-TASK-321）。
+    "allowance_projects",
 }
 
 TRANSITION_INVALID = "ACCOUNT_STATUS_TRANSITION_INVALID"
@@ -453,6 +457,8 @@ def test_closing_returns_the_closed_customer(client, admin, world) -> None:
     assert data["ai_service_enabled"] is False
     assert data["status_version"] == version + 1
     assert data["wallet"]["balance"] == "0.00000000"
+    # 没有订阅：除多了空列表外与以前相同（设计闸门 #952 v9 §2.4）。
+    assert data["allowance_projects"] == []
     row = world.tenant_row(tenant)
     assert (row.account_status, row.status_changed_at) == (AccountStatus.CLOSED, CLOSE_AT)
     [audit] = status_audits(world, tenant)
@@ -569,7 +575,27 @@ def test_an_ended_subscription_lets_the_account_close(client, admin, world) -> N
     response = client.post(close_url(tenant.public_id), json={"reason": REASON}, headers=admin)
 
     assert response.status_code == 200, response.text
-    assert response.json()["data"]["account_status"] == "CLOSED"
+    closed_detail = response.json()["data"]
+    assert closed_detail["account_status"] == "CLOSED"
+    # 已结束的订阅不算有额度（AIH-TASK-321）。
+    assert (closed_detail["allowance_projects"], closed_detail["ai_service_enabled"]) == ([], False)
+
+
+def test_a_disabled_account_with_an_allowance_still_shows_ai_off(client, admin, world) -> None:
+    """设计闸门 #952 v9 §2.4：有额度也不能绕过管理员的停用。被拒的关户之后读详情：项目列在
+    `allowance_projects` 里，`ai_service_enabled` 仍为假。"""
+    tenant = disabled(world)
+    add_subscription(world, tenant, SubscriptionStatus.ACTIVE)
+    refused = client.post(close_url(tenant.public_id), json={"reason": REASON}, headers=admin)
+    assert (refused.status_code, error_code(refused)) == (409, SUBSCRIPTION_OPEN)
+
+    detail = client.get(f"{CUSTOMERS}/{tenant.public_id}", headers=admin).json()["data"]
+
+    assert set(detail) == DETAIL_FIELDS
+    assert detail["allowance_projects"] == [
+        {"project_id": tenant.project_public_id, "name": "Chatbot"}
+    ]
+    assert (detail["account_status"], detail["ai_service_enabled"]) == ("DISABLED", False)
 
 
 def test_closing_an_unknown_customer_is_404(client, admin, world) -> None:
