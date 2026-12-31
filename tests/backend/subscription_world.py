@@ -1,7 +1,8 @@
 """Shared world of the subscription allowance tests (design gate #952 v9, AIH-TASK-312).
 
 test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻结时钟）加上**直接写库**的订阅与账期
-（`subscribe`），以及经开通服务的 `open`（AIH-TASK-313）与读回的帮手：订阅、账期、
+（`subscribe`），经开通服务的 `open`（AIH-TASK-313）、经改条款、取消、撤回服务的 `terms`、
+`cancel`、`withdraw`（AIH-TASK-314），以及读回的帮手：订阅、账期、
 变化历史、月费账本行、订阅审计。fixture 在 tests/backend/conftest.py 里注册：
 
 - `allowance_world`：SQLite 与真 MySQL 各一遍；
@@ -44,12 +45,21 @@ from app.models.wallet import ReferenceType, TransactionType, Wallet, WalletTran
 from app.repositories import wallet as wallet_repository
 from app.services.auth import RequestContext
 from app.services.subscription_events import EVENT_SUBSCRIPTION_CHANGED
-from app.services.subscriptions import ENTITY_SUBSCRIPTION, OpenedSubscription, open_subscription
+from app.services.subscriptions import (
+    ENTITY_SUBSCRIPTION,
+    OpenedSubscription,
+    SubscriptionView,
+    cancel_subscription,
+    change_terms,
+    open_subscription,
+    withdraw_cancel,
+)
 
 DAY = dt.timedelta(days=1)
 FEE = Decimal("30")
 ALLOWANCE = Decimal("10")
 OPEN_REASON = "Fictional subscription opened for a test"
+CHANGE_REASON = "Fictional subscription change for a test"
 OPEN_CONTEXT = RequestContext(ip_address="203.0.113.31", user_agent="subscription-test")
 
 _SUBSCRIPTION_TABLES = (
@@ -201,6 +211,71 @@ class AllowanceWorld:
             context=OPEN_CONTEXT,
             clock=self.clock,
         )
+
+    # -- changing through the service (AIH-TASK-314) --
+
+    def terms(
+        self,
+        tenant: Any,
+        *,
+        fee: str | Decimal | None = None,
+        allowance: str | Decimal | None = None,
+        reason: str = CHANGE_REASON,
+        actor: User | None = None,
+    ) -> SubscriptionView:
+        """`change_terms` for the tenant's project; `None` leaves that term out of the request."""
+        return change_terms(
+            self.factory,
+            actor=actor if actor is not None else self.admin,
+            customer_id=tenant.public_id,
+            project_id=tenant.project_public_id,
+            monthly_fee=None if fee is None else Decimal(fee),
+            allowance_amount=None if allowance is None else Decimal(allowance),
+            reason=reason,
+            context=OPEN_CONTEXT,
+            clock=self.clock,
+        )
+
+    def cancel(
+        self, tenant: Any, *, reason: str = CHANGE_REASON, actor: User | None = None
+    ) -> SubscriptionView:
+        return cancel_subscription(
+            self.factory,
+            actor=actor if actor is not None else self.admin,
+            customer_id=tenant.public_id,
+            project_id=tenant.project_public_id,
+            reason=reason,
+            context=OPEN_CONTEXT,
+            clock=self.clock,
+        )
+
+    def withdraw(
+        self, tenant: Any, *, reason: str = CHANGE_REASON, actor: User | None = None
+    ) -> SubscriptionView:
+        return withdraw_cancel(
+            self.factory,
+            actor=actor if actor is not None else self.admin,
+            customer_id=tenant.public_id,
+            project_id=tenant.project_public_id,
+            reason=reason,
+            context=OPEN_CONTEXT,
+            clock=self.clock,
+        )
+
+    def make_past_due(self, subscription_public_id: str, at: dt.datetime) -> None:
+        """Write the row the way the scan's `PAST_DUE` transition leaves it (AIH-TASK-316)."""
+        with self.factory() as session:
+            session.execute(
+                update(ProjectSubscription)
+                .where(ProjectSubscription.public_id == subscription_public_id)
+                .values(
+                    status=SubscriptionStatus.PAST_DUE,
+                    allowance_available=False,
+                    past_due_at=at,
+                    updated_at=at,
+                )
+            )
+            session.commit()
 
     # -- reading back --
 

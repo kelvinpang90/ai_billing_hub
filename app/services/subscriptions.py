@@ -1,7 +1,7 @@
-"""Opening a project subscription, and the two writers it shares.
+"""Opening, re-pricing and cancelling a project subscription, and the two writers they share.
 
-设计闸门 #952 v9，AIH-TASK-313（S6b 的第一半）：管理员开通（§4「开通的步骤」），
-以及两个共用函数。
+设计闸门 #952 v9，S6b：AIH-TASK-313 是管理员开通（§4「开通的步骤」）与两个共用函数，
+AIH-TASK-314 是改条款、取消与撤回（见下）。
 
 - `publish_allowance`：公布「本项目有没有额度」（§2.4「谁来改它」）。值没变就
   什么都不写；变了就在调用方已持有的租户行锁内，经 `bump_status_version` 推进
@@ -35,8 +35,26 @@
 判不出来就原样抛出。同一客户的开通由钱包锁串行，这条路只在不同客户用了同一个
 键时才走到。锁等待超时与死锁（`OperationalError`）不重试，同键重发即可。
 
+**改条款、取消、撤回**（`change_terms`、`cancel_subscription`、`withdraw_cancel`，
+AIH-TASK-314，§2.5、§4）：
+
+0. 请求先校验（原因必填，改条款的月费、额度至少给一个），再用单独的只读事务解析
+   客户与项目（否则 404）；
+1. 主事务，隔离级别同开通。按「订阅 → 钱包 → 账期 → 租户 → 项目」加锁：
+   `FOR UPDATE` 该项目未结束的那份订阅（没有：有过订阅 409 `SUBSCRIPTION_ENDED`，
+   从没有过 404 `SUBSCRIPTION_NOT_FOUND`；等锁期间被结束了也是 409
+   `SUBSCRIPTION_ENDED`）→ 钱包 → 这份订阅未到期的账期 → 租户 → 项目（`FOR SHARE`）；
+2. 与现状相同就什么都不写、返回现在的状态；否则改订阅行并写一条审计：
+   - 改条款（`ACTIVE`、`PAST_DUE`）：只改订阅行的月费与额度，已有账期不动，所以从
+     下一次收费起生效（下一期已提前收费时从再下一期起，恢复时从恢复那一期起）；
+   - `ACTIVE` 时取消、撤回：只改 `cancel_at_period_end`，到期由扫描结束；
+   - `PAST_DUE` 时取消：转 `ENDED`、写 `ended_at`、清空 `next_charge_at`，
+     `cancel_at_period_end` 不变；只写 `SUBSCRIPTION_STATUS_CHANGED` 审计与一行
+     `SUBSCRIPTION_ENDED` 通知事件。欠费的订阅本来就没有额度，公布值不变、不推进版本；
+   - `PAST_DUE` 时撤回：409 `SUBSCRIPTION_STATE_CONFLICT`。
+
 ⚠️ 管理员开通时 `created_by` 必填：`actor` 没有 id 就拒绝（列允许为空，是给
-自助接口留的）。
+自助接口留的）。改条款、取消、撤回同样要有 id 的管理员（审计记操作者）。
 ⚠️ 时间一律由 `clock` 注入，拿到锁之后才取、截到整秒。不写日志；错误消息不带
 金额。全程 `Decimal`。
 """
@@ -155,6 +173,39 @@ class SubscriptionNotEligible(AppError):
         super().__init__(
             "The customer or the project cannot be charged for a subscription.",
             code="SUBSCRIPTION_NOT_ELIGIBLE",
+            http_status=409,
+        )
+
+
+class SubscriptionNotFound(AppError):
+    """The project has never had a subscription."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The project has no subscription.",
+            code="SUBSCRIPTION_NOT_FOUND",
+            http_status=404,
+        )
+
+
+class SubscriptionEnded(AppError):
+    """The project has had subscriptions, but none that is not `ENDED`."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The project's subscription has ended.",
+            code="SUBSCRIPTION_ENDED",
+            http_status=409,
+        )
+
+
+class SubscriptionStateConflict(AppError):
+    """The current status does not allow the action, e.g. withdrawing a cancel when past due."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The subscription's status does not allow this action.",
+            code="SUBSCRIPTION_STATE_CONFLICT",
             http_status=409,
         )
 
@@ -603,6 +654,17 @@ def _resolve(session: Session, customer_id: str, project_id: str) -> tuple[int, 
     return int(tenant.id), int(project.id)
 
 
+def _read_committed(session: Session) -> None:
+    """`READ COMMITTED` for this transaction on MySQL (written as app/services/usage_rebill.py).
+
+    ⚠️ 必须是本会话的第一句：`execution_options` 只在为本事务取连接时生效一次。只在 mysql
+    方言上设（SQLite 方言不接受，也没有行锁与快照问题）；归还连接时隔离级别还原，不泄漏到
+    连接池。
+    """
+    if session.get_bind().dialect.name == "mysql":
+        session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+
+
 def _lock_project_shared(session: Session, tenant_id: int, project_id: int) -> Project:
     """`SELECT … FOR SHARE` the project under this tenant only (INV-8); SQLite ignores it."""
     statement = (
@@ -654,11 +716,8 @@ def _open_once(
     clock: Clock,
 ) -> OpenedSubscription:
     with session_scope(session_factory) as session:
-        # 第 1 步。⚠️ 必须是本会话的第一句：`execution_options` 只在为本事务
-        # 取连接时生效一次。只在 mysql 方言上设（SQLite 方言不接受，也没有行锁
-        # 与快照问题）；归还连接时隔离级别还原，不泄漏到连接池。
-        if session.get_bind().dialect.name == "mysql":
-            session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+        # 第 1 步。
+        _read_committed(session)
         # 钱包 → 租户 → 项目（共享）。同一客户的开通、扫描与扣款由钱包锁串行。
         wallet = lock_wallet(session, tenant_id)
         tenant = lock_tenant(session, tenant_id)
@@ -739,20 +798,339 @@ def _open_once(
     return OpenedSubscription(subscription=view, created=True)
 
 
+# --- 改条款、取消、撤回 -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Locked:
+    """What one change holds: subscription → wallet → (periods →) tenant → project, locked."""
+
+    subscription: ProjectSubscription
+    wallet: Wallet
+    tenant: Tenant
+    project: Project
+    now: dt.datetime
+
+
+# 在锁内改订阅行并写审计；与现状相同时什么都不写。
+type _Apply = Callable[[Session, _Locked], None]
+
+
+def _check_admin(actor: User) -> None:
+    if actor is None or actor.id is None:
+        raise ValueError("an admin change must name its actor")
+    if actor.role is not UserRole.ADMIN:
+        raise PermissionError("admin required")
+
+
+def _checked_reason(reason: object, bad: list[str]) -> str:
+    trimmed = reason.strip() if isinstance(reason, str) else ""
+    if not 1 <= len(trimmed) <= REASON_LENGTH:
+        bad.append("reason")
+    return trimmed
+
+
+def _change(
+    session_factory: sessionmaker[Session],
+    *,
+    customer_id: str,
+    project_id: str,
+    clock: Clock,
+    apply: _Apply,
+) -> SubscriptionView:
+    """模块说明「改条款、取消、撤回」的第 0 步（解析）与第 1 步（加锁），再交给 `apply`。"""
+    with session_factory() as session:
+        tenant_id, project_row_id = _resolve(session, customer_id, project_id)
+        session.rollback()
+
+    with session_scope(session_factory) as session:
+        _read_committed(session)
+        # 订阅 → 钱包 → 账期 → 租户 → 项目（共享），与扫描同一条次序。
+        subscription = subscription_repository.lock_open_subscription(
+            session, tenant_id, project_row_id
+        )
+        if subscription is None or subscription.status is SubscriptionStatus.ENDED:
+            if subscription is not None or subscription_repository.has_subscription(
+                session, tenant_id, project_row_id
+            ):
+                raise SubscriptionEnded
+            raise SubscriptionNotFound
+        wallet = lock_wallet(session, tenant_id)
+        if wallet is None:
+            # 每个客户建档时就有钱包（create_wallet），有订阅的客户不会没有。
+            raise ValueError("a subscribed customer has no wallet")
+        # 订阅与钱包锁之后取时间、截到整秒：之后读到的状态都不早于它。
+        now = clock().replace(microsecond=0)
+        subscription_repository.lock_unexpired_periods(session, subscription, now)
+        tenant = lock_tenant(session, tenant_id)
+        project = _lock_project_shared(session, tenant_id, project_row_id)
+
+        apply(
+            session,
+            _Locked(
+                subscription=subscription, wallet=wallet, tenant=tenant, project=project, now=now
+            ),
+        )
+        view = subscription_view(subscription, project.public_id)
+    # `session_scope` 在这里提交。
+    return view
+
+
+def change_terms(
+    session_factory: sessionmaker[Session],
+    *,
+    actor: User,
+    customer_id: str,
+    project_id: str,
+    monthly_fee: Decimal | None,
+    allowance_amount: Decimal | None,
+    reason: str,
+    context: RequestContext,
+    clock: Clock,
+) -> SubscriptionView:
+    """Change the fee and/or allowance the next charge uses; return the current state.
+
+    `ACTIVE`、`PAST_DUE` 都可以改。`None` 表示没给，另一个不变；都没给是 422。给的值与现在
+    相同时不写库、不写审计。只改订阅行：已收费的账期（含已提前收费的下一期）不动。
+    """
+    _check_admin(actor)
+    bad: list[str] = []
+    fee: Decimal | None = None
+    allowance: Decimal | None = None
+    if monthly_fee is None and allowance_amount is None:
+        bad.extend(("monthly_fee", "allowance_amount"))
+    if monthly_fee is not None:
+        fee = _money(monthly_fee, positive=False)
+        if fee is None:
+            bad.append("monthly_fee")
+    if allowance_amount is not None:
+        allowance = _money(allowance_amount, positive=True)
+        if allowance is None:
+            bad.append("allowance_amount")
+    trimmed = _checked_reason(reason, bad)
+    if bad:
+        raise SubscriptionRequestInvalid(*bad)
+
+    def apply(session: Session, locked: _Locked) -> None:
+        subscription = locked.subscription
+        before: dict[str, object] = {}
+        after: dict[str, object] = {}
+        if fee is not None and fee != subscription.monthly_fee:
+            before["monthly_fee"] = money_text(subscription.monthly_fee)
+            after["monthly_fee"] = money_text(fee)
+            subscription.monthly_fee = fee
+        if allowance is not None and allowance != subscription.allowance_amount:
+            before["allowance_amount"] = money_text(subscription.allowance_amount)
+            after["allowance_amount"] = money_text(allowance)
+            subscription.allowance_amount = allowance
+        if not after:
+            return
+        subscription.updated_at = locked.now
+        record_audit(
+            session,
+            action=AuditAction.SUBSCRIPTION_TERMS_CHANGED,
+            context=context,
+            now=locked.now,
+            actor=actor,
+            entity_type=ENTITY_SUBSCRIPTION,
+            entity_id=subscription.public_id,
+            before_state=before,
+            after_state=after,
+            reason=trimmed,
+        )
+        session.flush()
+
+    return _change(
+        session_factory, customer_id=customer_id, project_id=project_id, clock=clock, apply=apply
+    )
+
+
+def cancel_subscription(
+    session_factory: sessionmaker[Session],
+    *,
+    actor: User,
+    customer_id: str,
+    project_id: str,
+    reason: str,
+    context: RequestContext,
+    clock: Clock,
+) -> SubscriptionView:
+    """Cancel at period end (`ACTIVE`), or end a `PAST_DUE` subscription now; return the state.
+
+    `ACTIVE`：只把 `cancel_at_period_end` 设为真，已是真就不写库。`PAST_DUE`：见模块说明。
+    """
+    _check_admin(actor)
+    bad: list[str] = []
+    trimmed = _checked_reason(reason, bad)
+    if bad:
+        raise SubscriptionRequestInvalid(*bad)
+
+    def apply(session: Session, locked: _Locked) -> None:
+        subscription = locked.subscription
+        if subscription.status is SubscriptionStatus.PAST_DUE:
+            _end_past_due(session, locked, actor=actor, context=context, reason=trimmed)
+            return
+        if subscription.cancel_at_period_end:
+            return
+        _set_cancel_flag(
+            session,
+            locked,
+            True,
+            action=AuditAction.SUBSCRIPTION_CANCEL_REQUESTED,
+            actor=actor,
+            context=context,
+            reason=trimmed,
+        )
+
+    return _change(
+        session_factory, customer_id=customer_id, project_id=project_id, clock=clock, apply=apply
+    )
+
+
+def withdraw_cancel(
+    session_factory: sessionmaker[Session],
+    *,
+    actor: User,
+    customer_id: str,
+    project_id: str,
+    reason: str,
+    context: RequestContext,
+    clock: Clock,
+) -> SubscriptionView:
+    """Withdraw a cancel before it takes effect (`ACTIVE` only); return the current state.
+
+    没申请过取消就不写库。`PAST_DUE` 时 409 `SUBSCRIPTION_STATE_CONFLICT`。
+    """
+    _check_admin(actor)
+    bad: list[str] = []
+    trimmed = _checked_reason(reason, bad)
+    if bad:
+        raise SubscriptionRequestInvalid(*bad)
+
+    def apply(session: Session, locked: _Locked) -> None:
+        subscription = locked.subscription
+        if subscription.status is not SubscriptionStatus.ACTIVE:
+            raise SubscriptionStateConflict
+        if not subscription.cancel_at_period_end:
+            return
+        _set_cancel_flag(
+            session,
+            locked,
+            False,
+            action=AuditAction.SUBSCRIPTION_CANCEL_WITHDRAWN,
+            actor=actor,
+            context=context,
+            reason=trimmed,
+        )
+
+    return _change(
+        session_factory, customer_id=customer_id, project_id=project_id, clock=clock, apply=apply
+    )
+
+
+def _set_cancel_flag(
+    session: Session,
+    locked: _Locked,
+    value: bool,
+    *,
+    action: AuditAction,
+    actor: User,
+    context: RequestContext,
+    reason: str,
+) -> None:
+    subscription = locked.subscription
+    subscription.cancel_at_period_end = value
+    subscription.updated_at = locked.now
+    record_audit(
+        session,
+        action=action,
+        context=context,
+        now=locked.now,
+        actor=actor,
+        entity_type=ENTITY_SUBSCRIPTION,
+        entity_id=subscription.public_id,
+        before_state={"cancel_at_period_end": not value},
+        after_state={"cancel_at_period_end": value},
+        reason=reason,
+    )
+    session.flush()
+
+
+def _end_past_due(
+    session: Session,
+    locked: _Locked,
+    *,
+    actor: User,
+    context: RequestContext,
+    reason: str,
+) -> None:
+    """`PAST_DUE` → `ENDED` (§4): `ended_at`, no `next_charge_at`, one audit, one notice event.
+
+    `cancel_at_period_end` 不变。公布值本来就是假（CHECK），所以不推进版本、不写变化历史，
+    通知事件的两个公布值键为 `None`（§2.6）。
+    """
+    subscription = locked.subscription
+    now = locked.now
+    before: dict[str, object] = {"status": SubscriptionStatus.PAST_DUE.value, "ended_at": None}
+    after: dict[str, object] = {"status": SubscriptionStatus.ENDED.value, "ended_at": _iso(now)}
+    if subscription.next_charge_at is not None:
+        before["next_charge_at"] = _iso(subscription.next_charge_at)
+        after["next_charge_at"] = None
+    subscription.status = SubscriptionStatus.ENDED
+    subscription.ended_at = now
+    subscription.next_charge_at = None
+    subscription.updated_at = now
+    session.flush()
+    record_audit(
+        session,
+        action=AuditAction.SUBSCRIPTION_STATUS_CHANGED,
+        context=context,
+        now=now,
+        actor=actor,
+        entity_type=ENTITY_SUBSCRIPTION,
+        entity_id=subscription.public_id,
+        before_state=before,
+        after_state=after,
+        reason=reason,
+    )
+    subscription_events.add_subscription_changed(
+        session,
+        tenant=locked.tenant,
+        project_public_id=locked.project.public_id,
+        notice=NotificationType.SUBSCRIPTION_ENDED,
+        balance=locked.wallet.balance,
+        allowance_available=None,
+        status_version=None,
+        now=now,
+    )
+    session.flush()
+
+
+def _iso(moment: dt.datetime) -> str:
+    """A naive UTC moment to the second, as the audit states write it."""
+    return moment.replace(microsecond=0).isoformat()
+
+
 __all__ = [
     "ENTITY_SUBSCRIPTION",
     "SYSTEM_CONTEXT",
     "OpenedSubscription",
     "SubscriptionAlreadyOpen",
+    "SubscriptionEnded",
     "SubscriptionIdempotencyConflict",
     "SubscriptionInsufficientBalance",
     "SubscriptionNotEligible",
+    "SubscriptionNotFound",
     "SubscriptionRequestInvalid",
+    "SubscriptionStateConflict",
     "SubscriptionView",
+    "cancel_subscription",
+    "change_terms",
     "charge_period",
     "check_chargeable",
     "open_subscription",
     "publish_allowance",
     "request_fingerprint",
     "subscription_view",
+    "withdraw_cancel",
 ]

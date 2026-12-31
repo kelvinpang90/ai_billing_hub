@@ -376,9 +376,19 @@ class AuditAction(enum.StrEnum):
     # `SUBSCRIPTION_ALLOWANCE_CHANGED` 与公布值、`status_version`、变化历史与
     # `tenant.subscription_changed` 同一事务，只在公布值真的变化时写，前后状态只有
     # `allowance_available`；扫描写的行没有操作者、原因为空。
-    # 其余四个订阅动作由各自的任务加。
     SUBSCRIPTION_OPENED = "SUBSCRIPTION_OPENED"
     SUBSCRIPTION_ALLOWANCE_CHANGED = "SUBSCRIPTION_ALLOWANCE_CHANGED"
+    # AIH-TASK-314（同上 §2.5、§4）：改条款、取消、撤回，写入方同上，操作者为管理员、原因必填，
+    # 与订阅行的改动同一事务；与现状相同的请求不写。前后状态只含这次变化的字段：
+    # `SUBSCRIPTION_TERMS_CHANGED` 是变了的 `monthly_fee` / `allowance_amount`（定点字符串）；
+    # `SUBSCRIPTION_CANCEL_REQUESTED` / `SUBSCRIPTION_CANCEL_WITHDRAWN` 只有
+    # `cancel_at_period_end`。`SUBSCRIPTION_STATUS_CHANGED` 是状态跃迁：取消欠费的订阅时一行
+    # （`status` 与 `ended_at`，`next_charge_at` 原来不为空时也在内），不另写取消的那一行；
+    # 扫描改状态时由 AIH-TASK-316 写，没有操作者、原因为空。
+    SUBSCRIPTION_TERMS_CHANGED = "SUBSCRIPTION_TERMS_CHANGED"
+    SUBSCRIPTION_CANCEL_REQUESTED = "SUBSCRIPTION_CANCEL_REQUESTED"
+    SUBSCRIPTION_CANCEL_WITHDRAWN = "SUBSCRIPTION_CANCEL_WITHDRAWN"
+    SUBSCRIPTION_STATUS_CHANGED = "SUBSCRIPTION_STATUS_CHANGED"
 
 
 class AuditLog(Base):
