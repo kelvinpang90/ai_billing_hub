@@ -18040,7 +18040,7 @@ tasks:
     title: 还有未结束订阅的客户不能关户，有过订阅的客户不能改成只计量
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S6c：两个现有服务加前置条件。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-313
     acceptance_criteria:
