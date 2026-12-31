@@ -1,7 +1,8 @@
 """Shared world of the subscription allowance tests (design gate #952 v9, AIH-TASK-312).
 
-test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻结时钟）加上**直接写库**的订阅与账期：
-开通与续期的服务是别的任务交付的，这里只写行。fixture 在 tests/backend/conftest.py 里注册：
+test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻结时钟）加上**直接写库**的订阅与账期
+（`subscribe`），以及经开通服务的 `open`（AIH-TASK-313）与读回的帮手：订阅、账期、
+变化历史、月费账本行、订阅审计。fixture 在 tests/backend/conftest.py 里注册：
 
 - `allowance_world`：SQLite 与真 MySQL 各一遍；
 - `allowance_mysql_world`：只在真 MySQL 上。
@@ -28,16 +29,28 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models.auth import DomainOutbox
-from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
-from app.models.tenancy import BillingMode, Tenant
+from app.models.auth import AuditLog, DomainOutbox, User
+from app.models.subscriptions import (
+    ProjectSubscription,
+    SubscriptionAllowanceChange,
+    SubscriptionPeriod,
+    SubscriptionStatus,
+)
+from app.models.tenancy import BillingMode, IntegrationStatus, Project, Tenant
+from app.models.wallet import ReferenceType, TransactionType, Wallet, WalletTransaction
+from app.repositories import wallet as wallet_repository
+from app.services.auth import RequestContext
 from app.services.subscription_events import EVENT_SUBSCRIPTION_CHANGED
+from app.services.subscriptions import ENTITY_SUBSCRIPTION, OpenedSubscription, open_subscription
 
 DAY = dt.timedelta(days=1)
 FEE = Decimal("30")
+ALLOWANCE = Decimal("10")
+OPEN_REASON = "Fictional subscription opened for a test"
+OPEN_CONTEXT = RequestContext(ip_address="203.0.113.31", user_agent="subscription-test")
 
 _SUBSCRIPTION_TABLES = (
     "subscription_allowance_changes",
@@ -137,7 +150,171 @@ class AllowanceWorld:
             session.execute(update(Tenant).where(Tenant.id == tenant.id).values(billing_mode=mode))
             session.commit()
 
+    def set_project_status(self, tenant: Any, status: IntegrationStatus) -> None:
+        with self.factory() as session:
+            session.execute(
+                update(Project)
+                .where(Project.id == tenant.project_id)
+                .values(integration_status=status)
+            )
+            session.commit()
+
+    def debit(self, tenant: Any, amount: str | Decimal) -> None:
+        """Take `amount` out of the wallet through the ledger; the balance may go negative."""
+        with self.factory() as session:
+            wallet_repository.post_transaction(
+                session,
+                tenant_id=tenant.id,
+                transaction_type=TransactionType.ADJUSTMENT_DEBIT,
+                amount=-Decimal(amount),
+                reference_type=ReferenceType.ADMIN_ADJUSTMENT,
+                reference_id=f"debit-{next(_NUMBERS)}",
+                now=self.clock(),
+                created_by=self.admin.id,
+                description="Fictional debit for a subscription test",
+                actor_role="ADMIN",
+            )
+            session.commit()
+
+    # -- opening through the service (AIH-TASK-313) --
+
+    def open(
+        self,
+        tenant: Any,
+        *,
+        fee: str | Decimal = FEE,
+        allowance: str | Decimal = ALLOWANCE,
+        key: str | None = None,
+        reason: str = OPEN_REASON,
+        actor: User | None = None,
+    ) -> OpenedSubscription:
+        """`open_subscription` for the tenant's project, as its admin, at the world's clock."""
+        return open_subscription(
+            self.factory,
+            actor=actor if actor is not None else self.admin,
+            customer_id=tenant.public_id,
+            project_id=tenant.project_public_id,
+            monthly_fee=Decimal(fee),
+            allowance_amount=Decimal(allowance),
+            reason=reason,
+            idempotency_key=key if key is not None else f"open-{next(_NUMBERS)}",
+            context=OPEN_CONTEXT,
+            clock=self.clock,
+        )
+
     # -- reading back --
+
+    def subscriptions_of(self, tenant: Any) -> list[ProjectSubscription]:
+        """The tenant's subscriptions (every project), oldest first, detached."""
+        statement = (
+            select(ProjectSubscription)
+            .where(ProjectSubscription.tenant_id == tenant.id)
+            .order_by(ProjectSubscription.id)
+        )
+        with self.factory() as session:
+            rows = list(session.execute(statement).scalars())
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def periods_of(self, subscription_public_id: str) -> list[SubscriptionPeriod]:
+        statement = (
+            select(SubscriptionPeriod)
+            .join(
+                ProjectSubscription,
+                ProjectSubscription.id == SubscriptionPeriod.subscription_id,
+            )
+            .where(ProjectSubscription.public_id == subscription_public_id)
+            .order_by(SubscriptionPeriod.sequence)
+        )
+        with self.factory() as session:
+            rows = list(session.execute(statement).scalars())
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def allowance_changes(self, tenant: Any) -> list[tuple[int, bool]]:
+        """`(status_version, available)` of the tenant's history rows, oldest first."""
+        statement = (
+            select(
+                SubscriptionAllowanceChange.status_version, SubscriptionAllowanceChange.available
+            )
+            .where(SubscriptionAllowanceChange.tenant_id == tenant.id)
+            .order_by(SubscriptionAllowanceChange.id)
+        )
+        with self.factory() as session:
+            return [
+                (int(version), bool(available)) for version, available in session.execute(statement)
+            ]
+
+    def fee_rows(self, tenant: Any) -> list[WalletTransaction]:
+        statement = (
+            select(WalletTransaction)
+            .where(
+                WalletTransaction.tenant_id == tenant.id,
+                WalletTransaction.transaction_type == TransactionType.SUBSCRIPTION_FEE,
+            )
+            .order_by(WalletTransaction.wallet_sequence)
+        )
+        with self.factory() as session:
+            rows = list(session.execute(statement).scalars())
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def subscription_audits(self) -> list[AuditLog]:
+        """Every audit row on a subscription, oldest first."""
+        statement = (
+            select(AuditLog)
+            .where(AuditLog.entity_type == ENTITY_SUBSCRIPTION)
+            .order_by(AuditLog.id)
+        )
+        with self.factory() as session:
+            rows = list(session.execute(statement).scalars())
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def outbox(self, tenant: Any, event_type: str) -> list[dict[str, Any]]:
+        """The payloads of the tenant's outbox rows of this type, oldest first."""
+        statement = (
+            select(DomainOutbox.payload_json)
+            .where(
+                DomainOutbox.event_type == event_type,
+                DomainOutbox.aggregate_id == tenant.public_id,
+            )
+            .order_by(DomainOutbox.id)
+        )
+        with self.factory() as session:
+            return [json.loads(text) for text in session.execute(statement).scalars()]
+
+    def footprint(self, tenant: Any) -> dict[str, object]:
+        """Everything opening a subscription may write, as committed."""
+
+        def count(model: type, *conditions: object) -> int:
+            statement = select(func.count()).select_from(model).where(*conditions)
+            return int(session.execute(statement).scalar_one())
+
+        with self.factory() as session:
+            found = session.get(Tenant, tenant.id)
+            assert found is not None
+            balance = session.execute(
+                select(Wallet.balance).where(Wallet.tenant_id == tenant.id)
+            ).scalar_one()
+            return {
+                "tenant": (
+                    found.billing_status,
+                    found.status_version,
+                    found.status_changed_at,
+                ),
+                "balance": balance,
+                "subscriptions": count(ProjectSubscription),
+                "periods": count(SubscriptionPeriod),
+                "changes": count(SubscriptionAllowanceChange),
+                "ledger": count(WalletTransaction, WalletTransaction.tenant_id == tenant.id),
+                "outbox": count(DomainOutbox, DomainOutbox.aggregate_id == tenant.public_id),
+                "audits": count(AuditLog, AuditLog.entity_type == ENTITY_SUBSCRIPTION),
+            }
 
     def period(self, period_id: int) -> SubscriptionPeriod:
         with self.factory() as session:

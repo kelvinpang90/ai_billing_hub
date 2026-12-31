@@ -12,8 +12,9 @@
   MySQL 各一次；
 - **退避重排只锁本租户**：A 租户的 bump 不提交，B 租户的 bump 与按主键 UPDATE 不被阻塞，只在
   真 MySQL 上（SQLite 没有行锁）；
-- **status_changed_at 冻结**（设计闸门 #707 v4 §7，AIH-TASK-211）：CLOSED 租户上四个调用方都
-  拒绝，`status_version` 与 `status_changed_at` 都不变；SQLite 与 MySQL 各一次。
+- **status_changed_at 冻结**（设计闸门 #707 v4 §7，AIH-TASK-211）：CLOSED 租户上五个调用方都
+  拒绝（第五个是订阅额度的公布，经开通触发，AIH-TASK-313），`status_version` 与
+  `status_changed_at` 都不变；SQLite 与 MySQL 各一次。
 
 MySQL 那部分需要 `BILLING_TEST_DATABASE_URL` 指向一个**可以被清空的**库，没设时 skip ——
 **不要把 skipped 读成 passed**，CI 设了它并把 skipped 判成失败。
@@ -76,6 +77,7 @@ from app.services.auth import RequestContext
 from app.services.customers import CustomerNotFound, add_status_delivery
 from app.services.internal_billing import EVENT_BILLING_MODE_CHANGED, enable_internal_metering
 from app.services.project_integration import AccountClosed, change_integration_status
+from app.services.subscriptions import open_subscription
 from app.services.wallet_adjustments import post_adjustment
 
 TEST_DATABASE_URL = os.environ.get("BILLING_TEST_DATABASE_URL", "")
@@ -909,14 +911,16 @@ def test_internal_metering_for_an_unknown_customer_is_404_beside_a_closed_one(fa
 
 # --- 关户后 status_changed_at 冻结（AIH-TASK-211，设计闸门 #707 v4 §2「关户时刻」） ----------
 
-# 四个 `bump_status_version` 调用方（docs/database-schema.md「status_version」一节）；
-# 账户状态接口的两个目标各试一次。
+# 五个 `bump_status_version` 调用方（docs/database-schema.md「status_version」一节）；
+# 账户状态接口的两个目标各试一次。`subscription` 是 app/services/subscriptions.py 的
+# `publish_allowance`，经开通触发（AIH-TASK-313）。
 CLOSED_CALLERS = [
     "post_transaction",
     "account_enable",
     "account_disable",
     "internal",
     "integration",
+    "subscription",
 ]
 
 
@@ -962,6 +966,23 @@ def trigger_closed(factory, admin: User, caller: str, tenant_id: int, public_id:
     elif caller == "internal":
         with pytest.raises(AccountClosed) as raised:
             trigger(factory, admin, "internal", public_id)
+        assert (raised.value.code, raised.value.http_status) == ("ACCOUNT_CLOSED", 409)
+    elif caller == "subscription":
+        [project_id] = projects_of(factory, tenant_id)
+        with pytest.raises(AccountClosed) as raised:
+            open_subscription(
+                factory,
+                actor=admin,
+                customer_id=public_id,
+                project_id=project_public_id(factory, project_id),
+                # 月费为 0：不看余额，拒绝只能来自 CLOSED。
+                monthly_fee=Decimal("0"),
+                allowance_amount=Decimal("10"),
+                reason=REASON,
+                idempotency_key=str(uuid.uuid4()),
+                context=CONTEXT,
+                clock=lambda: NOW,
+            )
         assert (raised.value.code, raised.value.http_status) == ("ACCOUNT_CLOSED", 409)
     else:
         [project_id] = projects_of(factory, tenant_id)

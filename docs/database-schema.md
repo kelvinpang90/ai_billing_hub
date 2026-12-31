@@ -64,7 +64,7 @@
    再 `UPDATE project_status_deliveries SET next_attempt_at = now WHERE project_id IN (…) AND next_attempt_at > now`。
    每个项目恰好一行投递行，按主键命中已有记录：只加记录锁，不加间隙锁，不碰别的租户的行。
 
-调用方只有四处，各写一种领域事件，状态、版本、`status_changed_at`、审计与事件同一事务提交（INV-13）：
+调用方只有五处，各写一种领域事件，状态、版本、`status_changed_at`、审计与事件同一事务提交（INV-13）：
 
 | 调用方 | 事件类型 | 加锁顺序 |
 | --- | --- | --- |
@@ -72,6 +72,10 @@
 | `app/services/account_status.py` `_record_transition`（账户状态跃迁；AIH-TASK-212 从 `_apply` 原样抽出）：管理员启停经 `_apply` 调它；关户经 `app/services/account_closure.py` `close_account` 调它 | `tenant.account_status_changed` | 启停：租户 → 投递行；关户：钱包 → 租户 → 投递行 |
 | `app/services/internal_billing.py` `enable_internal_metering`（设为内部计量） | `tenant.billing_mode_changed` | 钱包 → 租户 → 投递行 |
 | `app/services/project_integration.py` `_apply`（项目集成状态跃迁，AIH-TASK-049） | `project.integration_status_changed`（聚合是项目 public_id） | 租户 → 项目 → 投递行 |
+| `app/services/subscriptions.py` `publish_allowance`（订阅额度的公布值「有 ↔ 无」变化，设计闸门 #952 v9 §2.4，AIH-TASK-313）：开通经 `charge_period` 调它，续期、恢复与扫描（AIH-TASK-316）同样经它；值没变时不调用 `bump_status_version` | `tenant.subscription_changed`（聚合是租户 public_id；同一事务另写一行 `subscription_allowance_changes`，`status_version` 为推进之后的值） | 开通：钱包 → 租户 → 项目（`FOR SHARE`）→ 投递行；扫描：订阅 → 钱包 → 账期 → 租户 → 项目 → 投递行 |
+
+开通时公布「有额度」**先于**经 `post_transaction` 扣月费：月费扣到余额为 0 时，同一事务里的
+`tenant.billing_status_changed` 版本一定大于 `tenant.subscription_changed` 的版本（设计 §4「并发与幂等」）。
 
 ⚠️ **只在已持有租户行锁（`SELECT … FOR UPDATE`）的事务里调用**：锁内读到的版本 +1 才不会重复，各维度的
 跃迁交错时版本号严格递增。没有任何路径先锁投递行、再锁租户或钱包，所以不会成环。事件 payload 里的
@@ -82,8 +86,9 @@
 AIH-TASK-215）：关户时刻就取 `status_changed_at`（没有单独的 `closed_at` 列），月度对账单的出单资格依赖它在 `CLOSED` 之后不再变化。
 上表四个调用方在 `CLOSED` 之后都不会再执行：账户状态（通用接口的跃迁表里 `CLOSED` 没有出口；关户对已 `CLOSED` 的租户什么都不写）、
 计费状态（只在 `post_transaction` 里，对 `CLOSED` 在跃迁之前就拒绝，AIH-TASK-209）、内部计量开通（对 `CLOSED` 409，AIH-TASK-210）、
-项目集成状态（对 `CLOSED` 409）。`tests/backend/test_status_version.py` 钉住这四条在 `CLOSED` 租户上不改 `status_version` 与
-`status_changed_at`（AIH-TASK-211）；新增调用方时同样补测试。
+项目集成状态（对 `CLOSED` 409）、订阅额度的公布（`publish_allowance` 在租户行锁内、写任何东西之前对 `CLOSED` 抛
+`ACCOUNT_CLOSED`；开通在判定可收费时已先拒绝，AIH-TASK-313）。`tests/backend/test_status_version.py` 钉住这五条在 `CLOSED`
+租户上不改 `status_version` 与 `status_changed_at`（AIH-TASK-211、313）；新增调用方时同样补测试。
 
 **计费状态由余额驱动**（spec §7 第 8–10 条、§24；设计闸门 #88）：余额 > 0 为 `ACTIVE`，≤ 0 为
 `SUSPENDED`，**正好为 0 也是暂停**。新租户余额为 0，所以默认 `SUSPENDED`。`billing_status` 只经
@@ -356,6 +361,7 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
 | 设置 / 清除状态 webhook 地址（`set_status_webhook`） | 租户（`FOR SHARE`）→ 项目（`FOR UPDATE`）→ 投递行 |
 | 启用 webhook 签名密钥（`activate_secret`） | 项目（`FOR UPDATE`）→ 投递行 |
 | 建项目（`create_project`） | 插入项目行与它的投递行 |
+| 开通订阅（`open_subscription`，设计闸门 #952 v9 §4，AIH-TASK-313） | 钱包 → 租户（`FOR UPDATE`）→ 项目（`FOR SHARE`）→ 插入订阅与账期 → 投递行 |
 
 没有任何路径先锁投递行、再锁租户或项目，也没有任何路径先锁项目、再锁租户，所以不成环。改地址只对租户行加
 共享锁：它与 `bump_status_version` 持有的排他锁互斥，两者严格串行；同一租户下改不同项目的地址互不阻塞。
@@ -2204,13 +2210,21 @@ Rebill），不删触发器。
 ### 谁写、谁读
 
 AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务交付；已交付的是用量计费对 `subscription_periods` 的加锁读与
-三列更新（AIH-TASK-312，见上「全局锁顺序（计费）」）：
+三列更新（AIH-TASK-312，见上「全局锁顺序（计费）」），以及开通与两个共用写入函数（AIH-TASK-313，`app/services/subscriptions.py`）：
 
-| 表 | 将来谁写 | 将来谁读 |
+- **开通** `open_subscription`：一个事务，MySQL 上第一句设 `READ COMMITTED`；锁钱包、租户（`FOR UPDATE`）、项目（`FOR SHARE`），
+  锁后普通读先查幂等键、再查该项目未结束的订阅（`app/repositories/subscriptions.py`），判定可收费之后才插入。
+- **收费与建账期** `charge_period`（开通、续期与 `PAST_DUE` 恢复共用）：插入账期 → 订阅行跟上这一期 → `publish_allowance`
+  公布「有额度」→ 月费大于 0 时经 `post_transaction` 写一行 `SUBSCRIPTION_FEE`（`reference_type = SUBSCRIPTION_PERIOD`，
+  `reference_id` 是账期的 `public_id`）。月费为 0 不写账本行。
+- **公布额度** `publish_allowance`：值没变什么都不写；变了就改 `allowance_available`、经 `bump_status_version` 推进版本并写
+  `tenant.subscription_changed`、写一行 `subscription_allowance_changes`、写 `SUBSCRIPTION_ALLOWANCE_CHANGED` 审计，同一事务。
+
+| 表 | 谁写 | 谁读 |
 | --- | --- | --- |
-| `project_subscriptions` | 开通、改条款、取消与恢复、到期扫描、关户 | AI 放行与有效状态、管理端与自助接口、扫描 |
-| `subscription_periods` | 开通与续期插入；用量计费（`app/services/usage_billing.py`，已交付）在钱包锁之后 `FOR UPDATE` 读可用的账期，只改 `allowance_used`（加上抵扣额）、`warned_at`（首次到 80%）、`exhausted_at`（用完），与事件快照同一事务 | 用量计费、扫描、接口 |
-| `subscription_allowance_changes` | 改变 `allowance_available` 的同一事务 | 通知判定「状态版本 v 那一刻有没有额度」 |
+| `project_subscriptions` | 已交付：开通插入，`charge_period` 改起点、序号、结束时刻、下次收费时刻并清空两个 shortfall 列，`publish_allowance` 改 `allowance_available`（AIH-TASK-313）。将来：改条款、取消与撤回、到期扫描 | AI 放行与有效状态、开通的幂等与「已有未结束的订阅」判定（普通读）；将来：管理端与自助接口、扫描 |
+| `subscription_periods` | 已交付：`charge_period` 插入（开通的第 1 期，AIH-TASK-313；续期与恢复由 AIH-TASK-316 接上）；用量计费（`app/services/usage_billing.py`）在钱包锁之后 `FOR UPDATE` 读可用的账期，只改 `allowance_used`（加上抵扣额）、`warned_at`（首次到 80%）、`exhausted_at`（用完），与事件快照同一事务 | 用量计费；将来：扫描、接口 |
+| `subscription_allowance_changes` | 已交付：`publish_allowance`，与改变 `allowance_available`、`status_version` +1 同一事务，`status_version` 是推进之后的值（AIH-TASK-313） | 将来：通知判定「状态版本 v 那一刻有没有额度」 |
 
 ### 触发器（迁移 0044 建，只在 MySQL 上）
 

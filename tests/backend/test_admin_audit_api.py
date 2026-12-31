@@ -711,7 +711,7 @@ def test_every_written_entity_type_is_classified() -> None:
     """
     written = written_entity_types()
     # 扫描确实找到了东西 —— 否则下面的断言在空集合上空转。
-    assert {"users", "tenant", "wallet_transaction"} <= set(written)
+    assert {"users", "tenant", "wallet_transaction", "subscription"} <= set(written)
 
     unclassified = {
         entity_type: places
