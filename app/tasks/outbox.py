@@ -21,8 +21,12 @@
 
 **订阅**（设计闸门 #952 v9 §2.6，AIH-TASK-319）：`tenant.subscription_changed` 也是通知类事件，
 走同一套结算、去重、重试与死信，通知行写 `project_id`。停机与复机事件在结算事务里按每个启用的
-项目在事件版本之前有没有额度判定（`_allowance_coverage`）。⚠️ 只有三种旧类型写邮件行；新类型
-只写门户通知，模板与放开由 AIH-TASK-320 交付。
+项目在事件版本之前有没有额度判定（`_allowance_coverage`）。
+
+**订阅通知邮件**（设计闸门 #952 v9 §2.6，AIH-TASK-320）：八种新类型也在结算事务里写邮件行，
+每种类型一个模板（app/core/email_templates.py）。说某一个项目的六种在 payload 里多一个项目名称的
+快照；低余额事件在客户有启用的项目已公布有额度时多一个 `has_allowance: true`。其他旧类型的 payload
+与发出的邮件与改动前逐字相同。
 """
 
 from __future__ import annotations
@@ -45,9 +49,21 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.core.database import create_database_engine, create_session_factory
 from app.core.email_templates import (
+    BALANCE_NOT_POSITIVE,
+    BALANCE_POSITIVE,
+    BALANCE_STATE,
+    TEMPLATE_NOTIFICATION_ALLOWANCE_EXHAUSTED,
+    TEMPLATE_NOTIFICATION_ALLOWANCE_RESTORED,
+    TEMPLATE_NOTIFICATION_ALLOWANCE_WARNING,
     TEMPLATE_NOTIFICATION_LOW_BALANCE,
+    TEMPLATE_NOTIFICATION_LOW_BALANCE_ALLOWANCE,
     TEMPLATE_NOTIFICATION_REACTIVATED,
+    TEMPLATE_NOTIFICATION_REACTIVATED_PARTIAL,
+    TEMPLATE_NOTIFICATION_SUBSCRIPTION_ENDED,
+    TEMPLATE_NOTIFICATION_SUBSCRIPTION_PAST_DUE,
+    TEMPLATE_NOTIFICATION_SUBSCRIPTION_PAYMENT_DUE,
     TEMPLATE_NOTIFICATION_SUSPENDED,
+    TEMPLATE_NOTIFICATION_SUSPENDED_PARTIAL,
     TEMPLATE_PASSWORD_CHANGED,
     TEMPLATE_PASSWORD_RESET,
     TEMPLATE_PAYMENT_RECEIPT,
@@ -56,7 +72,7 @@ from app.core.email_templates import (
 from app.core.notification_adapter import Channel, OutboundMessage, build_adapter
 from app.models.auth import DomainOutbox, OutboxStatus
 from app.models.base import quantize_money
-from app.models.notifications import Notification, NotificationType
+from app.models.notifications import PROJECT_NOTIFICATION_TYPES, Notification, NotificationType
 from app.models.tenancy import Project, Tenant
 from app.repositories import subscriptions as subscription_repository
 from app.repositories.wallet import EVENT_BILLING_STATUS_CHANGED, EVENT_LOW_BALANCE
@@ -182,15 +198,51 @@ EVENT_NOTIFICATION_EMAIL: Final = "NOTIFICATION_EMAIL_REQUESTED"
 AGGREGATE_NOTIFICATION: Final = "notification"
 
 # payload 的键恰好这 6 个（设计 §2 payload 表），多一个少一个都不发。
+# 订阅通知（设计闸门 #952 v9 §2.6，AIH-TASK-320）在这 6 个之外：说某一个项目的六种多一个
+# `project_name`（写邮件行时的快照，空白已压好）；低余额邮件在客户有启用的项目已公布有额度时多一个
+# `has_allowance: true`，没有这个键的照旧渲染。其他类型的 payload 与改动前逐字相同。
 _NOTIFICATION_EMAIL_KEYS: Final = frozenset(
     {"to", "company_name", "notification_type", "balance", "threshold", "occurred_at"}
 )
+_PROJECT_NAME_KEY: Final = "project_name"
+_HAS_ALLOWANCE_KEY: Final = "has_allowance"
+_PROJECT_TYPES: Final = frozenset(kind.value for kind in PROJECT_NOTIFICATION_TYPES)
 _NOTIFICATION_TEMPLATES: Final = {
     NotificationType.LOW_BALANCE.value: TEMPLATE_NOTIFICATION_LOW_BALANCE,
     NotificationType.SUSPENDED.value: TEMPLATE_NOTIFICATION_SUSPENDED,
     NotificationType.REACTIVATED.value: TEMPLATE_NOTIFICATION_REACTIVATED,
+    NotificationType.ALLOWANCE_WARNING.value: TEMPLATE_NOTIFICATION_ALLOWANCE_WARNING,
+    NotificationType.ALLOWANCE_EXHAUSTED.value: TEMPLATE_NOTIFICATION_ALLOWANCE_EXHAUSTED,
+    NotificationType.ALLOWANCE_RESTORED.value: TEMPLATE_NOTIFICATION_ALLOWANCE_RESTORED,
+    NotificationType.SUBSCRIPTION_PAYMENT_DUE.value: TEMPLATE_NOTIFICATION_SUBSCRIPTION_PAYMENT_DUE,
+    NotificationType.SUBSCRIPTION_PAST_DUE.value: TEMPLATE_NOTIFICATION_SUBSCRIPTION_PAST_DUE,
+    NotificationType.SUBSCRIPTION_ENDED.value: TEMPLATE_NOTIFICATION_SUBSCRIPTION_ENDED,
+    NotificationType.SUSPENDED_PARTIAL.value: TEMPLATE_NOTIFICATION_SUSPENDED_PARTIAL,
+    NotificationType.REACTIVATED_PARTIAL.value: TEMPLATE_NOTIFICATION_REACTIVATED_PARTIAL,
 }
+# 按余额是否大于 0 分两种说法的类型（设计 §2.6）。
+_BY_BALANCE_TYPES: Final = frozenset(
+    {
+        NotificationType.ALLOWANCE_EXHAUSTED.value,
+        NotificationType.SUBSCRIPTION_PAST_DUE.value,
+        NotificationType.SUBSCRIPTION_ENDED.value,
+    }
+)
+# 三种旧类型的信写发生时刻；新类型除余额外不写金额与日期（设计 §2.6）。
+_DATED_TYPES: Final = frozenset(
+    {
+        NotificationType.LOW_BALANCE.value,
+        NotificationType.SUSPENDED.value,
+        NotificationType.REACTIVATED.value,
+    }
+)
 _CENT: Final = Decimal("0.01")
+
+
+def project_name_snapshot(name: str) -> str:
+    """A project name as it goes into an email: runs of whitespace and newlines become one
+    space, none at either end (设计闸门 #952 v9 §2.6「写邮件 payload 时压好」)."""
+    return " ".join(name.split())
 
 
 def _display_money(value: Decimal) -> str:
@@ -210,10 +262,10 @@ def _display_money(value: Decimal) -> str:
 def _render_notification_email(
     settings: Settings, payload: dict[str, object]
 ) -> OutboundMessage | None:
-    """Build a low balance / suspended / reactivated email, or None when we cannot (which
-    counts as a failure).
+    """Build a notification email (one template per notification type), or None when we cannot
+    (which counts as a failure).
 
-    ⚠️ 日志是固定文本，**不带任何 payload 值**（收件人、公司名、金额，设计 §6）。
+    ⚠️ 日志是固定文本，**不带任何 payload 值**（收件人、公司名、项目名称、金额，设计 §6）。
     """
     base = settings.frontend_base_url.strip().rstrip("/")
     if not base:
@@ -221,7 +273,17 @@ def _render_notification_email(
         logger.error("BILLING_FRONTEND_BASE_URL is not configured; cannot build a wallet link")
         return None
 
-    if set(payload) != _NOTIFICATION_EMAIL_KEYS:
+    notification_type = payload.get("notification_type")
+    if not isinstance(notification_type, str) or notification_type not in _NOTIFICATION_TEMPLATES:
+        logger.error("A notification email outbox row has an unknown notification type")
+        return None
+
+    expected = set(_NOTIFICATION_EMAIL_KEYS)
+    if notification_type in _PROJECT_TYPES:
+        expected.add(_PROJECT_NAME_KEY)
+    if notification_type == NotificationType.LOW_BALANCE.value and _HAS_ALLOWANCE_KEY in payload:
+        expected.add(_HAS_ALLOWANCE_KEY)
+    if set(payload) != expected:
         logger.error("A notification email outbox row does not have the expected payload keys")
         return None
 
@@ -236,17 +298,33 @@ def _render_notification_email(
         logger.error("A notification email outbox row has an unusable company name")
         return None
 
-    notification_type = payload["notification_type"]
-    if not isinstance(notification_type, str) or notification_type not in _NOTIFICATION_TEMPLATES:
-        logger.error("A notification email outbox row has an unknown notification type")
-        return None
-
     balance = parse_money(payload["balance"])
     if balance is None:
         logger.error("A notification email outbox row has an invalid balance")
         return None
 
     params = {"company_name": company_name, "balance": _display_money(balance)}
+    template = _NOTIFICATION_TEMPLATES[notification_type]
+    if notification_type in _PROJECT_TYPES:
+        project_name = payload[_PROJECT_NAME_KEY]
+        # 写入方已压好空白；没压好的（或空的）不是它写的行。
+        if (
+            not isinstance(project_name, str)
+            or not project_name
+            or project_name != project_name_snapshot(project_name)
+        ):
+            logger.error("A notification email outbox row has an unusable project name")
+            return None
+        params["project_name"] = project_name
+    if notification_type in _BY_BALANCE_TYPES:
+        # 看原始余额，不看显示值：0.004 显示成 0.00，仍是大于 0。
+        params[BALANCE_STATE] = BALANCE_POSITIVE if balance > 0 else BALANCE_NOT_POSITIVE
+    if _HAS_ALLOWANCE_KEY in payload:
+        if payload[_HAS_ALLOWANCE_KEY] is not True:
+            logger.error("A notification email outbox row has an invalid allowance flag")
+            return None
+        template = TEMPLATE_NOTIFICATION_LOW_BALANCE_ALLOWANCE
+
     if notification_type == NotificationType.LOW_BALANCE.value:
         threshold = parse_money(payload["threshold"], non_negative=True)
         if threshold is None:
@@ -264,14 +342,11 @@ def _render_notification_email(
 
     # 路径由前端 `routes/paths.ts` 的 `portalWallet` 登记，
     # 由 tests/backend/test_notification_email.py 机械比对。钱包页要登录，不带查询参数。
-    params["occurred_at"] = occurred_at
+    # 新类型的时刻照样校验，但不写进信里。
+    if notification_type in _DATED_TYPES:
+        params["occurred_at"] = occurred_at
     params["link"] = f"{base}/portal/wallet"
-    return OutboundMessage(
-        channel=Channel.EMAIL,
-        recipient=to,
-        template=_NOTIFICATION_TEMPLATES[notification_type],
-        params=params,
-    )
+    return OutboundMessage(channel=Channel.EMAIL, recipient=to, template=template, params=params)
 
 
 # --- 付款邮件（设计闸门 #589 v2 §2「付款邮件」，AIH-TASK-198） ------------------------------------
@@ -703,35 +778,44 @@ def _settle_notification(factory: sessionmaker[Session], claim: _Claim) -> str |
             session.rollback()
             return None
         project_id = None
+        project_name = None
         if outcome.project_public_id is not None:
             # 只认这个租户的项目（INV-8）：别的租户的项目与不存在的一样，按 payload 无效处理。
-            project_id = session.execute(
-                select(Project.id).where(
+            # 项目名称是结算时的快照（设计闸门 #952 v9 §2.6），与项目 id 同一条 SELECT。
+            project = session.execute(
+                select(Project.id, Project.name).where(
                     Project.public_id == outcome.project_public_id,
                     Project.tenant_id == tenant.id,
                 )
-            ).scalar_one_or_none()
-            if project_id is None:
+            ).one_or_none()
+            if project is None:
                 session.rollback()
                 return None
+            project_id = int(project.id)
+            project_name = project_name_snapshot(project.name)
+        has_allowance = False
+        if outcome.notification_type is NotificationType.LOW_BALANCE:
+            # 结算这条事件时读（设计 §2.6）：只有低余额邮件看它。
+            has_allowance = subscription_repository.has_enabled_allowance(session, int(tenant.id))
         notification_id = _insert_notification(
             session,
             claim=claim,
             tenant_id=int(tenant.id),
-            project_id=None if project_id is None else int(project_id),
+            project_id=project_id,
             draft=outcome,
             now=now,
         )
-        # ⚠️ 新类型还没有邮件模板（AIH-TASK-320 加上并放开）：只写门户通知，不写邮件行。
-        if outcome.notification_type.value in _NOTIFICATION_TEMPLATES:
-            _insert_notification_email(
-                session,
-                notification_id=notification_id,
-                to=tenant.email,
-                company_name=tenant.company_name,
-                draft=outcome,
-                now=now,
-            )
+        # 每种通知类型都有模板（AIH-TASK-320）：一条通知恰好一行邮件行。
+        _insert_notification_email(
+            session,
+            notification_id=notification_id,
+            to=tenant.email,
+            company_name=tenant.company_name,
+            project_name=project_name,
+            has_allowance=has_allowance,
+            draft=outcome,
+            now=now,
+        )
         session.commit()
         return "notified"
 
@@ -809,6 +893,8 @@ def _insert_notification_email(
     notification_id: str,
     to: str,
     company_name: str,
+    project_name: str | None,
+    has_allowance: bool,
     draft: NotificationDraft,
     now: dt.datetime,
 ) -> None:
@@ -817,8 +903,11 @@ def _insert_notification_email(
 
     只在插入了通知行之后调用：一条通知类 outbox 行 → 最多一条通知（`source_outbox_id` 唯一）
     → 最多一行邮件行。⚠️ 不 `delay()`：与通知类事件一样只靠 `recover` 触发。
+
+    `project_name` 只有说某一个项目的六种有（已压好空白）；`has_allowance` 只对低余额写，
+    且只在为真时写键（设计闸门 #952 v9 §2.6）。其他情况 payload 与改动前逐字相同。
     """
-    payload = {
+    payload: dict[str, object] = {
         "to": to,
         "company_name": company_name,
         "notification_type": draft.notification_type.value,
@@ -826,6 +915,10 @@ def _insert_notification_email(
         "threshold": None if draft.threshold is None else _payload_money(draft.threshold),
         "occurred_at": draft.occurred_at.isoformat(),
     }
+    if project_name is not None:
+        payload[_PROJECT_NAME_KEY] = project_name
+    if has_allowance and draft.notification_type is NotificationType.LOW_BALANCE:
+        payload[_HAS_ALLOWANCE_KEY] = True
     session.add(
         DomainOutbox(
             event_type=EVENT_NOTIFICATION_EMAIL,

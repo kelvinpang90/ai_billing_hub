@@ -1952,13 +1952,20 @@ P1，包括任一方没有命中规则、两者命中同一条 `FIXED_RATE` 规�
    - **邮件类 · 通知邮件**（`NOTIFICATION_EMAIL_REQUESTED`，AIH-TASK-152）：进死信后 payload 已置空（里面有联系邮箱）。
      按这一行的 `aggregate_id`（通知的 `public_id`）在 `notifications` 表找到那条通知，再按它的 `tenant_id` 找到租户；
      门户通知不受影响。处置后**不会自动重发**这封信，需要时由人联系客户。
+     每种通知类型一封信（清单见 [api.md「通知邮件」](api.md#通知邮件)）：低余额、停机、复机三种，加上订阅相关的八种
+     （`ALLOWANCE_WARNING`、`ALLOWANCE_EXHAUSTED`、`ALLOWANCE_RESTORED`、`SUBSCRIPTION_PAYMENT_DUE`、
+     `SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED`、`SUSPENDED_PARTIAL`、`REACTIVATED_PARTIAL`，设计闸门 #952 v9 §2.6，
+     AIH-TASK-320）。说某一个项目的六种，payload 里多一个 `project_name`（写邮件行那一刻的项目名称，空白已压成一个空格）；
+     通知行的 `project_id` 指向那个项目。低余额信在客户有启用的项目已公布有额度时多一个 `has_allowance: true`、正文多一句。
+     渲染失败（payload 键不对、项目名称为空或空白没压好）按普通失败重试后进死信，日志 `A notification email outbox row …`
+     是固定文本，不带收件人、公司名、项目名称与金额。
    - **邮件类 · 付款邮件**（`PAYMENT_RECEIPT_EMAIL_REQUESTED`，AIH-TASK-198）：进死信后 payload 已置空（里面有联系邮箱与公司名），不能重投。
      收据不受影响，客户照常可在门户下载。按这一行的 `aggregate_id`（收据的 `public_id`）在 `payment_receipts` 表找到收据号与 `payment_id`，
      再按 `payment_id` 查 `payments.public_id`，在管理端支付详情核对；处置后**不会自动重发**这封信，需要时由人告知客户收据号。
    - **邮件类 · 改密通知**（`PASSWORD_CHANGED_EMAIL_REQUESTED`，设计闸门 #751 v3）：进死信后 payload 已置空（里面有用户邮箱），不能重投。
      密码本身已经改好、会话已全部登出，不受影响。按这一行的 `aggregate_id`（即用户 id）在 `users` 表找到账号；
      怀疑账号被盗用时由人联系该用户确认是不是本人改的。处置后**不会自动重发**这封信。
-   - **通知类**（`tenant.low_balance`、`tenant.billing_status_changed`）：进死信时 payload 保留，看这一行的
+   - **通知类**（`tenant.low_balance`、`tenant.billing_status_changed`、`tenant.subscription_changed`）：进死信时 payload 保留，看这一行的
      `payload_json` 与 worker 的 error 日志（`Giving up on an outbox notification`，带 `outbox_id`）。
 
 ### 恢复
