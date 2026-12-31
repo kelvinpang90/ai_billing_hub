@@ -53,6 +53,7 @@ from app.repositories.wallet import (
 )
 from app.services.auth import utc_now
 from app.services.notifications import (
+    AllowanceCoverage,
     InvalidPayload,
     NoNotification,
     NotificationDraft,
@@ -153,11 +154,13 @@ def _raw(payload: object) -> str | None:
 
 
 def rule(event_type: str, payload: object, *, aggregate_type: str = AGGREGATE_TENANT):
+    # 没有订阅的客户：没有任何项目有额度（设计闸门 #952 v9 §2.6「与现在相同」）。
     return notification_for(
         event_type=event_type,
         aggregate_type=aggregate_type,
         payload_json=_raw(payload),
         created_at=NOW,
+        allowance_coverage=AllowanceCoverage.NONE,
     )
 
 
@@ -581,7 +584,11 @@ def test_one_posting_with_two_events_becomes_two_notifications(factory, monkeypa
     forget_events(factory, public_id)
     post(factory, tenant_id, AI_USAGE, "-20")
     events = outbox_rows(factory, public_id)
-    assert {event.event_type for event in events} == set(outbox_task.NOTIFICATION_EVENTS)
+    # 钱包的两类事件（订阅事件不由记账写出）。
+    assert {event.event_type for event in events} == {
+        EVENT_LOW_BALANCE,
+        EVENT_BILLING_STATUS_CHANGED,
+    }
     before = money_state(factory, tenant_id)
 
     assert run_recovery(monkeypatch) == ["notified", "notified"]

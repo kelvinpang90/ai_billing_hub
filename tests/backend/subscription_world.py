@@ -15,7 +15,10 @@ test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻�
 在 fixture 里才导入（它在模块顶层读库地址），与 ai_mysql_world.py 同一个写法。
 
 ⚠️ MySQL 上账期与变化历史拒绝 DELETE（触发器），订阅与账期又引用 `clean` 要删的租户、项目：每条用例
-前后先关外键检查 TRUNCATE 这三张表，再交给 test_usage_billing 的 `clean`。
+前后先关外键检查 TRUNCATE 这三张表与 `notifications`，再交给 test_usage_billing 的 `clean`。
+
+通知的投递（AIH-TASK-319）：`deliver_notices` 依次投递该客户 PENDING 的通知类事件，`notices` 读回
+门户通知。调用方先把 app/tasks/outbox.py 接到 `factory` 上（`wire_outbox`）。
 """
 
 from __future__ import annotations
@@ -34,7 +37,8 @@ import pytest
 from sqlalchemy import Engine, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models.auth import AuditLog, DomainOutbox, User
+from app.models.auth import AuditLog, DomainOutbox, OutboxStatus, User
+from app.models.notifications import Notification
 from app.models.subscriptions import (
     ProjectSubscription,
     SubscriptionAllowanceChange,
@@ -74,6 +78,8 @@ CHANGE_REASON = "Fictional subscription change for a test"
 OPEN_CONTEXT = RequestContext(ip_address="203.0.113.31", user_agent="subscription-test")
 
 _SUBSCRIPTION_TABLES = (
+    # 通知行引用租户与项目（AIH-TASK-319 的投递会写它们）。
+    "notifications",
     "subscription_allowance_changes",
     "subscription_periods",
     "project_subscriptions",
@@ -449,6 +455,105 @@ class AllowanceWorld:
 
     def used(self, period_id: int) -> Decimal:
         return self.period(period_id).allowance_used
+
+    # -- notifications (AIH-TASK-319) --
+
+    def wire_outbox(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Point app/tasks/outbox.py at this world's database; building an adapter fails the test.
+
+        前端基址留空：通知类事件不需要它（与 test_notification_delivery 的 `_wire` 同一个写法）。
+        """
+        from app.core.config import Settings
+        from app.tasks import outbox as outbox_task
+
+        def no_adapter(_channel: object, _settings: object) -> object:
+            raise AssertionError("notification events must not build a notification adapter")
+
+        settings = Settings(
+            frontend_base_url="", outbox_retry_base_seconds=60, outbox_max_attempts=3
+        )
+        monkeypatch.setattr(outbox_task, "_session_factory", lambda: self.factory)
+        monkeypatch.setattr(outbox_task, "get_settings", lambda: settings)
+        monkeypatch.setattr(outbox_task, "build_adapter", no_adapter)
+
+    def last_outbox_id(self) -> int:
+        """The newest outbox row id (0 if none): a mark for `deliver_notices` and `notices`."""
+        with self.factory() as session:
+            return int(session.execute(select(func.max(DomainOutbox.id))).scalar_one() or 0)
+
+    def deliver_notices(
+        self, tenant: Any, *, after: int = 0, event_type: str | None = None
+    ) -> list[str]:
+        """`deliver` every PENDING notification event of the tenant newer than `after`, oldest
+        first (or only those of `event_type`); returns what each delivery said.
+
+        投递前把这些行的 `next_retry_at` 提前到真实时钟之前：领取按真实时钟判断是否到期。
+        """
+        from app.services.auth import utc_now
+        from app.tasks import outbox as outbox_task
+
+        types = [event_type] if event_type is not None else sorted(outbox_task.NOTIFICATION_EVENTS)
+        statement = (
+            select(DomainOutbox.id)
+            .where(
+                DomainOutbox.aggregate_id == tenant.public_id,
+                DomainOutbox.status == OutboxStatus.PENDING,
+                DomainOutbox.event_type.in_(types),
+                DomainOutbox.id > after,
+            )
+            .order_by(DomainOutbox.id)
+        )
+        with self.factory() as session:
+            ids = [int(outbox_id) for outbox_id in session.execute(statement).scalars()]
+            if ids:
+                session.execute(
+                    update(DomainOutbox)
+                    .where(DomainOutbox.id.in_(ids))
+                    .values(next_retry_at=utc_now() - dt.timedelta(minutes=1))
+                )
+            session.commit()
+        return [outbox_task.deliver(outbox_id) for outbox_id in ids]
+
+    def outbox_statuses(self, tenant: Any, event_type: str) -> list[OutboxStatus]:
+        """The statuses of the tenant's outbox rows of this type, oldest first."""
+        statement = (
+            select(DomainOutbox.status)
+            .where(
+                DomainOutbox.event_type == event_type,
+                DomainOutbox.aggregate_id == tenant.public_id,
+            )
+            .order_by(DomainOutbox.id)
+        )
+        with self.factory() as session:
+            return list(session.execute(statement).scalars())
+
+    def notices(self, tenant: Any, *, after: int = 0) -> list[Notification]:
+        """The tenant's portal notifications from outbox rows after `after`, in outbox order."""
+        statement = (
+            select(Notification)
+            .where(Notification.tenant_id == tenant.id, Notification.source_outbox_id > after)
+            .order_by(Notification.source_outbox_id)
+        )
+        with self.factory() as session:
+            rows = list(session.execute(statement).scalars())
+            for row in rows:
+                session.expunge(row)
+            return rows
+
+    def notification_emails(self, notices: list[Notification]) -> list[dict[str, Any]]:
+        """The payloads of the email rows written for these notifications, oldest first."""
+        from app.tasks import outbox as outbox_task
+
+        statement = (
+            select(DomainOutbox.payload_json)
+            .where(
+                DomainOutbox.event_type == outbox_task.EVENT_NOTIFICATION_EMAIL,
+                DomainOutbox.aggregate_id.in_([notice.public_id for notice in notices]),
+            )
+            .order_by(DomainOutbox.id)
+        )
+        with self.factory() as session:
+            return [json.loads(text) for text in session.execute(statement).scalars()]
 
     def subscription_events(self, tenant: Any) -> list[dict[str, Any]]:
         """The payloads of the tenant's `tenant.subscription_changed` rows, oldest first."""

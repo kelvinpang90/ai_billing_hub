@@ -31,6 +31,10 @@
 与 `tenant_has_subscription` 按租户读，都是普通读。⚠️ 调用方必须已持有该租户的钱包锁与租户锁，
 且本事务在拿到这两把锁之前没有做过普通读（REPEATABLE READ 的快照在第一次普通读时建立）：订阅的
 新增与状态变化都在钱包锁内提交，锁后建立的快照看得到之前已提交的全部。
+
+**停机与复机通知**（设计闸门 #952 v9 §2.6「通知怎么判定」，AIH-TASK-319）：
+`allowance_before_version` 是投递分支结算事务里的普通读，不加锁。历史行只追加、版本条件固定，
+所以同一条事件不论消费几次都读到同一个答案；唯一会变的是项目启用与否。
 """
 
 from __future__ import annotations
@@ -40,8 +44,13 @@ import datetime as dt
 from sqlalchemy import ColumnElement, SQLColumnExpression, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
-from app.models.tenancy import Project
+from app.models.subscriptions import (
+    ProjectSubscription,
+    SubscriptionAllowanceChange,
+    SubscriptionPeriod,
+    SubscriptionStatus,
+)
+from app.models.tenancy import IntegrationStatus, Project
 
 
 def open_subscription_of(
@@ -79,6 +88,37 @@ def allowance_by_project(session: Session, tenant_id: int) -> dict[int, bool]:
         .where(Project.tenant_id == tenant_id)
     ).all()
     return {int(project_id): bool(available) for project_id, available in rows}
+
+
+def allowance_before_version(session: Session, tenant_id: int, status_version: int) -> list[bool]:
+    """Whether each enabled project of the tenant had an allowance just before `status_version`.
+
+    每个启用的项目一个值：取 `subscription_allowance_changes` 里该项目版本**小于** `status_version`
+    的最后一行（跨该项目先后的几份订阅），没有就是没有额度（`False`）。没有启用的项目时为空。
+    A plain read.
+    """
+    change = SubscriptionAllowanceChange
+    last_before = (
+        select(change.available)
+        .where(
+            change.tenant_id == Project.tenant_id,
+            change.project_id == Project.id,
+            change.status_version < status_version,
+        )
+        .order_by(change.status_version.desc(), change.id.desc())
+        .limit(1)
+        .correlate(Project)
+        .scalar_subquery()
+    )
+    rows = session.execute(
+        select(Project.id, last_before)
+        .where(
+            Project.tenant_id == tenant_id,
+            Project.integration_status == IntegrationStatus.ENABLED,
+        )
+        .order_by(Project.id)
+    ).all()
+    return [bool(available) for _project_id, available in rows]
 
 
 def get_by_idempotency_key(session: Session, idempotency_key: str) -> ProjectSubscription | None:
@@ -248,6 +288,7 @@ def lock_usable_periods(
 
 __all__ = [
     "allowance_available",
+    "allowance_before_version",
     "allowance_by_project",
     "count_open_subscriptions",
     "get_by_idempotency_key",
