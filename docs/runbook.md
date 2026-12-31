@@ -4080,6 +4080,72 @@ SQL
 
 ---
 
+## 订阅：开通、改条款、取消与撤回
+
+**首次编写：2026-12-31（AIH-TASK-322）。依据：设计闸门 #952 v9（[docs/design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)）
+§2.5、§4、§6、§8；接口契约见 [api.md「管理端项目订阅」](api.md#管理端项目订阅)。**
+
+订阅按客户的报价逐个开通：每月从钱包扣固定月费，该客户的**一个项目**得到一个月的 AI 额度（额度不进余额，只给这一个项目用，
+到期作废，用完后从钱包扣）。只有 ADMIN 能开通、改条款、取消与撤回；只读管理员只能查看。开通接口合并即上线，没有开关。
+管理端页面（S11）上线之前，用接口操作：`/api/v1/admin/customers/{customer_id}/projects/{project_id}/subscription`。
+
+### 什么时候可以开通
+
+- **顾客能在接入的项目里看到余额与额度之前，不给任何真实客户开通**（设计 §8 末段，「项目自助接口」设计负责那一侧）。
+  否则客户扣了月费，却看不到自己还剩多少额度、什么时候续、钱够不够续。
+- 设计 §8 的 S11（管理端页面）、S12（客户门户的「订阅费」与新通知文案）都已上线。
+- **首个订阅先用 Acuven 自己控制的预付测试客户**，跑满**一次续期与一张对账单**，核对无误之后才开第一个真实客户。测试客户与
+  项目都要是启用的、预付（不是内部计量）。
+
+### 开通步骤
+
+1. **核对报价**：月费与每期额度都是含税的 MYR，按客户的报价填。月费填 `0` 表示月费在平台外收、平台只发额度：不看余额，
+   钱包为负也照发。不做套餐目录、不折算首月、不做年付。
+2. **核对客户与项目**：客户详情（`GET /api/v1/admin/customers/{customer_id}`）的 `account_status` 为 `ENABLED`、
+   `billing_mode` 为 `PREPAID`；项目（`GET …/projects`）的 `integration_status` 为 `ENABLED`。查看该项目现在有没有订阅：
+   `GET …/projects/{project_id}/subscription`，`subscription` 为 `null` 或 `status` 为 `ENDED` 才能开通。
+3. **核对余额**：月费 > 0 时钱包余额（客户详情的 `wallet.balance`）必须 ≥ 月费，否则 409
+   `SUBSCRIPTION_INSUFFICIENT_BALANCE`、什么都不写。不够时请客户先用现有的充值入口充值。
+4. **开通**：`POST …/subscription`，请求体
+   `{"monthly_fee": "<月费>", "allowance_amount": "<额度>", "reason": "<业务说明>", "idempotency_key": "<新生成的小写 uuid>"}`。
+   金额是字符串。原因只写业务说明（例如报价单号），**不写客户的联系人、电话、邮箱**；它进审计、永久保留。
+   - 201：开通成功，第一期已收费。
+   - 超时或不知道成没成：**用同一个 `idempotency_key`、同样的内容重发**。200 就是上一次已经成功，返回那份订阅现在的状态，
+     不会重复扣费。**不要换一个新键重试**：新键会被当成另一次开通；上一次其实已成功时得到 409 `SUBSCRIPTION_ALREADY_OPEN`
+     （不会扣两次），但拿不到上一次的结果，只能再用 GET 去查，也分不清是不是别人开的。
+   - 409 / 422：按 [api.md 的错误表](api.md#管理端项目订阅)改正后再开，失败时什么都没写。
+5. **核对结果**：
+   - `GET …/subscription`：`status` 为 `ACTIVE`、`allowance_available` 为 `true`，`periods` 一项（`sequence` 1，`fee` 与
+     `allowance_granted` 等于报价）。
+   - 钱包流水（`GET /api/v1/admin/customers/{customer_id}/wallet/transactions`）：月费 > 0 时多一行 `SUBSCRIPTION_FEE`，金额是
+     负的月费；月费为 0 时没有新行。
+   - 客户详情：`allowance_projects` 里有这个项目，`ai_service_enabled` 为 `true`。扣完月费余额恰好为 0 时 `billing_status`
+     是 `SUSPENDED`，这是预期的：这个项目照常可用，客户也不会收到「服务已暂停」；同一客户没有额度的项目照旧停用。
+6. **续期**：由订阅扫描在账期结束前 24 小时自动收下一期，不需要人工。钱不够时客户提前收到通知；到期仍不够转 `PAST_DUE`，
+   30 天内补足自动恢复，满 30 天结束。见[「订阅扫描停止」](#订阅扫描停止)。
+
+### 改条款、取消、撤回
+
+- **改价或改额度**（`PATCH …/subscription`，`monthly_fee`、`allowance_amount` 至少一个，加 `reason`）：从下一次收费起生效；
+  下一期已提前收费时从再下一期起。本期不退不补。与现值相同时什么都不写。
+- **到期取消**（`POST …/subscription/cancel`，只有 `reason`）：`ACTIVE` 时只记下「到期取消」，本期（或已提前收费的下一期）照常用到
+  `current_ends_at`，之后不再收费。**`PAST_DUE` 的订阅一取消就当场结束**，客户收到「订阅已结束」。
+- **撤回取消**（`POST …/subscription/resume`）：只在 `ACTIVE`、到期之前有效；欠费时 409 `SUBSCRIPTION_STATE_CONFLICT`。
+- 已结束的订阅不能恢复：客户要继续，重新开通一份（新的幂等键，从开通那一刻起算）。
+
+### 绝不能做什么
+
+- **不要在顾客能在接入的项目里看到余额与额度之前给真实客户开通**；首个订阅不要直接开在真实客户上。
+- **不要为了「重试」换新的幂等键**；同一次开通只用一个键。
+- **不要直接写库建订阅、账期或改 `allowance_available`、`monthly_fee`**：公布值的变化必须与 `status_version`、变化历史、审计、
+  出站事件同一事务，月费必须经账本。改条款与取消只走上面的接口。
+- **不要用手工调账代替月费**，也不要为「月中开通」手工退差价：不做按天折算与中途退款（设计 §1「明确不做」）。月费真的收错时，
+  按[「订阅：续期没跑……」](#订阅续期没跑扫描停了额度或月费对不上wallet_negative_balance-告警的订阅部分)的「恢复」走手工调账更正。
+- **一旦开通过订阅，不要把代码回滚到订阅设计 S2a–S9 之前的版本**：旧代码不认识 `SUBSCRIPTION_FEE`，对账单会生成失败，只能前滚
+  （设计 §8「回滚」）。
+
+---
+
 ## 订阅扫描停止
 
 **首次编写：2026-12-31（AIH-TASK-316）。依据：设计闸门 #952 v9（[docs/design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)）

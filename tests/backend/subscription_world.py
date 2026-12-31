@@ -18,7 +18,11 @@ test_usage_billing.py 的 `World`（服务建的租户、价格、规则，冻�
 前后先关外键检查 TRUNCATE 这三张表与 `notifications`，再交给 test_usage_billing 的 `clean`。
 
 通知的投递（AIH-TASK-319）：`deliver_notices` 依次投递该客户 PENDING 的通知类事件，`notices` 读回
-门户通知。调用方先把 app/tasks/outbox.py 接到 `factory` 上（`wire_outbox`）。
+门户通知。调用方先把 app/tasks/outbox.py 接到 `factory` 上（`wire_outbox`）。没有 world 的用例用
+模块级的 `wire_outbox_to` 与 `deliver_pending_notices`（AIH-TASK-322）。
+
+管理端订阅接口的 HTTP 用例（AIH-TASK-322）用 `http_worlds`：SQLite 那一半所有连接共用一条
+（TestClient 在线程池里跑端点），MySQL 那一半与 `allowance_world` 相同。
 """
 
 from __future__ import annotations
@@ -459,22 +463,8 @@ class AllowanceWorld:
     # -- notifications (AIH-TASK-319) --
 
     def wire_outbox(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Point app/tasks/outbox.py at this world's database; building an adapter fails the test.
-
-        前端基址留空：通知类事件不需要它（与 test_notification_delivery 的 `_wire` 同一个写法）。
-        """
-        from app.core.config import Settings
-        from app.tasks import outbox as outbox_task
-
-        def no_adapter(_channel: object, _settings: object) -> object:
-            raise AssertionError("notification events must not build a notification adapter")
-
-        settings = Settings(
-            frontend_base_url="", outbox_retry_base_seconds=60, outbox_max_attempts=3
-        )
-        monkeypatch.setattr(outbox_task, "_session_factory", lambda: self.factory)
-        monkeypatch.setattr(outbox_task, "get_settings", lambda: settings)
-        monkeypatch.setattr(outbox_task, "build_adapter", no_adapter)
+        """Point app/tasks/outbox.py at this world's database (`wire_outbox_to`)."""
+        wire_outbox_to(self.factory, monkeypatch)
 
     def last_outbox_id(self) -> int:
         """The newest outbox row id (0 if none): a mark for `deliver_notices` and `notices`."""
@@ -485,34 +475,11 @@ class AllowanceWorld:
         self, tenant: Any, *, after: int = 0, event_type: str | None = None
     ) -> list[str]:
         """`deliver` every PENDING notification event of the tenant newer than `after`, oldest
-        first (or only those of `event_type`); returns what each delivery said.
-
-        投递前把这些行的 `next_retry_at` 提前到真实时钟之前：领取按真实时钟判断是否到期。
-        """
-        from app.services.auth import utc_now
-        from app.tasks import outbox as outbox_task
-
-        types = [event_type] if event_type is not None else sorted(outbox_task.NOTIFICATION_EVENTS)
-        statement = (
-            select(DomainOutbox.id)
-            .where(
-                DomainOutbox.aggregate_id == tenant.public_id,
-                DomainOutbox.status == OutboxStatus.PENDING,
-                DomainOutbox.event_type.in_(types),
-                DomainOutbox.id > after,
-            )
-            .order_by(DomainOutbox.id)
+        first (or only those of `event_type`); returns what each delivery said
+        (`deliver_pending_notices`)."""
+        return deliver_pending_notices(
+            self.factory, tenant.public_id, after=after, event_type=event_type
         )
-        with self.factory() as session:
-            ids = [int(outbox_id) for outbox_id in session.execute(statement).scalars()]
-            if ids:
-                session.execute(
-                    update(DomainOutbox)
-                    .where(DomainOutbox.id.in_(ids))
-                    .values(next_retry_at=utc_now() - dt.timedelta(minutes=1))
-                )
-            session.commit()
-        return [outbox_task.deliver(outbox_id) for outbox_id in ids]
 
     def outbox_statuses(self, tenant: Any, event_type: str) -> list[OutboxStatus]:
         """The statuses of the tenant's outbox rows of this type, oldest first."""
@@ -569,6 +536,64 @@ class AllowanceWorld:
             return [json.loads(text) for text in session.execute(statement).scalars()]
 
 
+# --- notifications without a world (AIH-TASK-319, AIH-TASK-322) -------------------------------
+
+
+def wire_outbox_to(factory: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point app/tasks/outbox.py at `factory`; building an adapter fails the test.
+
+    前端基址留空：通知类事件不需要它（与 test_notification_delivery 的 `_wire` 同一个写法）。
+    """
+    from app.core.config import Settings
+    from app.tasks import outbox as outbox_task
+
+    def no_adapter(_channel: object, _settings: object) -> object:
+        raise AssertionError("notification events must not build a notification adapter")
+
+    settings = Settings(frontend_base_url="", outbox_retry_base_seconds=60, outbox_max_attempts=3)
+    monkeypatch.setattr(outbox_task, "_session_factory", lambda: factory)
+    monkeypatch.setattr(outbox_task, "get_settings", lambda: settings)
+    monkeypatch.setattr(outbox_task, "build_adapter", no_adapter)
+
+
+def deliver_pending_notices(
+    factory: sessionmaker[Session],
+    tenant_public_id: str,
+    *,
+    after: int = 0,
+    event_type: str | None = None,
+) -> list[str]:
+    """`deliver` every PENDING notification event of the tenant newer than `after`, oldest first
+    (or only those of `event_type`); returns what each delivery said.
+
+    投递前把这些行的 `next_retry_at` 提前到真实时钟之前：领取按真实时钟判断是否到期。
+    """
+    from app.services.auth import utc_now
+    from app.tasks import outbox as outbox_task
+
+    types = [event_type] if event_type is not None else sorted(outbox_task.NOTIFICATION_EVENTS)
+    statement = (
+        select(DomainOutbox.id)
+        .where(
+            DomainOutbox.aggregate_id == tenant_public_id,
+            DomainOutbox.status == OutboxStatus.PENDING,
+            DomainOutbox.event_type.in_(types),
+            DomainOutbox.id > after,
+        )
+        .order_by(DomainOutbox.id)
+    )
+    with factory() as session:
+        ids = [int(outbox_id) for outbox_id in session.execute(statement).scalars()]
+        if ids:
+            session.execute(
+                update(DomainOutbox)
+                .where(DomainOutbox.id.in_(ids))
+                .values(next_retry_at=utc_now() - dt.timedelta(minutes=1))
+            )
+        session.commit()
+    return [outbox_task.deliver(outbox_id) for outbox_id in ids]
+
+
 # --- factories and fixtures -----------------------------------------------------------------
 
 
@@ -607,6 +632,46 @@ def _mysql_factory(monkeypatch: pytest.MonkeyPatch) -> Iterator[sessionmaker[Ses
         wipe_subscriptions(engine)
         clean(engine)
         engine.dispose()
+
+
+def _shared_sqlite_factory() -> Iterator[sessionmaker[Session]]:
+    """test_usage_billing 的 SQLite 库，但所有连接共用一条（`StaticPool`）。
+
+    HTTP 用例用它：TestClient 在线程池里跑同步端点，内存库每个线程一条连接的话，端点看到的是一个
+    空库（理由见 test_auth_api.py 的 in_memory_engine）。
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+    from test_usage_billing import _SQLITE_LEDGER_TRIGGER, seed_meter_types
+
+    from app.core.database import create_session_factory
+    from app.models.base import Base
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(_SQLITE_LEDGER_TRIGGER)
+    factory = create_session_factory(engine)
+    seed_meter_types(factory)
+    try:
+        yield factory
+    finally:
+        engine.dispose()
+
+
+def http_worlds(kind: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[AllowanceWorld]:
+    """One world for HTTP cases (AIH-TASK-322): `sqlite` shares one connection, `mysql` is real.
+
+    没有 `BILLING_TEST_DATABASE_URL` 时 `mysql` skip。
+    """
+    if kind == "mysql":
+        yield from _world(_mysql_factory(monkeypatch))
+        return
+    yield from _world(_shared_sqlite_factory())
 
 
 def _world(factories: Iterator[sessionmaker[Session]]) -> Iterator[AllowanceWorld]:
