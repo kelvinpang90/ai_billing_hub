@@ -14,7 +14,8 @@ compose 里钉死的那一段：nginx 的访问名单与应用的可信代理都
 
 脚本发出的 docker 命令都经过 PATH 上的一个包装：按顺序记录、转发；`image prune` 只记录不转发，免得
 清掉开发机上别的镜像。包装还能在第 N 条匹配的命令返回之后，对部署脚本的整个进程组（含它自己）发
-SIGKILL，用来模拟部署中途断开（`Kill`）。命令一开始就记下来，所以用例能在某条命令执行期间做事（`On`），
+SIGKILL，用来模拟部署中途断开（`Kill`）；会动容器的命令按 `KINDS` 归类，逐类切断（`CUTS`）。
+命令一开始就记下来，所以用例能在某条命令执行期间做事（`On`），
 再配合容器事件（`Stack.events`）知道容器是什么时候停下的。
 
 清理只按自己的项目名与标签删；口令、密钥都是这次运行现造的，打印日志前会抹掉。
@@ -45,7 +46,7 @@ from typing import Any
 
 import provider
 import yaml
-from load import Load, Result, Target, ask
+from load import Load, Profile, Result, Target, ask
 from versions import API_ROLE_VARIABLE, LABEL, REPO_ROOT, Version, Versions, run
 
 HERE = Path(__file__).resolve().parent
@@ -65,21 +66,58 @@ RELOAD = "^compose exec -T billing_nginx nginx -s reload "
 _CONFIRMED = re.compile(r"the reload took effect: .* /nginx-target answers (\S+)")
 _RECREATED = re.compile(r"^compose up .*--force-recreate (.+?) ?$")
 
+# 部署脚本会动容器的每一类命令（设计 §2.8 第一张表）：名字 → 包装记下的那一行。
+# 写法 bash 与 Python 都认。
+KINDS = {
+    "nginx config checked": "^run --rm --network none ",
+    "dry run": "^compose up .*--dry-run .*redis $",
+    "redis started": "^compose up -d --no-build --no-deps redis $",
+    "mysql started": "^compose up -d --no-build --no-deps mysql $",
+    "edge proxy started": "^compose up -d --no-build --no-deps billing_nginx $",
+    "edge proxy recreated": "^compose up .*--force-recreate billing_nginx $",
+    "stack stopped": "^compose stop $",
+    "containers removed": "^compose rm -f $",
+    "account checked": "^compose run .* app.cli db-runtime-account $",
+    "migrated": "^compose run .* alembic upgrade head $",
+    "api-b replaced": "^compose up .*--force-recreate api-b $",
+    "api replaced": "^compose up .*--force-recreate api $",
+    "both apis replaced": "^compose up .*--force-recreate api api-b $",
+    "others replaced": "^compose up .* celery-worker celery-beat frontend $",
+}
+# 只看不动的命令。两边都不认识的，`Outcome.moves` 原样列出来
+_LOOKING = re.compile(
+    r"^(compose (config|ps|pull) |compose exec -T billing_nginx (nginx -t|wget|ps|nslookup) "
+    r"|compose exec -T api(-b)? python -c |(ps|images|inspect|pull) |network ls "
+    r"|image (inspect|ls|prune|rm) )"
+)
+
 _WRAPPER = """\
 #!/usr/bin/env bash
 # 部署脚本看到的 docker：记录、转发，按要求在某条命令返回后切断整个进程组。
+# reload 另记一行当时的临时指向文件：从命令本身看不出流量要去哪。
 line="$(printf '%q ' "$@")"
 printf '%s\\n' "$line" >> "$DEPLOY_TEST_COMMANDS"
 if [ "${1:-} ${2:-}" = "image prune" ]; then
     exit 0
 fi
-rc=0
-"$DEPLOY_TEST_DOCKER" "$@" || rc=$?
+if [[ "$line" == *" nginx -s reload " ]]; then
+    pinned="$(tr '\\n' ' ' 2>/dev/null < "$DEPLOY_TEST_PINNED")"
+    printf '%s\\n' "$pinned" >> "$DEPLOY_TEST_COMMANDS.reloads"
+fi
+cut=no
 if [ -n "${DEPLOY_TEST_KILL_PATTERN:-}" ] && [[ "$line" =~ $DEPLOY_TEST_KILL_PATTERN ]]; then
     printf 'x' >> "$DEPLOY_TEST_COMMANDS.matched"
     if [ "$(wc -c < "$DEPLOY_TEST_COMMANDS.matched")" -eq "$DEPLOY_TEST_KILL_NTH" ]; then
-        kill -KILL 0
+        cut=yes
     fi
+fi
+if [ "$cut" = yes ] && [ -n "${DEPLOY_TEST_KILL_INSTEAD:-}" ]; then
+    set -- $DEPLOY_TEST_KILL_INSTEAD
+fi
+rc=0
+"$DEPLOY_TEST_DOCKER" "$@" || rc=$?
+if [ "$cut" = yes ]; then
+    kill -KILL 0
 fi
 exit "$rc"
 """
@@ -299,10 +337,12 @@ class Kill:
     """SIGKILL the whole deploy after the `nth` docker command matching `pattern` returned.
 
     `pattern` 是 bash 的扩展正则，匹配包装记下的那一行（参数按 bash 的 %q 写法，以空格分隔）。
+    写了 `instead` 就不执行那条命令，改为执行它（docker 的参数，以空格分隔）：模拟那条命令做到一半。
     """
 
     pattern: str
     nth: int = 1
+    instead: str = ""
 
 
 @dataclass(frozen=True)
@@ -323,6 +363,22 @@ class Event:
     container: str  # 完整编号
     action: str  # kill（发信号）或 die（已经停下）
     at: float  # epoch 秒
+
+
+# 在哪里切断部署：每一类命令第一次返回之后，加上正常部署里的三次 reload（固定、切换、取消固定）
+CUTS = {name: Kill(pattern) for name, pattern in KINDS.items()} | {
+    "reload to api": Kill(RELOAD, 1),
+    "reload to api-b": Kill(RELOAD, 2),
+    "reload to both": Kill(RELOAD, 3),
+}
+
+
+def _pinned_target(content: str) -> str:
+    """Where the text of the temporary target file sends traffic; no file means both."""
+    if not content.strip():
+        return "both"
+    found = re.search(r"set \$billing_target (\S+);", content)
+    return found[1] if found else content
 
 
 def edge_config(name: str, *, other_key: bool) -> dict[str, str]:
@@ -377,6 +433,23 @@ class Outcome:
     seconds: float
     problems: tuple[str, ...] = ()  # `On` 的动作出的错，或没等到的命令
     began: float = 0.0  # epoch 秒
+    reloads: tuple[str, ...] = ()  # 每次 reload 时临时指向文件的内容，空的是没有这个文件
+
+    @property
+    def moves(self) -> list[str]:
+        """Every command that can touch a container, in order, by its name in `CUTS`.
+
+        reload 按当时要的指向命名。认不出的命令原样列出，和哪一类都对不上。
+        """
+        names = []
+        reloads = iter(self.reloads)
+        for line in self.commands:
+            if re.match(RELOAD, line):
+                names.append(f"reload to {_pinned_target(next(reloads))}")
+            elif not _LOOKING.match(line):
+                kinds = [name for name, pattern in KINDS.items() if re.match(pattern, line)]
+                names.append(kinds[0] if len(kinds) == 1 else line)
+        return names
 
     @property
     def targets(self) -> list[str]:
@@ -503,11 +576,13 @@ class Stack:
             "PATH": f"{self._bin}{os.pathsep}{env['PATH']}",
             "DEPLOY_TEST_DOCKER": self._docker,
             "DEPLOY_TEST_COMMANDS": str(commands),
+            "DEPLOY_TEST_PINNED": str(self.directory / PINNED),
         }
         if kill is not None:
             env |= {
                 "DEPLOY_TEST_KILL_PATTERN": kill.pattern,
                 "DEPLOY_TEST_KILL_NTH": str(kill.nth),
+                "DEPLOY_TEST_KILL_INSTEAD": kill.instead,
             }
         began, clock = time.monotonic(), time.time()
         with output.open("wb") as sink:
@@ -530,6 +605,7 @@ class Stack:
                 raise
             finally:
                 problems = watch.close()
+        reloads = Path(f"{commands}.reloads")
         return Outcome(
             returncode,
             _read(output),
@@ -537,7 +613,45 @@ class Stack:
             time.monotonic() - began,
             problems,
             clock,
+            tuple(_read(reloads).splitlines()) if reloads.exists() else (),
         )
+
+    def cut_off(self, version: Version, name: str, *, manual: bool = False) -> Outcome:
+        """Deploy `version` and cut the script off right after the command `CUTS` calls `name`."""
+        outcome = self.deploy(version, manual=manual, kill=CUTS[name])
+        assert outcome.returncode == -9, f"the deploy was not cut off after {name!r}"
+        assert outcome.moves[-1] == name, outcome.moves
+        return outcome
+
+    def redeploy(self, version: Version) -> Outcome:
+        """The deploy after a cut one, by a merge: it succeeds and leaves nothing behind."""
+        outcome = self.deploy(version)
+        assert outcome.returncode == 0
+        assert not (self.directory / PINNED).exists()
+        self.assert_serving(version)
+        return outcome
+
+    def cut_off_under_load(
+        self, version: Version, name: str, target: Target, profile: Profile | None = None
+    ) -> Outcome:
+        """Cut a deploy off, deploy the same version again; no request fails. Returns the second.
+
+        请求从切断之前就开始，一直到第二次部署结束。
+        """
+        self.wait_for_empty_outbox()
+        events_before = self.usage_events()
+        label = name.replace(" ", "-")
+        with Load(label, target, profile or Profile()) as load:
+            load.wait_until_answered()
+            cut = self.cut_off(version, name)
+            outcome = self.redeploy(version)
+        print(
+            f"\ncut off after {name!r}: {cut.seconds:.0f}s, deployed again:"
+            f" {outcome.seconds:.0f}s\n{load.summary()}"
+        )
+        self.assert_billed_once(load, events_before)
+        self.assert_both_answer(target, f"after-{label}")
+        return outcome
 
     def start_by_hand(self, version: Version) -> None:
         """Bring `version` up with plain docker compose, the way an older layout got there.
@@ -815,6 +929,15 @@ class Stack:
             " ANALYZE TABLE usage_events;"
         )
         return "from_date=2026-01-15&to_date=2026-01-15"
+
+    def kept_data(self) -> tuple[dict[str, str], int]:
+        """When each named volume was made, and how many usage events there are."""
+        names = self._docker_output(
+            *("volume", "ls", "-q"),
+            *("--filter", f"label=com.docker.compose.project={self.project}"),
+        ).split()
+        volumes = json.loads(self._docker_output("volume", "inspect", *names))
+        return {volume["Name"]: volume["CreatedAt"] for volume in volumes}, self.usage_events()
 
     def usage_events(self) -> int:
         return int(self.sql("SELECT COUNT(*) FROM usage_events"))
