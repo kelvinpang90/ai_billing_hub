@@ -35,6 +35,9 @@
 **停机与复机通知**（设计闸门 #952 v9 §2.6「通知怎么判定」，AIH-TASK-319）：
 `allowance_before_version` 是投递分支结算事务里的普通读，不加锁。历史行只追加、版本条件固定，
 所以同一条事件不论消费几次都读到同一个答案；唯一会变的是项目启用与否。
+
+**低余额邮件**（设计闸门 #952 v9 §2.6，AIH-TASK-320）：`has_enabled_allowance` 也是结算事务里的
+普通读，读的是结算那一刻已公布的值（设计写明「结算这条事件时读」）。
 """
 
 from __future__ import annotations
@@ -119,6 +122,25 @@ def allowance_before_version(session: Session, tenant_id: int, status_version: i
         .order_by(Project.id)
     ).all()
     return [bool(available) for _project_id, available in rows]
+
+
+def has_enabled_allowance(session: Session, tenant_id: int) -> bool:
+    """Whether any enabled project of the tenant has a published allowance now. A plain read.
+
+    低余额邮件（设计闸门 #952 v9 §2.6，AIH-TASK-320）在结算事件的事务里读：只看未结束的那份订阅
+    已公布的值，与租户级显示的 `allowance_projects` 同一口径。
+    """
+    statement = (
+        select(Project.id)
+        .join(ProjectSubscription, open_subscription_of(Project.tenant_id, Project.id))
+        .where(
+            Project.tenant_id == tenant_id,
+            Project.integration_status == IntegrationStatus.ENABLED,
+            ProjectSubscription.allowance_available.is_(True),
+        )
+        .limit(1)
+    )
+    return session.execute(statement).first() is not None
 
 
 def get_by_idempotency_key(session: Session, idempotency_key: str) -> ProjectSubscription | None:
@@ -293,6 +315,7 @@ __all__ = [
     "count_open_subscriptions",
     "get_by_idempotency_key",
     "get_open_subscription",
+    "has_enabled_allowance",
     "has_subscription",
     "lock_open_subscription",
     "lock_subscription_skip_locked",

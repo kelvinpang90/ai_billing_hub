@@ -15,10 +15,11 @@ from sqlalchemy import create_engine, select
 
 from app.core.config import Settings
 from app.core.database import create_session_factory
-from app.core.email_templates import render_email
+from app.core.email_templates import TEMPLATE_NOTIFICATION_LOW_BALANCE_ALLOWANCE, render_email
 from app.core.notification_adapter import EmailAdapter
 from app.models.auth import DomainOutbox, OutboxStatus, User, UserRole, UserStatus
 from app.models.base import Base
+from app.models.notifications import NotificationType
 from app.repositories import tenancy
 from app.repositories.wallet import (
     AGGREGATE_TENANT,
@@ -387,6 +388,17 @@ def test_the_handled_types_are_the_email_and_the_notification_events() -> None:
     }
     for still_waiting in (EVENT_ACCOUNT_STATUS_CHANGED, EVENT_BILLING_MODE_CHANGED):
         assert still_waiting not in outbox_task.handled_event_types()
+
+
+def test_every_notification_type_has_its_own_email_template() -> None:
+    """设计闸门 #952 v9 §2.6（AIH-TASK-320）：每种通知类型一个模板，结算事务对每条通知都写邮件行，
+    所以以后加一种类型而没有模板，这里先失败（否则那一行只会反复重试、进死信）。"""
+    templates = outbox_task._NOTIFICATION_TEMPLATES
+
+    assert set(templates) == {kind.value for kind in NotificationType}
+    assert len(set(templates.values())) == len(templates)
+    # 低余额邮件的另一个版本不占某一种类型。
+    assert TEMPLATE_NOTIFICATION_LOW_BALANCE_ALLOWANCE not in templates.values()
 
 
 def test_recovery_and_the_backlog_alert_read_the_same_list(wired, monkeypatch) -> None:
