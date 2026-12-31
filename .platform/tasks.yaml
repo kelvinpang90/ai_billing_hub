@@ -18206,7 +18206,7 @@ tasks:
     title: 订阅的健康告警：续费没跑、扫描停了、额度或月费对不上
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S7b：并入现有告警维度。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-316
     acceptance_criteria:
