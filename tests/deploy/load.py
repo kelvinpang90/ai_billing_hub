@@ -177,9 +177,12 @@ class SlowDownload:
     """A CSV export read slowly until `finish()`, then to its end as fast as it comes.
 
     每个接口同时只做一个导出：被占用（503 `EXPORT_BUSY`）就隔一会再试，直到有一个接口接下。
+
+    沿途的内核缓冲区能装下十几 MB，机器不同、大小也不同。读得要够慢，85 秒后接口那边才一定还有没发完的；
+    每秒 50 KB 时，CI 上出现过 nginx 在第 84 秒就全部接走。也不能更慢：nginx 60 秒写不出去就断开。
     """
 
-    BYTES_PER_SECOND = 50_000
+    BYTES_PER_SECOND = 20_000
 
     def __init__(self, target: Target, name: str, query: str, token: str) -> None:
         self.name = name
