@@ -18,6 +18,11 @@
 设计闸门 #471 v7 §2「投递」）不发信：领取之后在一个事务里结算这一行并插入一条门户通知，
 同一事务再写一行 `NOTIFICATION_EMAIL_REQUESTED`（设计闸门 #559 v2，AIH-TASK-153），
 三者原子提交，所以同一行不论投递几次最多一条通知、一行邮件行。信由邮件行另行投递。
+
+**订阅**（设计闸门 #952 v9 §2.6，AIH-TASK-319）：`tenant.subscription_changed` 也是通知类事件，
+走同一套结算、去重、重试与死信，通知行写 `project_id`。停机与复机事件在结算事务里按每个启用的
+项目在事件版本之前有没有额度判定（`_allowance_coverage`）。⚠️ 只有三种旧类型写邮件行；新类型
+只写门户通知，模板与放开由 AIH-TASK-320 交付。
 """
 
 from __future__ import annotations
@@ -52,18 +57,22 @@ from app.core.notification_adapter import Channel, OutboundMessage, build_adapte
 from app.models.auth import DomainOutbox, OutboxStatus
 from app.models.base import quantize_money
 from app.models.notifications import Notification, NotificationType
-from app.models.tenancy import Tenant
+from app.models.tenancy import Project, Tenant
+from app.repositories import subscriptions as subscription_repository
 from app.repositories.wallet import EVENT_BILLING_STATUS_CHANGED, EVENT_LOW_BALANCE
 from app.services.auth import utc_now
 from app.services.notifications import (
+    AllowanceCoverage,
     InvalidPayload,
     NotificationDraft,
+    is_status_version,
     notification_for,
     parse_money,
 )
 from app.services.password_reset import EVENT_PASSWORD_CHANGED, EVENT_PASSWORD_RESET
 from app.services.portal_accounts import EVENT_PORTAL_INVITATION
 from app.services.receipts import EVENT_RECEIPT_EMAIL
+from app.services.subscription_events import EVENT_SUBSCRIPTION_CHANGED
 
 logger = logging.getLogger(__name__)
 
@@ -416,8 +425,11 @@ _RENDERERS = {
 }
 
 # 通知类事件（设计闸门 #471 v7 §2「投递」）：不调 SMTP、不需要前端基址，
-# 规则在 app/services/notifications.py。
-NOTIFICATION_EVENTS: Final = frozenset({EVENT_LOW_BALANCE, EVENT_BILLING_STATUS_CHANGED})
+# 规则在 app/services/notifications.py。`tenant.subscription_changed`（设计闸门 #952 v9 §2.6）
+# 的生产者是 app/services/subscription_events.py 的 `add_subscription_changed`。
+NOTIFICATION_EVENTS: Final = frozenset(
+    {EVENT_LOW_BALANCE, EVENT_BILLING_STATUS_CHANGED, EVENT_SUBSCRIPTION_CHANGED}
+)
 
 
 def handled_event_types() -> list[str]:
@@ -642,7 +654,7 @@ def _settle_notification(factory: sessionmaker[Session], claim: _Claim) -> str |
     - `no-notification`：规则判不出通知，行照常 SENT；
     - `already-settled`：结算 UPDATE 受影响行数不是 1
       （另一个 worker 已结算，或这一行已被更晚的一次领取接手）；
-    - None：payload 无效、租户查不到，已回滚，由调用方走失败分支。
+    - None：payload 无效、租户查不到、订阅通知的项目不属于这个租户，已回滚，由调用方走失败分支。
 
     事务内的异常照常抛出，会话关闭时回滚。
     """
@@ -663,11 +675,15 @@ def _settle_notification(factory: sessionmaker[Session], claim: _Claim) -> str |
             session.rollback()
             return "already-settled"
 
+        coverage = AllowanceCoverage.NONE
+        if claim.event_type == EVENT_BILLING_STATUS_CHANGED:
+            coverage = _allowance_coverage(session, claim)
         outcome = notification_for(
             event_type=claim.event_type,
             aggregate_type=claim.aggregate_type,
             payload_json=claim.payload_json,
             created_at=claim.created_at,
+            allowance_coverage=coverage,
         )
         if isinstance(outcome, InvalidPayload):
             session.rollback()
@@ -686,19 +702,70 @@ def _settle_notification(factory: sessionmaker[Session], claim: _Claim) -> str |
             # 租户从不删除，不应发生；与 payload 无效同样处理。
             session.rollback()
             return None
+        project_id = None
+        if outcome.project_public_id is not None:
+            # 只认这个租户的项目（INV-8）：别的租户的项目与不存在的一样，按 payload 无效处理。
+            project_id = session.execute(
+                select(Project.id).where(
+                    Project.public_id == outcome.project_public_id,
+                    Project.tenant_id == tenant.id,
+                )
+            ).scalar_one_or_none()
+            if project_id is None:
+                session.rollback()
+                return None
         notification_id = _insert_notification(
-            session, claim=claim, tenant_id=int(tenant.id), draft=outcome, now=now
-        )
-        _insert_notification_email(
             session,
-            notification_id=notification_id,
-            to=tenant.email,
-            company_name=tenant.company_name,
+            claim=claim,
+            tenant_id=int(tenant.id),
+            project_id=None if project_id is None else int(project_id),
             draft=outcome,
             now=now,
         )
+        # ⚠️ 新类型还没有邮件模板（AIH-TASK-320 加上并放开）：只写门户通知，不写邮件行。
+        if outcome.notification_type.value in _NOTIFICATION_TEMPLATES:
+            _insert_notification_email(
+                session,
+                notification_id=notification_id,
+                to=tenant.email,
+                company_name=tenant.company_name,
+                draft=outcome,
+                now=now,
+            )
         session.commit()
         return "notified"
+
+
+def _allowance_coverage(session: Session, claim: _Claim) -> AllowanceCoverage:
+    """How many enabled projects had an allowance just before this billing status event
+    (设计闸门 #952 v9 §2.6「通知怎么判定」).
+
+    在结算事务里普通读：每个启用的项目取额度变化历史里版本**小于** v 的最后一行。payload 没有
+    `status_version` 的旧行按没有额度处理；有这个键但不是正整数、payload 读不出、租户查不到，
+    这里一律给 NONE，由规则与后面的租户查找判无效。
+    """
+    try:
+        payload = json.loads(claim.payload_json) if claim.payload_json else None
+    except (ValueError, RecursionError):
+        return AllowanceCoverage.NONE
+    if not isinstance(payload, dict):
+        return AllowanceCoverage.NONE
+    version = payload.get("status_version")
+    if not is_status_version(version):
+        return AllowanceCoverage.NONE
+    tenant_id = session.execute(
+        select(Tenant.id).where(Tenant.public_id == claim.aggregate_id)
+    ).scalar_one_or_none()
+    if tenant_id is None:
+        return AllowanceCoverage.NONE
+    projects = subscription_repository.allowance_before_version(
+        session, int(tenant_id), int(version)
+    )
+    if projects and all(projects):
+        return AllowanceCoverage.ALL
+    if any(projects):
+        return AllowanceCoverage.SOME
+    return AllowanceCoverage.NONE
 
 
 def _insert_notification(
@@ -706,6 +773,7 @@ def _insert_notification(
     *,
     claim: _Claim,
     tenant_id: int,
+    project_id: int | None,
     draft: NotificationDraft,
     now: dt.datetime,
 ) -> str:
@@ -718,6 +786,7 @@ def _insert_notification(
             public_id=public_id,
             tenant_id=tenant_id,
             notification_type=draft.notification_type,
+            project_id=project_id,
             source_outbox_id=claim.outbox_id,
             balance=draft.balance,
             threshold=draft.threshold,

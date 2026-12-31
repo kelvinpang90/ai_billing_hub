@@ -722,8 +722,18 @@
 | `LOW_BALANCE` | 预付客户的余额从阈值之上跌到阈值及以下（等于阈值也算） | 当时的阈值 |
 | `SUSPENDED` | 预付客户的计费状态 `ACTIVE → SUSPENDED`（余额 ≤ 0） | `null` |
 | `REACTIVATED` | 预付客户的计费状态 `SUSPENDED → ACTIVE`（余额回到 > 0） | `null` |
+| `SUSPENDED_PARTIAL` | 同 `SUSPENDED`，但事件那一刻客户的启用项目里**有的**有订阅额度：没有额度的项目已停用 | `null` |
+| `REACTIVATED_PARTIAL` | 同 `REACTIVATED`，但事件那一刻客户的启用项目里**有的**有订阅额度：没有额度的项目已恢复 | `null` |
+| `ALLOWANCE_WARNING` | 某个项目本期的订阅额度用到 80%（同一笔用量直接用完时不发，只发下一行） | `null` |
+| `ALLOWANCE_EXHAUSTED` | 某个项目的订阅额度用完 | `null` |
+| `ALLOWANCE_RESTORED` | 某个项目因为有了订阅额度，AI 从停用恢复 | `null` |
+| `SUBSCRIPTION_PAYMENT_DUE` | 某个项目的订阅到续期时刻钱包不够付下一期月费 | `null` |
+| `SUBSCRIPTION_PAST_DUE` | 某个项目的订阅到期没续成 | `null` |
+| `SUBSCRIPTION_ENDED` | 某个项目的订阅已结束 | `null` |
 
 - **内部计量客户（`INTERNAL_METERED_ONLY`）不收 `SUSPENDED` / `REACTIVATED` 通知**；低余额事件只对预付客户产生，所以内部计量客户也不收 `LOW_BALANCE`。
+- **订阅额度与停机、复机**（设计闸门 #952 v9 §2.6，AIH-TASK-319）：按事件那一刻每个**启用的**项目有没有已公布的订阅额度判定。全部有额度：不发 `SUSPENDED` / `REACTIVATED`（AI 照常可用）；部分有：发 `_PARTIAL` 那两种；都没有、或没有启用的项目：与上表相同。没有订阅的客户行为不变。
+- 订阅相关的六种（`ALLOWANCE_*`、`SUBSCRIPTION_*`）说的是某一个项目；`ALLOWANCE_EXHAUSTED`、`SUBSCRIPTION_PAST_DUE`、`SUBSCRIPTION_ENDED` 看 `balance` 是否 > 0 区分「之后的用量从钱包扣」与「AI 已停，请充值」，不另设类型。本接口仍是每条 6 个键，不返回项目。
 - 同一笔流水可以同时产生 `LOW_BALANCE` 与 `SUSPENDED` 两条。
 - 通知说的是**事件当时**发生了什么：`balance`、`threshold` 是事件那一刻的值，不随之后的余额或阈值变化；要看当前余额用[钱包接口](#get-apiv1customerwallet--客户自己的钱包)。
 - 不发 Email、不发 WhatsApp；不能删除、归档或按类型筛选。类型的显示文案在前端，后端只给类型代码。
@@ -761,7 +771,7 @@
 | --- | --- |
 | `items` | 按**记账顺序**倒序（后记账的事件在前），见下面「排序」 |
 | `notification_id` | 通知的标识（小写 uuid）；标已读与游标都用它 |
-| `notification_type` | `LOW_BALANCE` / `SUSPENDED` / `REACTIVATED`，见上表 |
+| `notification_type` | 上表的类型代码之一 |
 | `occurred_at` | **事件发生时刻**（触发它的那笔流水的记账时间），不是通知出现的时刻；不带时区的 UTC，精确到秒、不带 `Z`，与[钱包流水](#get-apiv1customerwallettransactions--客户自己的钱包流水)的 `created_at` 同一格式 |
 | `balance` | 事件当时、那笔流水之后的余额，恰好 8 位小数的字符串，可以为负；不经浮点、不舍入 |
 | `threshold` | 只有 `LOW_BALANCE` 有：事件当时的阈值，同样是 8 位小数字符串；其他类型为 `null` |

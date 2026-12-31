@@ -36,6 +36,7 @@ from app.services.password_reset import (
 )
 from app.services.portal_accounts import EVENT_PORTAL_INVITATION, create_portal_account
 from app.services.receipts import EVENT_RECEIPT_EMAIL
+from app.services.subscription_events import EVENT_SUBSCRIPTION_CHANGED
 from app.tasks import outbox as outbox_task
 from app.tasks.outbox import _backoff_seconds, _render_portal_invitation
 
@@ -368,7 +369,7 @@ def test_recovery_leaves_events_without_a_handler_pending(wired, monkeypatch) ->
 def test_the_handled_types_are_the_email_and_the_notification_events() -> None:
     """设计闸门 #471 v7 §7「recover 与告警名单」：一个函数，邮件类并通知类。
     通知邮件（设计闸门 #559 v2）是第三类邮件事件，付款邮件（设计闸门 #589 v2）是第四类，
-    改密通知（设计闸门 #751 v3）是第五类。"""
+    改密通知（设计闸门 #751 v3）是第五类。订阅事件（设计闸门 #952 v9 §2.6）是第三类通知事件。"""
     assert set(outbox_task.handled_event_types()) == {
         EVENT_PASSWORD_RESET,
         EVENT_PASSWORD_CHANGED,
@@ -377,8 +378,13 @@ def test_the_handled_types_are_the_email_and_the_notification_events() -> None:
         EVENT_RECEIPT_EMAIL,
         EVENT_LOW_BALANCE,
         EVENT_BILLING_STATUS_CHANGED,
+        EVENT_SUBSCRIPTION_CHANGED,
     }
-    assert outbox_task.NOTIFICATION_EVENTS == {EVENT_LOW_BALANCE, EVENT_BILLING_STATUS_CHANGED}
+    assert outbox_task.NOTIFICATION_EVENTS == {
+        EVENT_LOW_BALANCE,
+        EVENT_BILLING_STATUS_CHANGED,
+        EVENT_SUBSCRIPTION_CHANGED,
+    }
     for still_waiting in (EVENT_ACCOUNT_STATUS_CHANGED, EVENT_BILLING_MODE_CHANGED):
         assert still_waiting not in outbox_task.handled_event_types()
 
