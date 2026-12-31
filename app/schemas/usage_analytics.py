@@ -8,6 +8,9 @@
 对账后成本（AIH-TASK-248，设计闸门 #756 v2 §2「接口与导出」）：两块各加按估算成本比例分摊的
 供应商成本与口径，`totals` 加基于它的毛利、覆盖的对账记录与不可分摊的披露；导出在 31 列之后
 追加 10 列（CSV 与 xlsx 共用同一个列常量，共 41 列）。
+
+订阅（AIH-TASK-308，设计闸门 #952 v9 §2.6「毛利报表」）：两层的 `prepaid` 块加额度抵扣额，
+`totals` 加订阅费收入（与手续费同一 null 条件）；导出在 41 列之后追加这 2 列，共 43 列。
 """
 
 from __future__ import annotations
@@ -87,6 +90,8 @@ class UsageAnalyticsPrepaid(BaseModel):
     provider_cost_basis: ProviderCostBasis
     gross_margin_on_provider_cost: str
     gross_margin_on_provider_cost_rate: str | None
+    # 额度抵扣额（设计闸门 #952 v9 §2.6）：只供参考，不在 `billable_cost` 里、不进任何毛利。
+    allowance_covered_amount: str
 
 
 class UsageAnalyticsInternalMeteredOnly(BaseModel):
@@ -141,8 +146,9 @@ class UsageAnalyticsReconciliationCoverage(BaseModel):
 class UsageAnalyticsTotalsView(BaseModel):
     """设计闸门 #709 v2 §2「接口一」：前 10 个键与分组项同形、同一个构造函数，不分组、不分页。
 
-    `payments` 带项目 / 供应商 / 模型 / 功能筛选时为 null，此时两个毛利也为 null；
-    `gross_profit` = 用量毛利 − 已知手续费，手续费未知的那几笔没有扣。
+    `payments` 带项目 / 供应商 / 模型 / 功能筛选时为 null，此时订阅费收入与两个毛利也为 null；
+    `gross_profit` = 用量毛利 + 订阅费收入 − 已知手续费，手续费未知的那几笔没有扣；
+    两个毛利率的分母是 `prepaid.billable_cost` + 订阅费收入。
     """
 
     event_count: int
@@ -156,6 +162,8 @@ class UsageAnalyticsTotalsView(BaseModel):
     prepaid: UsageAnalyticsPrepaid
     internal_metered_only: UsageAnalyticsInternalMeteredOnly
     payments: UsageAnalyticsPayments | None
+    # `created_at` 落在区间内的 `SUBSCRIPTION_FEE` 账本行金额取反之和；`payments` 为 null 时 null。
+    subscription_fee_income: str | None
     gross_profit: str | None
     gross_profit_rate: str | None
     # = `prepaid.gross_margin_on_provider_cost` − `payments.gateway_fee`；
@@ -185,8 +193,8 @@ class UsageAnalyticsView(BaseModel):
 
 # --- 导出（设计闸门 #709 v2 §2「接口二」） ------------------------------------------------
 
-# 恰好 41 列，按这个顺序：AIH-TASK-223 的 31 列，之后是对账后成本的 10 列（设计闸门 #756 v2）。
-# CSV 与 xlsx 共用这一个常量。
+# 恰好 43 列，按这个顺序：AIH-TASK-223 的 31 列，之后是对账后成本的 10 列（设计闸门 #756 v2），
+# 再后是订阅的 2 列（设计闸门 #952 v9）。CSV 与 xlsx 共用这一个常量。
 USAGE_ANALYTICS_EXPORT_COLUMNS: Final = (
     "row_type",
     "group_by",
@@ -229,6 +237,8 @@ USAGE_ANALYTICS_EXPORT_COLUMNS: Final = (
     "reconciled_months",
     "unallocated_reconciled_months",
     "unallocated_reconciled_cost_myr",
+    "prepaid_allowance_covered_amount",
+    "subscription_fee_income",
 )
 # 加公式注入前缀的文本列（功能标签、公司名、模型代码来自输入；两个月份列含供应商代码）；
 # 数值列不加：负毛利要保持是数。
@@ -323,7 +333,7 @@ def usage_analytics_export_group_cells(
 ) -> list[str | None]:
     """One GROUP row in `USAGE_ANALYTICS_EXPORT_COLUMNS` order; fees and gross profit are empty.
 
-    第 37、39–41 列只在 TOTAL 行有值。
+    第 37、39–41、43 列只在 TOTAL 行有值。
     """
     view = item.model_dump(mode="json")
     return [
@@ -344,6 +354,8 @@ def usage_analytics_export_group_cells(
         None,
         None,
         None,
+        _cell(view["prepaid"]["allowance_covered_amount"]),
+        None,
     ]
 
 
@@ -357,7 +369,8 @@ def usage_analytics_export_total_cells(
     """The TOTAL row: no group key or name; fee columns empty when `payments` is null.
 
     第 39 列：可分摊的覆盖记录 `provider_code:YYYY-MM` 以 `;` 连接；第 40、41 列：`totals` 的
-    两个不可分摊披露字段。没有时空。
+    两个不可分摊披露字段。没有时空。第 42 列 `totals.prepaid` 的额度抵扣额；第 43 列订阅费收入，
+    `payments` 为 null 时它也为 null、写成空。
     """
     view = totals.model_dump(mode="json")
     payments: dict[str, Any] | None = view["payments"]
@@ -390,4 +403,6 @@ def usage_analytics_export_total_cells(
         _joined(reconciled_months),
         _joined(view["unallocated_reconciled_months"]),
         _cell(view["unallocated_reconciled_cost_myr"]),
+        _cell(view["prepaid"]["allowance_covered_amount"]),
+        _cell(view["subscription_fee_income"]),
     ]

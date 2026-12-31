@@ -14,6 +14,8 @@ Rebill（AIH-TASK-256，设计闸门 #830 v12 §3 INV-7、§6）：四个新路�
 （这一条连库，SQLite 与真 MySQL 各一遍；MySQL 那一半在 `BILLING_TEST_DATABASE_URL` 未设置时
 skip —— 不要把 skipped 读成 passed，CI 设了它）。
 
+订阅（AIH-TASK-308，设计闸门 #952 v9 §2.6）：毛利报表新增的 `subscription_fee_income` 只在管理端。
+
 另有两条自检：把禁用名注入假 schema / 假模块时，同一个检查函数报出它（防止守卫空转）。
 """
 
@@ -75,6 +77,9 @@ FORBIDDEN: Final = frozenset(
         "unallocated_reconciled_cost_myr",
         # Rebill 明细按更正价格版本算出的估算成本（AIH-TASK-256，设计闸门 #830 v12 §3 INV-7、§6）。
         "corrected_estimated_provider_cost_myr",
+        # 毛利报表的订阅费收入（AIH-TASK-308，设计闸门 #952 v9 §2.6）。额度抵扣额
+        # `allowance_covered_amount` 不在名单里：客户经对账单可见（同一设计的「客户可见」一节）。
+        "subscription_fee_income",
     }
 )
 ADMIN_PREFIX: Final = "/api/v1/admin/"
@@ -247,6 +252,16 @@ def test_rebill_cost_fields_are_on_the_admin_routes_only(openapi) -> None:
     for path, names in non_admin_response_names(openapi).items():
         assert "rebill" not in path, path
         assert "corrected_estimated_provider_cost_myr" not in names, path
+    assert forbidden_in_responses(openapi) == {}
+
+
+def test_the_subscription_margin_fields_are_on_the_admin_analytics_route_only(openapi) -> None:
+    """AIH-TASK-308：订阅费收入与毛利只在管理端毛利报表里；门户路由一个都没有。"""
+    names = response_names(openapi, "get", "/api/v1/admin/usage-analytics")
+    # 管理端确实带这两个键：下面的断言不是因为字段不存在才成立。
+    assert {"subscription_fee_income", "allowance_covered_amount", "gross_profit"} <= names
+    for path, found in non_admin_response_names(openapi).items():
+        assert "subscription_fee_income" not in found, path
     assert forbidden_in_responses(openapi) == {}
 
 

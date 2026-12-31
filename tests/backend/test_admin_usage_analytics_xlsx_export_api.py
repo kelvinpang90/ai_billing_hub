@@ -112,6 +112,9 @@ DECIMAL_COLUMNS = (
     "prepaid_gross_margin_on_provider_cost",
     "internal_provider_cost_myr",
     "gross_profit_on_provider_cost",
+    # AIH-TASK-308 追加的金额列（设计闸门 #952 v9 §2.6「毛利报表」）。
+    "prepaid_allowance_covered_amount",
+    "subscription_fee_income",
 )
 FILENAME_STEM = "usage-analytics_customer_20260929T170000MYT_20260929T180000MYT"
 
@@ -285,7 +288,7 @@ def test_csv_is_unchanged_and_xlsx_matches_it_cell_for_cell(billed, paid) -> Non
     """§7「管理端 xlsx」：`group_by=customer` 两个客户加手续费。
 
     不带 `format` 与 `format=csv` 逐字节相同；
-    xlsx 41 列（AIH-TASK-248 追加 10 列）逐格等于 CSV；
+    xlsx 43 列（AIH-TASK-248 追加 10 列、AIH-TASK-308 再追加 2 列）逐格等于 CSV；
     10 个整数列是数字；金额、比率、平均值是文本；GROUP 行在前、TOTAL 行恒在末尾；
     文件名 `.xlsx`、工作表名 `usage-analytics`。
     """
@@ -331,7 +334,7 @@ def test_csv_is_unchanged_and_xlsx_matches_it_cell_for_cell(billed, paid) -> Non
     assert values[0] == tuple(COLUMNS)
     assert len(values) == len(table) == 4
     for xlsx_row, csv_row in zip(values, table, strict=True):
-        assert len(xlsx_row) == len(csv_row) == 41
+        assert len(xlsx_row) == len(csv_row) == 43
         for xlsx_value, csv_field in zip(xlsx_row, csv_row, strict=True):
             assert_matches_csv(xlsx_value, csv_field)
 
@@ -355,10 +358,20 @@ def test_csv_is_unchanged_and_xlsx_matches_it_cell_for_cell(billed, paid) -> Non
     assert (total["topup_amount"], total["gateway_fee"]) == ("150.00000000", "1.50000000")
     profit = Decimal(total["prepaid_gross_margin"]) - Decimal("1.5")
     assert total["gross_profit"] == f"{profit:.8f}"
+    # 没有订阅：两列是 0 的文本；订阅费收入只在 TOTAL 行。
+    assert (total["prepaid_allowance_covered_amount"], total["subscription_fee_income"]) == (
+        "0.00000000",
+        "0.00000000",
+    )
+    for row in rows[:2]:
+        assert (row["prepaid_allowance_covered_amount"], row["subscription_fee_income"]) == (
+            "0.00000000",
+            None,
+        )
 
 
 def test_the_integer_column_constant_is_the_designed_one() -> None:
-    """§2「各导出的整数列」管理端一行：恰好 10 列，都在 41 列里、与文本列不相交。"""
+    """§2「各导出的整数列」管理端一行：恰好 10 列，都在 43 列里、与文本列不相交。"""
     assert USAGE_ANALYTICS_EXPORT_INTEGER_COLUMNS == INTEGER_COLUMNS
     assert USAGE_ANALYTICS_EXPORT_INTEGER_COLUMNS <= set(USAGE_ANALYTICS_EXPORT_COLUMNS)
     assert not USAGE_ANALYTICS_EXPORT_INTEGER_COLUMNS & USAGE_ANALYTICS_EXPORT_TEXT_COLUMNS

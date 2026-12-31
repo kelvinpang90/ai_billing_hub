@@ -22,6 +22,10 @@ xlsx（AIH-TASK-237，设计闸门 #753 v1 §2「参数 format」「各接口的
 `covered × R ÷ E`（AIH-TASK-244 的 `allocate`，返回 None 按 0）在 `PRICING_CONTEXT`
 内累加、`quantize_money` 只舍入一次；合计用 `total_covered` 单独算，不由分组行相加。
 只在查询时算，不写任何表、不写审计。
+
+订阅（AIH-TASK-308，设计闸门 #952 v9 §2.6「毛利报表」）：每个分组与合计的 `prepaid` 块带额度抵扣额，
+只供参考、不进毛利；手续费可归属时同一会话里再取 `subscription_fee_income`，只进合计层的两个毛利
+与它们的比率分母（钱包用量收入 + 订阅费收入）。各分组的毛利不变。
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from decimal import Decimal, localcontext
 from typing import Annotated, Any, Final, NamedTuple
 
 from fastapi import APIRouter, Query, Request
+from sqlalchemy.orm import Session
 
 from app.api.auth import require_admin, require_session_factory
 from app.core.csv_export import (
@@ -143,13 +148,7 @@ def get_usage_analytics(
             **filters,
         )
         totals = analytics_repository.usage_analytics_totals(session, **filters)
-        fees = (
-            analytics_repository.paid_payment_totals(
-                session, customer_id=customer_id, paid_from=start, paid_to=end
-            )
-            if fees_attributable
-            else None
-        )
+        fees = _fees(session, customer_id, start, end) if fees_attributable else None
         inputs = analytics_repository.reconciled_allocation_inputs(
             session, group_by=group_by, **filters
         )
@@ -231,13 +230,7 @@ def export_usage_analytics(
                 session, group_by=group_by, offset=0, limit=EXPORT_MAX_ROWS + 1, **filters
             )
             totals = analytics_repository.usage_analytics_totals(session, **filters)
-            fees = (
-                analytics_repository.paid_payment_totals(
-                    session, customer_id=customer_id, paid_from=start, paid_to=end
-                )
-                if fees_attributable
-                else None
-            )
+            fees = _fees(session, customer_id, start, end) if fees_attributable else None
             inputs = analytics_repository.reconciled_allocation_inputs(
                 session, group_by=group_by, **filters
             )
@@ -307,6 +300,25 @@ def _export_filename(
         return (moment + KUALA_LUMPUR_OFFSET).strftime("%Y%m%dT%H%M%S") + "MYT"
 
     return f"usage-analytics_{group_by}_{local(start)}_{local(end)}.{extension}"
+
+
+class _Fees(NamedTuple):
+    """手续费块与订阅费收入：同一个可归属条件，要么都有、要么都为 null。"""
+
+    payments: PaidPaymentTotals
+    subscription_fee_income: Decimal
+
+
+def _fees(session: Session, customer_id: str | None, start: dt.datetime, end: dt.datetime) -> _Fees:
+    """支付按 `paid_at`、订阅费按账本行的 `created_at`，都取 `[start, end)`。"""
+    return _Fees(
+        analytics_repository.paid_payment_totals(
+            session, customer_id=customer_id, paid_from=start, paid_to=end
+        ),
+        analytics_repository.subscription_fee_income(
+            session, customer_id=customer_id, created_from=start, created_to=end
+        ),
+    )
 
 
 def _ratio(numerator: Decimal, denominator: Decimal | int) -> str | None:
@@ -383,7 +395,7 @@ def _aggregates(
     """The ten keys a group item and `totals` share, computed the same way from a repository row.
 
     平均值按这一行的合计重新算；用量毛利 = PREPAID 计费额 − PREPAID 估算成本；
-    基于供应商成本的毛利 = PREPAID 计费额 − PREPAID 供应商成本。
+    基于供应商成本的毛利 = PREPAID 计费额 − PREPAID 供应商成本。额度抵扣额只列出，不进这两个毛利。
     """
     margin = row.prepaid_billable_cost - row.prepaid_estimated_cost
     margin_on_provider_cost = row.prepaid_billable_cost - prepaid_cost.provider_cost
@@ -410,6 +422,7 @@ def _aggregates(
             gross_margin_on_provider_cost_rate=_ratio(
                 margin_on_provider_cost, row.prepaid_billable_cost
             ),
+            allowance_covered_amount=money_text(row.prepaid_allowance_covered_amount),
         ),
         "internal_metered_only": UsageAnalyticsInternalMeteredOnly(
             event_count=row.internal_event_count,
@@ -430,16 +443,17 @@ def _allocatable(record: CoveringRecord) -> bool:
 
 def _totals_view(
     totals: UsageAnalyticsTotals,
-    fees: PaidPaymentTotals | None,
+    fees: _Fees | None,
     inputs: AllocationInputs,
     *,
     occurred_from: dt.datetime,
     occurred_to: dt.datetime,
 ) -> UsageAnalyticsTotalsView:
-    """毛利（扣手续费后）只在合计层：用量毛利 − 已知手续费；手续费块为 null 时两个毛利都为 null。
+    """毛利（扣手续费后）只在合计层：用量毛利 + 订阅费收入 − 已知手续费，比率的分母是
+    钱包用量收入 + 订阅费收入；手续费块为 null 时订阅费收入与两个毛利都为 null。
 
     两块的供应商成本用 `total_covered` 单独算（每块只舍入一次），不由分组行相加；
-    基于供应商成本的毛利（扣手续费后）同一规则。
+    基于供应商成本的毛利（扣手续费后）同一规则。没有订阅费时与加它之前逐位相同。
     不可分摊记录的 R 只披露，不进任何成本与毛利。
     """
 
@@ -451,25 +465,27 @@ def _totals_view(
         totals.internal_estimated_cost, _INTERNAL, inputs.records, covered
     )
     payments: UsageAnalyticsPayments | None = None
+    fee_income: str | None = None
     gross_profit: str | None = None
     gross_profit_rate: str | None = None
     profit_on_provider_cost: str | None = None
     profit_on_provider_cost_rate: str | None = None
     if fees is not None:
+        paid = fees.payments
         payments = UsageAnalyticsPayments(
-            paid_count=fees.paid_count,
-            topup_amount=money_text(fees.topup_amount),
-            gateway_fee=money_text(fees.gateway_fee),
-            gateway_fee_unknown_count=fees.gateway_fee_unknown_count,
+            paid_count=paid.paid_count,
+            topup_amount=money_text(paid.topup_amount),
+            gateway_fee=money_text(paid.gateway_fee),
+            gateway_fee_unknown_count=paid.gateway_fee_unknown_count,
         )
-        profit = totals.prepaid_billable_cost - totals.prepaid_estimated_cost - fees.gateway_fee
+        fee_income = money_text(fees.subscription_fee_income)
+        revenue = totals.prepaid_billable_cost + fees.subscription_fee_income
+        profit = revenue - totals.prepaid_estimated_cost - paid.gateway_fee
         gross_profit = money_text(profit)
-        gross_profit_rate = _ratio(profit, totals.prepaid_billable_cost)
-        on_provider_cost = (
-            totals.prepaid_billable_cost - prepaid_cost.provider_cost - fees.gateway_fee
-        )
+        gross_profit_rate = _ratio(profit, revenue)
+        on_provider_cost = revenue - prepaid_cost.provider_cost - paid.gateway_fee
         profit_on_provider_cost = money_text(on_provider_cost)
-        profit_on_provider_cost_rate = _ratio(on_provider_cost, totals.prepaid_billable_cost)
+        profit_on_provider_cost_rate = _ratio(on_provider_cost, revenue)
     coverage = [
         UsageAnalyticsReconciliationCoverage(
             reconciliation_id=record.public_id,
@@ -487,6 +503,7 @@ def _totals_view(
     return UsageAnalyticsTotalsView(
         **_aggregates(totals, prepaid_cost, internal_cost),
         payments=payments,
+        subscription_fee_income=fee_income,
         gross_profit=gross_profit,
         gross_profit_rate=gross_profit_rate,
         gross_profit_on_provider_cost=profit_on_provider_cost,

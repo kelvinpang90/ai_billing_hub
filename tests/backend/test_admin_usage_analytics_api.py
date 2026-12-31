@@ -6,6 +6,7 @@ import base64
 import datetime as dt
 import itertools
 import os
+from collections.abc import Iterator
 from decimal import Decimal
 
 import pytest
@@ -26,10 +27,25 @@ from provider_cost_world import (
     build_unallocatable_world,
     mysql_factory,
     sqlite_shared_factory,
+    zero_uuid,
 )
 from provider_cost_world import World as ProviderCostWorld
+from rebill_world import (
+    A1,
+    A2,
+    B1,
+    I1,
+    INTERNAL,
+    A,
+    B,
+    RebillApi,
+    RebillWorld,
+    api_factory,
+    build_world,
+    rebill_api,
+)
 from sqlalchemy import create_engine, delete, event, insert, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from test_usage_billing import (
     _SQLITE_LEDGER_TRIGGER,
@@ -325,6 +341,8 @@ def test_period_status_modes_tokens_filters_order_paging_and_money(app, client) 
         "provider_cost_basis": "estimated",
         "gross_margin_on_provider_cost": "-0.25000000",
         "gross_margin_on_provider_cost_rate": None,
+        # AIH-TASK-308：没有订阅，抵扣额为 0。
+        "allowance_covered_amount": "0.00000000",
     }
     assert item["internal_metered_only"] == {
         "event_count": 1,
@@ -532,6 +550,8 @@ def test_billed_sums_are_exact_on_both_databases_and_ties_sort_by_group_key(bill
             "provider_cost_basis": "estimated",
             "gross_margin_on_provider_cost": f"{margin:.8f}",
             "gross_margin_on_provider_cost_rate": format((margin / billable).normalize(), "f"),
+            # AIH-TASK-308：没有订阅，抵扣额为 0。
+            "allowance_covered_amount": "0.00000000",
         }
 
 
@@ -882,6 +902,8 @@ TOTALS_KEYS = (ITEM_KEYS - {"group_key", "group_name"}) | {
     "reconciliation_coverage",
     "unallocated_reconciled_months",
     "unallocated_reconciled_cost_myr",
+    # AIH-TASK-308（设计闸门 #952 v9 §2.6「毛利报表」）：只在合计层。
+    "subscription_fee_income",
 }
 # AIH-TASK-248 在 `data` 顶层新增的两个口径键。
 PROVIDER_COST_DATA_KEYS = {"provider_cost_allocation", "reconciliation_period_basis"}
@@ -1137,11 +1159,12 @@ def test_fees_cannot_be_attributed_to_project_provider_model_or_feature(billed, 
         ({"provider": ""}, 0, "0"),
     ):
         totals = analytics(app, admin, **filters)["totals"]
-        assert (totals["payments"], totals["gross_profit"], totals["gross_profit_rate"]) == (
-            None,
-            None,
-            None,
-        ), filters
+        assert (
+            totals["payments"],
+            totals["subscription_fee_income"],
+            totals["gross_profit"],
+            totals["gross_profit_rate"],
+        ) == (None, None, None, None), filters
         # 用量合计照常。
         assert totals["event_count"] == events, filters
         assert totals["prepaid"]["billable_cost"] == fixed(billable), filters
@@ -1682,3 +1705,204 @@ def test_without_records_the_provider_cost_is_the_estimate_and_old_keys_keep_the
         assert after["totals"]["reconciliation_coverage"] == [coverage_of(DECEMBER_RECORD)]
         assert without_provider_cost(after) == without_provider_cost(data), group_by
         assert set(without_provider_cost(after)) == TASK_073_KEYS | {"usage_period_basis", "totals"}
+
+
+# --- AIH-TASK-308：额度抵扣额与订阅费收入（设计闸门 #952 v9 §2.6「毛利报表」） ---
+#
+# 世界是 tests/backend/rebill_world.py（默认数量下每个事件完整价格 4.5、估算成本 2.25）；`covered`
+# 的事件挂在项目的订阅账期上，钱包只扣剩下的。月费行经 `post_transaction` 直接写（写它的服务是
+# 别的任务的）。金额都是二进制精确的。SQLite 与真 MySQL 各跑一遍；MySQL 那一半没设
+# `BILLING_TEST_DATABASE_URL` 时 skip，**skipped 不是 passed**，CI 设了它。时间一律注入。
+
+# 马来西亚 2026-11-01 00:00 到 2026-12-01 00:00。
+SUBSCRIPTION_WINDOW = {
+    "occurred_from": "2026-10-31T16:00:00Z",
+    "occurred_to": "2026-11-30T16:00:00Z",
+}
+SUBSCRIPTION_WINDOW_TO = dt.datetime(2026, 11, 30, 16, 0, 0)
+SUBSCRIPTION_GROUPINGS = ("provider", "model", "customer", "project", "feature", "day", "month")
+
+
+def money(value: str) -> str:
+    return f"{Decimal(value):.8f}"
+
+
+@pytest.fixture(params=["sqlite", "mysql"])
+def subscription_db(request, monkeypatch) -> Iterator[sessionmaker[Session]]:
+    yield from api_factory(request.param, monkeypatch)
+
+
+@pytest.fixture
+def subscription_scene(tmp_path, subscription_db) -> tuple[RebillWorld, RebillApi]:
+    world = build_world(subscription_db)
+    return world, rebill_api(tmp_path, world)
+
+
+def post_subscription_fee(
+    world: RebillWorld, customer: str, amount: str, created_at: dt.datetime
+) -> None:
+    """One `SUBSCRIPTION_FEE` row (amount < 0) of the customer, booked at `created_at`."""
+    with world.factory() as session:
+        wallet_repository.post_transaction(
+            session,
+            tenant_id=world.customers[customer].tenant_id,
+            transaction_type=TransactionType.SUBSCRIPTION_FEE,
+            amount=Decimal(amount),
+            reference_type=ReferenceType.SUBSCRIPTION_PERIOD,
+            reference_id=zero_uuid(world.number()),
+            now=created_at,
+        )
+        session.commit()
+
+
+def subscription_analytics(api: RebillApi, **params) -> dict:
+    response = api.client.get(
+        PATH,
+        params={"group_by": "customer", **SUBSCRIPTION_WINDOW, **params},
+        headers=api.admin,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def add_subscription_usage(world: RebillWorld) -> None:
+    """A1 部分抵扣 1.5、A2 不抵扣、B1 全部抵扣 4.5、I1 内部计量。
+
+    合计：钱包收入 7.5、估算 6.75、抵扣 6。
+    """
+    world.add_event(project=A1, occurred_at=dt.datetime(2026, 11, 10, 4), covered="1.5")
+    world.add_event(project=A2, occurred_at=dt.datetime(2026, 11, 12, 4))
+    world.add_event(project=B1, occurred_at=dt.datetime(2026, 11, 14, 4), covered="4.5")
+    world.add_event(project=I1, occurred_at=dt.datetime(2026, 11, 15, 4))
+
+
+def test_the_allowance_is_listed_per_group_and_the_fee_income_lifts_only_the_totals(
+    subscription_scene,
+) -> None:
+    world, api = subscription_scene
+    add_subscription_usage(world)
+    before_fees = {
+        group_by: subscription_analytics(api, group_by=group_by)
+        for group_by in SUBSCRIPTION_GROUPINGS
+    }
+    post_subscription_fee(world, A, "-30", dt.datetime(2026, 11, 5))
+    post_subscription_fee(world, B, "-12.5", dt.datetime(2026, 11, 6))
+    # 按账本行的 `created_at` 归期：右端点不计。
+    post_subscription_fee(world, A, "-8", SUBSCRIPTION_WINDOW_TO)
+
+    data = subscription_analytics(api)
+    items = {item["group_key"]: item for item in data["items"]}
+    expected = {
+        A: ("7.5", "4.5", "1.5", "3", "0.4"),
+        B: ("0", "2.25", "4.5", "-2.25", None),
+        INTERNAL: ("0", "0", "0", "0", None),
+    }
+    for name, (revenue, estimated, covered, margin, rate) in expected.items():
+        prepaid = items[world.customers[name].public_id]["prepaid"]
+        assert (
+            prepaid["billable_cost"],
+            prepaid["estimated_provider_cost_myr"],
+            prepaid["allowance_covered_amount"],
+            prepaid["gross_margin"],
+            prepaid["gross_margin_rate"],
+        ) == (money(revenue), money(estimated), money(covered), money(margin), rate), name
+        # 分组没有订阅费收入。
+        assert "subscription_fee_income" not in items[world.customers[name].public_id]
+
+    totals = data["totals"]
+    assert set(totals) == TOTALS_KEYS
+    # `prepaid` 块的毛利不含订阅费，抵扣额只列出。
+    assert (
+        totals["prepaid"]["billable_cost"],
+        totals["prepaid"]["estimated_provider_cost_myr"],
+        totals["prepaid"]["allowance_covered_amount"],
+        totals["prepaid"]["gross_margin"],
+        totals["prepaid"]["gross_margin_rate"],
+        totals["prepaid"]["gross_margin_on_provider_cost"],
+    ) == (money("7.5"), money("6.75"), money("6"), money("0.75"), "0.1", money("0.75"))
+    assert totals["subscription_fee_income"] == money("42.5")
+    assert totals["payments"]["gateway_fee"] == ZERO_MONEY
+    # 7.5 + 42.5 − 6.75 − 0；分母 7.5 + 42.5 = 50。没有对账记录：供应商成本就是估算。
+    assert (totals["gross_profit"], totals["gross_profit_rate"]) == (money("43.25"), "0.865")
+    assert (
+        totals["gross_profit_on_provider_cost"],
+        totals["gross_profit_on_provider_cost_rate"],
+    ) == (money("43.25"), "0.865")
+
+    # 每种分组：各组抵扣额之和 = 合计；订阅费不改变任何分组项。
+    for group_by in SUBSCRIPTION_GROUPINGS:
+        grouped_data = subscription_analytics(api, group_by=group_by)
+        assert sum(
+            (
+                Decimal(item["prepaid"]["allowance_covered_amount"])
+                for item in grouped_data["items"]
+            ),
+            Decimal(0),
+        ) == Decimal("6"), group_by
+        assert grouped_data["items"] == before_fees[group_by]["items"], group_by
+        assert grouped_data["totals"]["prepaid"] == before_fees[group_by]["totals"]["prepaid"]
+        assert grouped_data["totals"]["subscription_fee_income"] == money("42.5"), group_by
+
+    # 按客户筛选：只算该客户的月费（区间内的 30）。7.5 + 30 − 4.5 = 33，分母 37.5。
+    mine = subscription_analytics(api, customer_id=world.customers[A].public_id)["totals"]
+    assert (
+        mine["prepaid"]["allowance_covered_amount"],
+        mine["subscription_fee_income"],
+        mine["gross_profit"],
+        mine["gross_profit_rate"],
+    ) == (money("1.5"), money("30"), money("33"), "0.88")
+
+
+def test_filtering_by_project_provider_model_or_feature_nulls_the_fee_income(
+    subscription_scene,
+) -> None:
+    world, api = subscription_scene
+    add_subscription_usage(world)
+    post_subscription_fee(world, A, "-30", dt.datetime(2026, 11, 5))
+    for filters, covered in (
+        ({"project_id": world.projects[A1].public_id}, "1.5"),
+        ({"provider": "anthropic"}, "6"),
+        ({"model": "claude-test"}, "6"),
+        # 没有事件带这个功能：抵扣为 0，手续费与月费同样不可归属。
+        ({"feature": "crm.none"}, "0"),
+    ):
+        totals = subscription_analytics(api, **filters)["totals"]
+        assert (
+            totals["payments"],
+            totals["subscription_fee_income"],
+            totals["gross_profit"],
+            totals["gross_profit_rate"],
+            totals["gross_profit_on_provider_cost"],
+            totals["gross_profit_on_provider_cost_rate"],
+        ) == (None, None, None, None, None, None), filters
+        # 抵扣额照常列出（与用量合计同一筛选）。
+        assert totals["prepaid"]["allowance_covered_amount"] == money(covered), filters
+
+
+def test_without_subscriptions_the_allowance_and_fee_income_are_zero_and_profit_is_unchanged(
+    subscription_scene,
+) -> None:
+    world, api = subscription_scene
+    world.add_event(project=A1, occurred_at=dt.datetime(2026, 11, 10, 4))
+    world.add_event(project=B1, occurred_at=dt.datetime(2026, 11, 12, 4))
+    world.add_event(project=I1, occurred_at=dt.datetime(2026, 11, 15, 4))
+    for group_by in SUBSCRIPTION_GROUPINGS:
+        data = subscription_analytics(api, group_by=group_by)
+        assert data["items"], group_by
+        for view in (*data["items"], data["totals"]):
+            assert view["prepaid"]["allowance_covered_amount"] == ZERO_MONEY, group_by
+        totals = data["totals"]
+        assert totals["subscription_fee_income"] == ZERO_MONEY
+        # 没有支付与订阅：两个毛利与用量毛利逐字相同，比率分母仍是钱包用量收入。
+        assert (totals["gross_profit"], totals["gross_profit_rate"]) == (
+            totals["prepaid"]["gross_margin"],
+            totals["prepaid"]["gross_margin_rate"],
+        )
+        assert (
+            totals["gross_profit_on_provider_cost"],
+            totals["gross_profit_on_provider_cost_rate"],
+        ) == (
+            totals["prepaid"]["gross_margin_on_provider_cost"],
+            totals["prepaid"]["gross_margin_on_provider_cost_rate"],
+        )
+        assert (totals["gross_profit"], totals["gross_profit_rate"]) == (money("4.5"), "0.5")
