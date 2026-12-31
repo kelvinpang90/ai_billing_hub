@@ -13,7 +13,9 @@
 
 - 用量处理的 `ALLOWANCE_WARNING`（AIH-TASK-312），两个公布值键为 `None`；
 - app/services/subscriptions.py 的 `publish_allowance`（AIH-TASK-313）：每次公布值
-  变化恰好一行，两个键有值，经 `bump_status_version` 的 `make_event` 写入。
+  变化恰好一行，两个键有值，经 `bump_status_version` 的 `make_event` 写入；
+- 同一模块的 `cancel_subscription`（AIH-TASK-314）：管理员取消欠费的订阅，`SUBSCRIPTION_ENDED`。
+  欠费的订阅本来就没有额度，公布值不变、不推进版本，所以两个公布值键为 `None`（§2.6）。
 """
 
 from __future__ import annotations

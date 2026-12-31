@@ -77,6 +77,10 @@
 开通时公布「有额度」**先于**经 `post_transaction` 扣月费：月费扣到余额为 0 时，同一事务里的
 `tenant.billing_status_changed` 版本一定大于 `tenant.subscription_changed` 的版本（设计 §4「并发与幂等」）。
 
+`tenant.subscription_changed` 另有两个不经 `bump_status_version` 的写入方，两个公布值键（`allowance_available`、
+`status_version`）为空：用量计费的 `ALLOWANCE_WARNING`（AIH-TASK-312），以及管理员取消欠费订阅时的
+`SUBSCRIPTION_ENDED`（`cancel_subscription`，AIH-TASK-314：欠费的订阅本来就没有额度，公布值不变、版本不推进）。
+
 ⚠️ **只在已持有租户行锁（`SELECT … FOR UPDATE`）的事务里调用**：锁内读到的版本 +1 才不会重复，各维度的
 跃迁交错时版本号严格递增。没有任何路径先锁投递行、再锁租户或钱包，所以不会成环。事件 payload 里的
 `effective_status` 一律由 `app/models/tenancy.py` 的 `compose_effective_status` 合成（租户级事件的项目
@@ -362,6 +366,7 @@ spec §57 的项目字段写 `project_id` 与 `description`，§76 的表写 `id
 | 启用 webhook 签名密钥（`activate_secret`） | 项目（`FOR UPDATE`）→ 投递行 |
 | 建项目（`create_project`） | 插入项目行与它的投递行 |
 | 开通订阅（`open_subscription`，设计闸门 #952 v9 §4，AIH-TASK-313） | 钱包 → 租户（`FOR UPDATE`）→ 项目（`FOR SHARE`）→ 插入订阅与账期 → 投递行 |
+| 改条款、取消、撤回取消（`change_terms`、`cancel_subscription`、`withdraw_cancel`，同上，AIH-TASK-314） | 订阅（`FOR UPDATE`）→ 钱包 → 未到期的账期（`FOR UPDATE`）→ 租户（`FOR UPDATE`）→ 项目（`FOR SHARE`）；不推进版本，不碰投递行 |
 
 没有任何路径先锁投递行、再锁租户或项目，也没有任何路径先锁项目、再锁租户，所以不成环。改地址只对租户行加
 共享锁：它与 `bump_status_version` 持有的排他锁互斥，两者严格串行；同一租户下改不同项目的地址互不阻塞。
@@ -2210,7 +2215,8 @@ Rebill），不删触发器。
 ### 谁写、谁读
 
 AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务交付；已交付的是用量计费对 `subscription_periods` 的加锁读与
-三列更新（AIH-TASK-312，见上「全局锁顺序（计费）」），以及开通与两个共用写入函数（AIH-TASK-313，`app/services/subscriptions.py`）：
+三列更新（AIH-TASK-312，见上「全局锁顺序（计费）」），开通与两个共用写入函数（AIH-TASK-313，`app/services/subscriptions.py`），
+以及同一模块的改条款、取消与撤回（AIH-TASK-314）：
 
 - **开通** `open_subscription`：一个事务，MySQL 上第一句设 `READ COMMITTED`；锁钱包、租户（`FOR UPDATE`）、项目（`FOR SHARE`），
   锁后普通读先查幂等键、再查该项目未结束的订阅（`app/repositories/subscriptions.py`），判定可收费之后才插入。
@@ -2219,11 +2225,18 @@ AIH-TASK-302 只交付数据库层。照设计 §2.2–§2.6，由后续任务�
   `reference_id` 是账期的 `public_id`）。月费为 0 不写账本行。
 - **公布额度** `publish_allowance`：值没变什么都不写；变了就改 `allowance_available`、经 `bump_status_version` 推进版本并写
   `tenant.subscription_changed`、写一行 `subscription_allowance_changes`、写 `SUBSCRIPTION_ALLOWANCE_CHANGED` 审计，同一事务。
+- **改条款、取消、撤回** `change_terms`、`cancel_subscription`、`withdraw_cancel`：一个事务，隔离级别同开通；按「订阅 → 钱包 →
+  账期 → 租户 → 项目」加锁，作用于该项目未结束的那份（没有：有过订阅 409 `SUBSCRIPTION_ENDED`，从没有过 404
+  `SUBSCRIPTION_NOT_FOUND`）。与现状相同不写库。改条款只改订阅行的 `monthly_fee`、`allowance_amount`，已有账期不动，审计
+  `SUBSCRIPTION_TERMS_CHANGED`；`ACTIVE` 时取消、撤回只改 `cancel_at_period_end`，审计 `SUBSCRIPTION_CANCEL_REQUESTED`、
+  `SUBSCRIPTION_CANCEL_WITHDRAWN`；`PAST_DUE` 时取消改为 `ENDED`、写 `ended_at`、清空 `next_charge_at`，只写
+  `SUBSCRIPTION_STATUS_CHANGED` 审计与一行 `tenant.subscription_changed`（`SUBSCRIPTION_ENDED`，公布值键为空）；`PAST_DUE` 时撤回
+  409 `SUBSCRIPTION_STATE_CONFLICT`。审计都记操作者、原因与这次变化的字段。
 
 | 表 | 谁写 | 谁读 |
 | --- | --- | --- |
-| `project_subscriptions` | 已交付：开通插入，`charge_period` 改起点、序号、结束时刻、下次收费时刻并清空两个 shortfall 列，`publish_allowance` 改 `allowance_available`（AIH-TASK-313）。将来：改条款、取消与撤回、到期扫描 | AI 放行与有效状态、开通的幂等与「已有未结束的订阅」判定（普通读）；将来：管理端与自助接口、扫描 |
-| `subscription_periods` | 已交付：`charge_period` 插入（开通的第 1 期，AIH-TASK-313；续期与恢复由 AIH-TASK-316 接上）；用量计费（`app/services/usage_billing.py`）在钱包锁之后 `FOR UPDATE` 读可用的账期，只改 `allowance_used`（加上抵扣额）、`warned_at`（首次到 80%）、`exhausted_at`（用完），与事件快照同一事务 | 用量计费；将来：扫描、接口 |
+| `project_subscriptions` | 已交付：开通插入，`charge_period` 改起点、序号、结束时刻、下次收费时刻并清空两个 shortfall 列，`publish_allowance` 改 `allowance_available`（AIH-TASK-313）；`change_terms` 改 `monthly_fee`、`allowance_amount`，`cancel_subscription` / `withdraw_cancel` 改 `cancel_at_period_end`，取消欠费的订阅改 `status`、`ended_at`、`next_charge_at`（AIH-TASK-314）。将来：到期扫描 | AI 放行与有效状态、开通的幂等与「已有未结束的订阅」判定（普通读）；改条款、取消、撤回的加锁读与「有没有过订阅」（普通读）；将来：管理端与自助接口、扫描 |
+| `subscription_periods` | 已交付：`charge_period` 插入（开通的第 1 期，AIH-TASK-313；续期与恢复由 AIH-TASK-316 接上）；用量计费（`app/services/usage_billing.py`）在钱包锁之后 `FOR UPDATE` 读可用的账期，只改 `allowance_used`（加上抵扣额）、`warned_at`（首次到 80%）、`exhausted_at`（用完），与事件快照同一事务 | 用量计费；改条款、取消、撤回（`FOR UPDATE` 未到期的账期，只为加锁次序，不改，AIH-TASK-314）；将来：扫描、接口 |
 | `subscription_allowance_changes` | 已交付：`publish_allowance`，与改变 `allowance_available`、`status_version` +1 同一事务，`status_version` 是推进之后的值（AIH-TASK-313） | 将来：通知判定「状态版本 v 那一刻有没有额度」 |
 
 ### 触发器（迁移 0044 建，只在 MySQL 上）
