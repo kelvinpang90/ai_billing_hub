@@ -2,6 +2,9 @@
 
 标准接口先验密钥、查状态，再读请求体、查模型；两步各自开只读会话。现有接口的
 `resolve_access` 复用同一套判断，仍是一次只读事务。
+
+余额不足时多读一次本项目已公布的 `allowance_available`（设计闸门 #952 v9 §2.4）：都是普通读，
+不涉及行锁，所以只用 SQLite。
 """
 
 from __future__ import annotations
@@ -9,8 +12,9 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import Engine, create_engine, event, select, update
@@ -31,7 +35,18 @@ from app.ai_api.database import create_ai_session_factory
 from app.ai_api.models import AiClientKey, AiClientKeyStatus
 from app.models.ai_catalog import AiModel, AiModelAlias, AiProvider, CatalogStatus
 from app.models.base import Base
-from app.models.tenancy import AccountStatus, BillingStatus, IntegrationStatus, Project, Tenant
+from app.models.subscriptions import ProjectSubscription, SubscriptionStatus
+from app.models.tenancy import (
+    AccountStatus,
+    BillingMode,
+    BillingStatus,
+    EffectiveStatus,
+    IntegrationStatus,
+    Project,
+    ReasonCode,
+    Tenant,
+    compose_effective_status,
+)
 
 MODEL = "claude-model-l"
 HAIKU = "claude-haiku-5-5"
@@ -568,3 +583,278 @@ def test_resolve_access_reports_blocked_before_the_model(store: Store) -> None:
             model="claude-unknown",
         )
     assert store.catalog_statements() == []
+
+
+# --- 余额不足但本项目已公布有额度时放行（设计闸门 #952 v9 §2.4）---
+
+
+def _subscribe(
+    store: Store,
+    tenant_id: int,
+    project_id: int,
+    *,
+    status: SubscriptionStatus = SubscriptionStatus.ACTIVE,
+    available: bool = True,
+    ends_at: dt.datetime | None = None,
+) -> None:
+    now = _now()
+    ends_at = ends_at if ends_at is not None else now + dt.timedelta(days=30)
+    ended = status is SubscriptionStatus.ENDED
+    with store.factory.begin() as session:
+        session.add(
+            ProjectSubscription(
+                public_id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                project_id=project_id,
+                status=status,
+                monthly_fee=Decimal("30"),
+                allowance_amount=Decimal("10"),
+                anchor_at=ends_at - dt.timedelta(days=30),
+                anchor_index=0,
+                last_sequence=1,
+                current_ends_at=ends_at,
+                next_charge_at=None if ended else ends_at - dt.timedelta(days=1),
+                cancel_at_period_end=False,
+                idempotency_key=str(uuid.uuid4()),
+                request_fingerprint="0" * 64,
+                allowance_available=available,
+                past_due_at=ends_at if status is SubscriptionStatus.PAST_DUE else None,
+                ended_at=ends_at if ended else None,
+                created_by=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    store.statements.clear()
+
+
+def _subscribe_a(
+    store: Store,
+    *,
+    status: SubscriptionStatus = SubscriptionStatus.ACTIVE,
+    available: bool = True,
+    ends_at: dt.datetime | None = None,
+) -> None:
+    _subscribe(
+        store,
+        store.a.tenant_id,
+        store.a.project_id,
+        status=status,
+        available=available,
+        ends_at=ends_at,
+    )
+
+
+def _tenant_a_values(store: Store, **values: object) -> None:
+    with store.factory.begin() as session:
+        session.execute(update(Tenant).where(Tenant.id == store.a.tenant_id).values(**values))
+    store.statements.clear()
+
+
+def _zero_balance_a(store: Store) -> None:
+    _tenant_a_values(store, billing_status=BillingStatus.SUSPENDED)
+
+
+def _subscription_statements(store: Store) -> list[str]:
+    return [
+        statement for statement in store.statements if "project_subscriptions" in statement.lower()
+    ]
+
+
+def _authenticate_a(store: Store) -> Principal:
+    return authenticate(store.factory, client_id=TENANT_A[0], token=TENANT_A[1])
+
+
+def _resolve_access_a(store: Store) -> AccessDecision:
+    return resolve_access(
+        store.factory, client_id=TENANT_A[0], authorization=f"Bearer {TENANT_A[1]}", model=MODEL
+    )
+
+
+Entry = Callable[[Store], Principal | AccessDecision]
+Arrange = Callable[[Store], None]
+
+# 标准接口经 `authenticate`，旧接口经 `resolve_access`：两条入口判定一致。
+ENTRIES = pytest.mark.parametrize(
+    "entry", [_authenticate_a, _resolve_access_a], ids=["authenticate", "resolve_access"]
+)
+
+
+@ENTRIES
+def test_a_positive_balance_never_reads_the_subscription(store: Store, entry: Entry) -> None:
+    _subscribe_a(store, available=False)
+
+    entry(store)
+
+    assert _subscription_statements(store) == []
+
+
+@ENTRIES
+def test_a_zero_balance_with_an_allowance_is_allowed_with_one_extra_read(
+    store: Store, entry: Entry
+) -> None:
+    _subscribe_a(store)
+    _zero_balance_a(store)
+
+    result = entry(store)
+
+    assert result.project_id == store.a.project_public_id
+    assert len(_subscription_statements(store)) == 1
+    # 普通读：不加锁，也不读账期。
+    statement = _subscription_statements(store)[0].upper()
+    assert "FOR UPDATE" not in statement
+    assert "SHARE" not in statement
+    assert not any("subscription_periods" in s.lower() for s in store.statements)
+
+
+def _no_subscription(store: Store) -> None:
+    pass
+
+
+def _allowance_false(store: Store) -> None:
+    _subscribe_a(store, available=False)
+
+
+def _past_due(store: Store) -> None:
+    _subscribe_a(
+        store,
+        status=SubscriptionStatus.PAST_DUE,
+        available=False,
+        ends_at=_now() - dt.timedelta(days=1),
+    )
+
+
+def _another_project_has_it(store: Store) -> None:
+    now = _now()
+    with store.factory.begin() as session:
+        other = Project(
+            public_id=str(uuid.uuid4()),
+            tenant_id=store.a.tenant_id,
+            name="AI access a, other project",
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(other)
+        session.flush()
+        other_id = other.id
+    _subscribe(store, store.a.tenant_id, other_id)
+    # 别的租户的项目有额度也一样。
+    _subscribe(store, store.b.tenant_id, store.b.project_id)
+
+
+def _ended(store: Store) -> None:
+    _subscribe_a(
+        store,
+        status=SubscriptionStatus.ENDED,
+        available=False,
+        ends_at=_now() - dt.timedelta(days=1),
+    )
+
+
+@ENTRIES
+@pytest.mark.parametrize(
+    "arrange",
+    [_no_subscription, _allowance_false, _past_due, _another_project_has_it, _ended],
+    ids=["no_subscription", "allowance_false", "past_due", "another_project", "ended"],
+)
+def test_a_zero_balance_without_this_projects_allowance_is_blocked(
+    store: Store, entry: Entry, arrange: Arrange
+) -> None:
+    arrange(store)
+    _zero_balance_a(store)
+
+    with pytest.raises(ServiceBlocked):
+        entry(store)
+    assert store.catalog_statements() == []
+
+
+def test_ended_subscriptions_are_not_found_however_many(store: Store) -> None:
+    """已结束的订阅 `open_slot` 为空：按它定位查不到，不论有几份。"""
+    _ended(store)
+    _ended(store)
+    _zero_balance_a(store)
+
+    with pytest.raises(ServiceBlocked):
+        _authenticate_a(store)
+    assert len(_subscription_statements(store)) == 1
+
+
+@ENTRIES
+@pytest.mark.parametrize(
+    ("tenant_values", "project_values"),
+    [
+        ({"account_status": AccountStatus.DISABLED}, {}),
+        ({"account_status": AccountStatus.CLOSED}, {}),
+        ({}, {"integration_status": IntegrationStatus.DISABLED}),
+    ],
+    ids=["account_disabled", "account_closed", "project_disabled"],
+)
+def test_an_admin_disable_wins_over_an_allowance(
+    store: Store,
+    entry: Entry,
+    tenant_values: dict[str, object],
+    project_values: dict[str, object],
+) -> None:
+    _subscribe_a(store)
+    with store.factory.begin() as session:
+        session.execute(
+            update(Tenant)
+            .where(Tenant.id == store.a.tenant_id)
+            .values(billing_status=BillingStatus.SUSPENDED, **tenant_values)
+        )
+        if project_values:
+            session.execute(
+                update(Project).where(Project.id == store.a.project_id).values(**project_values)
+            )
+    store.statements.clear()
+
+    with pytest.raises(ServiceBlocked):
+        entry(store)
+    # 管理员停用排在余额前面，根本不读订阅。
+    assert _subscription_statements(store) == []
+
+
+def test_an_admin_disable_is_reported_before_the_allowance() -> None:
+    """设计 §7「管理员停用优先」：有额度、账户 `DISABLED`。"""
+    assert compose_effective_status(
+        AccountStatus.DISABLED,
+        BillingStatus.SUSPENDED,
+        BillingMode.PREPAID,
+        IntegrationStatus.ENABLED,
+        allowance_available=True,
+    ) == (EffectiveStatus.BLOCK_AI, ReasonCode.ACCOUNT_DISABLED)
+
+
+@ENTRIES
+def test_a_stopped_scan_keeps_allowing_past_the_period_end(store: Store, entry: Entry) -> None:
+    """设计 §7「扫描停机时放行」：账期已过、扫描没来得及改，公布值仍为真就放行。"""
+    _subscribe_a(store, ends_at=_now() - dt.timedelta(days=3))
+    _zero_balance_a(store)
+
+    assert entry(store).project_id == store.a.project_public_id
+
+
+def test_an_allowance_does_not_change_the_blocked_error(store: Store) -> None:
+    """拒绝时仍是同一个异常，路由据此返回的错误码与正文不变。"""
+    _zero_balance_a(store)
+    with pytest.raises(ServiceBlocked) as without:
+        _authenticate_a(store)
+    _subscribe_a(store, available=False)
+    with pytest.raises(ServiceBlocked) as with_false:
+        _authenticate_a(store)
+
+    assert type(without.value) is type(with_false.value) is ServiceBlocked
+    assert without.value.args == with_false.value.args == ()
+
+
+def test_resolve_access_with_an_allowance_still_decides_in_one_session(store: Store) -> None:
+    _subscribe_a(store)
+    _zero_balance_a(store)
+    factory = store.counting_factory()
+
+    decision = resolve_access(
+        factory, client_id=TENANT_A[0], authorization=f"Bearer {TENANT_A[1]}", model=MODEL
+    )
+
+    assert decision.model_code == MODEL
+    assert store.sessions == 1
