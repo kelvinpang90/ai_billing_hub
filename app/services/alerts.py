@@ -9,7 +9,8 @@ T-E（幂等冲突）、T-H（定价错误、汇率错误、未知模型、失�
 outbox 积压，设计闸门 #181 v2 §2「告警维度」，AIH-TASK-032）往里加，不改接口形状。
 `wallet_negative_balance` 另并入钱包核对的结果（设计闸门 #474 v13 §2「告警」，AIH-TASK-133）
 与支付的判据（设计闸门 #580 v3 §2「告警」，AIH-TASK-175；
-设计闸门 #585 v3 §2「告警」，AIH-TASK-181）。
+设计闸门 #585 v3 §2「告警」，AIH-TASK-181）；其后再接订阅的判据与核对（设计闸门 #952 v9 §5
+「告警」，AIH-TASK-318），同样不加维度与 Healthchecks 检查。
 `usage_processing_backlog` 在积压、PROCESSING、过期租约三部分之后另接两段（设计闸门 #565 v6
 §2「告警」，AIH-TASK-158）：到期后 6 至 30 小时内仍缺失的对账单 P2，最近 24 小时晚到用量的
 条数或金额占比达到 1% P2；Healthchecks 已 20/20，按 Kelvin 2026-11-04 的决定不加维度。
@@ -44,8 +45,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 from typing import Final
 
-from sqlalchemy import ColumnElement, and_, case, exists, func, not_, or_, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import ColumnElement, Select, and_, case, exists, func, not_, or_, select
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from app.ai_api.outbox import AiUsageOutbox, AiUsageOutboxStatus
 from app.core.config import get_settings, read_stripe_credentials
@@ -70,9 +71,10 @@ from app.models.payments import (
 )
 from app.models.receipts import PaymentReceipt
 from app.models.statements import MonthlyStatement
-from app.models.tenancy import BillingMode, IntegrationStatus, Project, Tenant
+from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
+from app.models.tenancy import AccountStatus, BillingMode, IntegrationStatus, Project, Tenant
 from app.models.usage import UsageEvent, UsageEventStatus
-from app.models.wallet import TransactionType, Wallet, WalletTransaction
+from app.models.wallet import ReferenceType, TransactionType, Wallet, WalletTransaction
 from app.models.wallet_reconciliation import ReconciliationRunStatus, WalletReconciliationRun
 from app.payments.stripe_gateway import CHARGE_EVENT_TYPES, CHARGE_REFUNDED
 from app.repositories import provider_cost_reconciliations as reconciliations
@@ -92,6 +94,7 @@ from app.services.statements import (
     previous_period,
 )
 from app.services.status_delivery import ENCRYPTION_NOT_CONFIGURED, SECRET_DECRYPT_FAILED
+from app.services.subscription_rules import PAST_DUE_LIMIT
 from app.services.usage_billing import AMOUNT_OUT_OF_RANGE, LEDGER_CONFLICT
 from app.tasks import outbox as outbox_tasks
 
@@ -152,6 +155,14 @@ PAYMENT_STALE_PENDING_AFTER: Final = dt.timedelta(seconds=3600)
 # 设计闸门 #589 v2 §2「告警」（AIH-TASK-201）：`PAID` 在 `paid_at` 之后 1 小时（12 轮补发扫描）
 # 仍没有收据 P2。
 RECEIPT_MISSING_AFTER: Final = dt.timedelta(seconds=3600)
+# `wallet_negative_balance` 的订阅部分（设计闸门 #952 v9 §5「告警」，AIH-TASK-318）：
+# 超过 `next_charge_at` 2 小时没续；超过 `current_ends_at`、最近一期用完或结束 10 分钟扫描没动；
+# 最近 24 小时转欠费或欠费满 30 天结束。「超过」都是严格大于。
+SUBSCRIPTION_RENEWAL_OVERDUE_AFTER: Final = dt.timedelta(hours=2)
+SUBSCRIPTION_SCAN_STALE_AFTER: Final = dt.timedelta(minutes=10)
+SUBSCRIPTION_STATUS_WINDOW: Final = dt.timedelta(hours=24)
+# 核对只看结束时间在最近 35 天内或尚未结束的账期（`ends_at > now − 35 天`）。
+SUBSCRIPTION_RECONCILE_WINDOW: Final = dt.timedelta(days=35)
 _OPEN_EVENT_STATUSES: Final = (
     PaymentEventProcessingStatus.RECEIVED,
     PaymentEventProcessingStatus.RETRY,
@@ -864,6 +875,175 @@ def _payments(session: Session, now: dt.datetime) -> AlertResult | None:
     return AlertResult(level, summary)
 
 
+def _subscription_reconciliation(session: Session, now: dt.datetime) -> tuple[int, int]:
+    """`(allowance mismatches, fee ledger mismatches)` over the periods in scope, in one query.
+
+    设计闸门 #952 v9 §5「核对」：范围是 `ends_at > now − 35 天` 的账期。
+    - 额度：`allowance_used` 不等于挂在这一期的事件 `allowance_covered_amount` 之和
+      （没有事件时为 0）；
+    - 月费：`fee > 0` 的账期，`(SUBSCRIPTION_PERIOD, public_id)` 的账本行不是恰好一行、
+      或那一行不是 `SUBSCRIPTION_FEE`、金额不是 `−fee`、租户不同。
+    事件按 `subscription_period_id` 走复合外键的索引，账本按 `(reference_type, reference_id)` 的
+    唯一索引；都是关联子查询，一条语句算完，不逐个账期查。
+    """
+    period = SubscriptionPeriod
+    covered = (
+        select(func.coalesce(func.sum(UsageEvent.allowance_covered_amount), 0))
+        .where(UsageEvent.subscription_period_id == period.id)
+        .correlate(period)
+        .scalar_subquery()
+    )
+    reference = and_(
+        WalletTransaction.reference_type == ReferenceType.SUBSCRIPTION_PERIOD,
+        WalletTransaction.reference_id == period.public_id,
+    )
+    booked = (
+        select(func.count())
+        .select_from(WalletTransaction)
+        .where(reference)
+        .correlate(period)
+        .scalar_subquery()
+    )
+    matching = (
+        select(func.count())
+        .select_from(WalletTransaction)
+        .where(
+            reference,
+            WalletTransaction.transaction_type == TransactionType.SUBSCRIPTION_FEE,
+            WalletTransaction.tenant_id == period.tenant_id,
+            WalletTransaction.amount == -period.fee,
+        )
+        .correlate(period)
+        .scalar_subquery()
+    )
+    allowance_off = period.allowance_used != covered
+    fee_off = and_(period.fee > 0, or_(booked != 1, matching != 1))
+    statement = (
+        select(
+            func.coalesce(func.sum(case((allowance_off, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((fee_off, 1), else_=0)), 0),
+        )
+        .select_from(period)
+        .where(period.ends_at > now - SUBSCRIPTION_RECONCILE_WINDOW)
+    )
+    allowance, fee = session.execute(statement).one()
+    return int(allowance), int(fee)
+
+
+def _count(session: Session, statement: Select[tuple[int]]) -> int:
+    return int(session.execute(statement).scalar_one())
+
+
+def _subscriptions(session: Session, now: dt.datetime) -> AlertResult | None:
+    """The subscription part (design gate #952 v9 §5「告警」「核对」); `None` when there is nothing
+    to report.
+
+    - P1：核对不通过（`_subscription_reconciliation` 的两个计数）；
+    - P2 `renewal overdue 2h`：`ACTIVE`、未取消、启用（`PREPAID`、账户与项目启用）的订阅，
+      `next_charge_at < now − 2 小时`，且 `shortfall_sequence` 不是下一期（`last_sequence + 1`）；
+    - P2 `period ended 10m`：`ACTIVE` 的订阅 `current_ends_at < now − 10 分钟`；
+    - P2 `allowance without period 10m`：已公布有额度，没有 `usable_from ≤ now < ends_at` 且
+      已用 < 额度的账期，且最近一期（`sequence = last_sequence`）用完（`exhausted_at`）或结束
+      （`ends_at`）早于 `now − 10 分钟`；
+    - P2 `past due 24h`：`past_due_at` 在 `now − 24 小时 < 时刻 ≤ now`（恢复过的已清空）；
+    - P2 `ended unpaid 24h`：`ENDED`、`ended_at` 在同一窗口、`ended_at − past_due_at ≥ 30 天`。
+
+    普通读，不加锁。全部从现有列算出，不另存「上一轮扫描」的时刻。
+    """
+    allowance_off, fee_off = _subscription_reconciliation(session, now)
+    subscription = ProjectSubscription
+    active = subscription.status == SubscriptionStatus.ACTIVE
+
+    overdue = _count(
+        session,
+        select(func.count())
+        .select_from(subscription)
+        .join(Tenant, Tenant.id == subscription.tenant_id)
+        .join(Project, Project.id == subscription.project_id)
+        .where(
+            active,
+            not_(subscription.cancel_at_period_end),
+            Tenant.billing_mode == BillingMode.PREPAID,
+            Tenant.account_status == AccountStatus.ENABLED,
+            Project.integration_status == IntegrationStatus.ENABLED,
+            subscription.next_charge_at < now - SUBSCRIPTION_RENEWAL_OVERDUE_AFTER,
+            or_(
+                subscription.shortfall_sequence.is_(None),
+                subscription.shortfall_sequence != subscription.last_sequence + 1,
+            ),
+        ),
+    )
+    unscanned = _count(
+        session,
+        select(func.count())
+        .select_from(subscription)
+        .where(active, subscription.current_ends_at < now - SUBSCRIPTION_SCAN_STALE_AFTER),
+    )
+    latest = aliased(SubscriptionPeriod)
+    stale_since = now - SUBSCRIPTION_SCAN_STALE_AFTER
+    usable = exists().where(
+        SubscriptionPeriod.subscription_id == subscription.id,
+        SubscriptionPeriod.usable_from <= now,
+        SubscriptionPeriod.ends_at > now,
+        SubscriptionPeriod.allowance_used < SubscriptionPeriod.allowance_granted,
+    )
+    stale_allowance = _count(
+        session,
+        select(func.count())
+        .select_from(subscription)
+        .join(
+            latest,
+            and_(
+                latest.subscription_id == subscription.id,
+                latest.sequence == subscription.last_sequence,
+            ),
+        )
+        .where(
+            subscription.allowance_available,
+            ~usable.correlate(subscription),
+            # 用完与结束取较早的那个：任一早于界限即可。
+            or_(latest.ends_at < stale_since, latest.exhausted_at < stale_since),
+        ),
+    )
+    since = now - SUBSCRIPTION_STATUS_WINDOW
+    past_due = _count(
+        session,
+        select(func.count())
+        .select_from(subscription)
+        .where(subscription.past_due_at > since, subscription.past_due_at <= now),
+    )
+    ended = session.execute(
+        select(subscription.past_due_at, subscription.ended_at).where(
+            subscription.status == SubscriptionStatus.ENDED,
+            subscription.past_due_at.is_not(None),
+            subscription.ended_at > since,
+            subscription.ended_at <= now,
+        )
+    ).all()
+    # 时刻相减在 Python 里做：SQLite 与 MySQL 没有共用的写法。窗口只有 24 小时，行数很少。
+    ended_unpaid = sum(
+        1
+        for past_due_at, ended_at in ended
+        if past_due_at is not None
+        and ended_at is not None
+        and ended_at - past_due_at >= PAST_DUE_LIMIT
+    )
+
+    if allowance_off or fee_off:
+        level = AlertLevel.P1
+    elif overdue or unscanned or stale_allowance or past_due or ended_unpaid:
+        level = AlertLevel.P2
+    else:
+        return None
+    summary = (
+        f"; subscriptions: allowance mismatch {allowance_off}, fee ledger mismatch {fee_off}, "
+        f"renewal overdue 2h {overdue}, period ended 10m {unscanned}, "
+        f"allowance without period 10m {stale_allowance}, past due 24h {past_due}, "
+        f"ended unpaid 24h {ended_unpaid}"
+    )
+    return AlertResult(level, summary)
+
+
 def wallet_negative_balance(session: Session, context: AlertContext) -> AlertResult:
     """Negative wallets (P2) merged with the reconciliation runs (design gate #474 v13 §2「告警」):
     an inconsistency in the runs under judgement is P1; never completed, stale or a clock anomaly
@@ -874,15 +1054,21 @@ def wallet_negative_balance(session: Session, context: AlertContext) -> AlertRes
     `; payments: review open <a>, event conflicts 24h <b>,
     oldest open event <c>s, unmatched or rejected 24h <d>, stale pending <e>,
     disputes or refunds 24h <f>, receipts missing 1h <g>, config <ok|missing>`，
-    没有时摘要与原来逐字相同。"""
+    没有时摘要与原来逐字相同。
+
+    订阅的判据与核对接在支付之后（设计闸门 #952 v9 §5「告警」「核对」，见 `_subscriptions`）：
+    有要报的时，摘要末尾再追加
+    `; subscriptions: allowance mismatch <a>, fee ledger mismatch <b>, renewal overdue 2h <c>,
+    period ended 10m <d>, allowance without period 10m <e>, past due 24h <f>,
+    ended unpaid 24h <g>`；没有时（包括没有任何订阅）同样逐字不变。"""
     negative = _negative_wallets(session)
     reconciliation = _reconciliation(session, context.now)
     parts = [negative, reconciliation]
     summary = f"{negative.summary}; {reconciliation.summary}"
-    payments = _payments(session, context.now)
-    if payments is not None:
-        parts.append(payments)
-        summary += payments.summary
+    for extra in (_payments(session, context.now), _subscriptions(session, context.now)):
+        if extra is not None:
+            parts.append(extra)
+            summary += extra.summary
     level = max((part.level for part in parts), key=_SEVERITY.__getitem__)
     return AlertResult(level, summary)
 
@@ -1176,6 +1362,10 @@ __all__ = [
     "STATEMENT_MISSING_WINDOW",
     "STATUS_WEBHOOK_FAILING_ATTEMPTS",
     "STATUS_WEBHOOK_SIGNING_ERRORS",
+    "SUBSCRIPTION_RECONCILE_WINDOW",
+    "SUBSCRIPTION_RENEWAL_OVERDUE_AFTER",
+    "SUBSCRIPTION_SCAN_STALE_AFTER",
+    "SUBSCRIPTION_STATUS_WINDOW",
     "USAGE_UNPRICED_MEMBERS",
     "AlertContext",
     "AlertLevel",

@@ -18157,7 +18157,7 @@ tasks:
     title: 订阅扫描的并发测试：续期、用量和两个扫描同时跑
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S7a 的并发证据，只加 MySQL 测试。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-316
     acceptance_criteria:
