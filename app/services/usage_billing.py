@@ -16,7 +16,7 @@ spec §7、§8、§25、§78、§80–§84、§110；REQ-INGEST-002；ADR-0003�
   —— 仍被某个处理事务持有行锁的事件不会被回收，只回收持有者已崩溃的孤儿。
 
 ⚠️ **锁顺序全局唯一**（设计 §2，`docs/database-schema.md`）：事件行（X）→ 供应商行（S）→
-`fx_rate_locks`（S）→ `pricing_rule_locks`（S）→ 钱包（X）→ 租户（X）。② 读租户是普通读
+`fx_rate_locks`（S）→ `pricing_rule_locks`（S）→ 钱包（X）→ 账期（X）→ 租户（X）。② 读租户是普通读
 （只用于 `CLOSED` 判断）。**三把共享锁都拿到之后**才取 `now_r` 并核对 `occurred_at ≤ now_r`
 （025 / T-B / T-C / T-D 共同依赖的契约）；模型未知时 `resolve_model` 拿不到供应商锁，FX 与规则锁
 照样先拿，⑤ 照样在它们之后。
@@ -26,6 +26,18 @@ spec §7、§8、§25、§78、§80–§84、§110；REQ-INGEST-002；ADR-0003�
 CHECK 要求 `AI_USAGE < 0`），事件照样 `PROCESSED`、快照齐全。`replayed` 记 WARNING 后照常
 `PROCESSED`（指向已有行）；`LedgerConflict` 判 `FAILED_FINAL`（`LEDGER_CONFLICT`），原账本行不动；
 `TenantClosed`（② 读到关户前的旧值、⑧ 锁内读到 `CLOSED`）判 `FAILED_FINAL`（`ACCOUNT_CLOSED`）。
+
+⚠️ **先扣项目额度，不够的部分再扣钱包**（设计闸门 #952 v9 §2.3，AIH-TASK-312）：只对 `PREPAID` 且
+计价额 C > 0 的事件。⑧ 先锁钱包，再按 `ends_at` 升序锁该项目 `usable_from ≤ occurred_at < ends_at`
+的账期，取第一个还有剩余的；**一个事件只用一个账期**，不够的部分从钱包扣，不拆到第二期。
+`covered = min(C, 剩余)`、`billable = C − covered`（`subscription_rules.split_cost`）。
+`billable > 0` 照上面调用 `post_transaction`（金额 −billable），失败时额度不动；
+`billable = 0` 不经过它，所以自己锁租户行核对 `CLOSED`。
+之后才增加 `allowance_used`、写 `warned_at` / `exhausted_at`；
+首次到 80% 且账期未结束时写 `ALLOWANCE_WARNING` 出站事件
+（一笔直接用完的不写，用完由扫描公布）。快照的 `billable_cost` 是钱包实际扣款，
+另写 `subscription_period_id` 与 `allowance_covered_amount`。
+不读、不锁、不改 `project_subscriptions`；内部计量与零计价事件的路径不变。
 
 ⚠️ 本模块的事务把 `innodb_lock_wait_timeout` 设为会话级 10 秒（MySQL）：发布方持排他锁时，
 计费等待超过 10 秒就回滚、按可重试记一次，不长时间占着 worker。
@@ -61,13 +73,18 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import session_scope
 from app.models.ai_catalog import QUANTITY_FIELD, TOKEN_FIELDS, PayloadShape
-from app.models.tenancy import AccountStatus, BillingMode, Tenant
+from app.models.notifications import NotificationType
+from app.models.subscriptions import SubscriptionPeriod
+from app.models.tenancy import AccountStatus, BillingMode, Project, Tenant
 from app.models.usage import ERROR_MESSAGE_LENGTH, UsageEvent, UsageEventStatus
 from app.models.wallet import ReferenceType, TransactionType
 from app.repositories import ai_catalog as catalog
 from app.repositories import fx_rates as rates
 from app.repositories import pricing_rules as rules
-from app.repositories.wallet import LedgerConflict, TenantClosed, post_transaction
+from app.repositories import subscriptions as subscription_repository
+from app.repositories import wallet as wallet_repository
+from app.repositories.wallet import LedgerConflict, TenantClosed, WalletNotFound, post_transaction
+from app.services import subscription_events
 from app.services.auth import utc_now
 from app.services.pricing_engine import (
     ChargeOverflow,
@@ -76,6 +93,12 @@ from app.services.pricing_engine import (
     ChargeStatus,
     price_resolved,
     resolve_charge_inputs,
+)
+from app.services.subscription_rules import (
+    AllowanceSplit,
+    allowance_marks,
+    remaining_allowance,
+    split_cost,
 )
 
 logger = logging.getLogger(__name__)
@@ -303,6 +326,60 @@ def _settle(
     _clear_claim(event)
 
 
+@dataclass(frozen=True)
+class _AllowanceUse:
+    """The one period an event draws on, and how its cost splits (design gate #952 v9 §2.3)."""
+
+    period: SubscriptionPeriod
+    split: AllowanceSplit
+
+
+def _first_with_allowance(periods: list[SubscriptionPeriod]) -> SubscriptionPeriod | None:
+    """The first period (`ends_at` ascending) that has allowance left; never more than one."""
+    for period in periods:
+        if period.allowance_used < period.allowance_granted:
+            return period
+    return None
+
+
+def _use_allowance(
+    session: Session,
+    event: UsageEvent,
+    tenant: Tenant,
+    use: _AllowanceUse,
+    balance: Decimal,
+    processed_at: dt.datetime,
+) -> None:
+    """Draw `covered` from the locked period: `allowance_used`, `warned_at`, `exhausted_at`.
+
+    首次到 80% 写 `warned_at`；账期未结束（`processed_at < ends_at`）且这一笔没有直接用完时才写
+    `ALLOWANCE_WARNING`（`balance` 是这笔扣款之后钱包锁内的余额）。用完只写 `exhausted_at`，
+    通知由扫描公布。
+    """
+    period = use.period
+    covered = use.split.covered
+    marks = allowance_marks(period.allowance_used, covered, period.allowance_granted)
+    period.allowance_used = period.allowance_used + covered
+    if marks.warned and period.warned_at is None:
+        period.warned_at = processed_at
+        if marks.warning_notice and processed_at < period.ends_at:
+            project = session.get(Project, event.project_id)
+            assert project is not None
+            subscription_events.add_subscription_changed(
+                session,
+                tenant=tenant,
+                project_public_id=project.public_id,
+                notice=NotificationType.ALLOWANCE_WARNING,
+                balance=balance,
+                # 用量处理不读订阅行：不改公布值，两个键都为空（§2.6）。
+                allowance_available=None,
+                status_version=None,
+                now=processed_at,
+            )
+    if marks.exhausted and period.exhausted_at is None:
+        period.exhausted_at = processed_at
+
+
 def _write_snapshot(
     event: UsageEvent,
     resolution: ChargeResolution,
@@ -310,8 +387,13 @@ def _write_snapshot(
     billing_mode: BillingMode,
     wallet_transaction_id: int | None,
     processed_at: dt.datetime,
+    allowance: _AllowanceUse | None = None,
 ) -> None:
-    """⑨: the §14 / §79 snapshot, stored values exactly as T-G returned them; PROCESSED."""
+    """⑨: the §14 / §79 snapshot, stored values exactly as T-G returned them; PROCESSED.
+
+    用了额度时（`allowance`）`billable_cost` 是钱包实际扣款 C − covered，另写账期与抵扣额；
+    没用额度的事件不碰这两列。
+    """
     assert resolution.model is not None and resolution.provider_price is not None
     assert resolution.pricing_rule is not None
     event.provider_id = resolution.model.provider_id
@@ -329,6 +411,11 @@ def _write_snapshot(
     if billing_mode is BillingMode.INTERNAL_METERED_ONLY:
         event.billable_cost = Decimal(0)
         event.reference_customer_price = charge.billable_cost
+    elif allowance is not None:
+        event.billable_cost = allowance.split.billable
+        event.reference_customer_price = None
+        event.subscription_period_id = allowance.period.id
+        event.allowance_covered_amount = allowance.split.covered
     else:
         event.billable_cost = charge.billable_cost
         event.reference_customer_price = None
@@ -402,48 +489,91 @@ def _process(session: Session, claim: Claim, clock: Clock) -> Outcome:
         _settle(event, UsageEventStatus.FAILED_FINAL, AMOUNT_OUT_OF_RANGE, resolution)
         return Outcome.FAILED_FINAL
 
-    # ⑧ 扣费：钱包（X）→ 租户（X）。跃迁、status_version、审计、outbox、低余额事件都在里面。
+    # ⑧ 扣费：钱包（X）→ 账期（X）→ 租户（X）。跃迁、status_version、审计、outbox、低余额事件都在
+    # `post_transaction` 里面；额度在它之后才改（设计闸门 #952 v9 §2.3）。
     processed_at = _seconds(now)
     wallet_transaction_id: int | None = None
+    allowance: _AllowanceUse | None = None
     if tenant.billing_mode is BillingMode.PREPAID and charge.billable_cost > 0:
-        try:
-            posted = post_transaction(
-                session,
-                tenant_id=event.tenant_id,
-                transaction_type=TransactionType.AI_USAGE,
-                amount=-charge.billable_cost,
-                reference_type=ReferenceType.USAGE_EVENT,
-                reference_id=event.event_id,
-                now=processed_at,
-            )
-        except LedgerConflict:
-            # 同一 event_id 已有金额不同的账本行：只可能是缺陷。原账本行不动，P1 告警。
-            logger.error(
-                "A usage event's ledger reference was already posted with another amount",
-                extra={**_context(event), "error_code": LEDGER_CONFLICT},
-            )
-            _settle(event, UsageEventStatus.FAILED_FINAL, LEDGER_CONFLICT, resolution)
-            return Outcome.FAILED_FINAL
-        except TenantClosed:
-            # ② 是普通读，可能读到关户提交前的旧值；⑧ 的租户锁内读到 CLOSED（设计闸门 #707
-            # v3 §2「契约一」）。与 ② 判出的结果相同：不入账，进人工复核。
+        # 钱包锁提前到读账期之前；`post_transaction` 再锁一次是同一把锁。
+        wallet = wallet_repository.lock_wallet(session, event.tenant_id)
+        if wallet is None:
+            raise WalletNotFound("WALLET_NOT_FOUND")
+        # 钱包锁内的余额；有新账本行时换成它的 `balance_after`。
+        balance = wallet.balance
+        periods = subscription_repository.lock_usable_periods(
+            session,
+            tenant_id=event.tenant_id,
+            project_id=event.project_id,
+            occurred_at=event.occurred_at,
+        )
+        period = _first_with_allowance(periods)
+        billable = charge.billable_cost
+        if period is not None:
+            remaining = remaining_allowance(period.allowance_granted, period.allowance_used)
+            allowance = _AllowanceUse(period, split_cost(charge.billable_cost, remaining))
+            billable = allowance.split.billable
+        if billable > 0:
+            # 先入账、后改额度：这里判失败时额度还没动。
+            try:
+                posted = post_transaction(
+                    session,
+                    tenant_id=event.tenant_id,
+                    transaction_type=TransactionType.AI_USAGE,
+                    amount=-billable,
+                    reference_type=ReferenceType.USAGE_EVENT,
+                    reference_id=event.event_id,
+                    now=processed_at,
+                )
+            except LedgerConflict:
+                # 同一 event_id 已有金额不同的账本行：只可能是缺陷。原账本行不动，P1 告警。
+                logger.error(
+                    "A usage event's ledger reference was already posted with another amount",
+                    extra={**_context(event), "error_code": LEDGER_CONFLICT},
+                )
+                _settle(event, UsageEventStatus.FAILED_FINAL, LEDGER_CONFLICT, resolution)
+                return Outcome.FAILED_FINAL
+            except TenantClosed:
+                # ② 是普通读，可能读到关户提交前的旧值；⑧ 的租户锁内读到 CLOSED（设计闸门 #707
+                # v3 §2「契约一」）。与 ② 判出的结果相同：不入账，进人工复核。
+                logger.info(
+                    "A usage event's tenant was closed before it could be posted",
+                    extra=_context(event),
+                )
+                _settle(event, UsageEventStatus.FAILED_FINAL, ACCOUNT_CLOSED, resolution)
+                return Outcome.FAILED_FINAL
+            if posted.replayed:
+                # 已有同额账本行：前一次提交了账本却没提交事件 —— 二者同事务，所以同样是缺陷信号。
+                logger.warning(
+                    "A usage event's ledger row already existed; linking it instead of posting",
+                    extra=_context(event),
+                )
+            else:
+                balance = posted.balance
+            wallet_transaction_id = posted.transaction.id
+        elif wallet_repository.lock_tenant(session, event.tenant_id).account_status is (
+            AccountStatus.CLOSED
+        ):
+            # 完全由额度抵扣：不经过 `post_transaction`，所以改额度之前自己在租户锁内核对关户，
+            # 结果与它相同：额度不动，进人工复核。
             logger.info(
-                "A usage event's tenant was closed before it could be posted",
+                "A usage event's tenant was closed before its allowance could be used",
                 extra=_context(event),
             )
             _settle(event, UsageEventStatus.FAILED_FINAL, ACCOUNT_CLOSED, resolution)
             return Outcome.FAILED_FINAL
-        if posted.replayed:
-            # 已有同额账本行：前一次提交了账本却没提交事件 —— 二者同事务，所以同样是缺陷信号。
-            logger.warning(
-                "A usage event's ledger row already existed; linking it instead of posting",
-                extra=_context(event),
-            )
-        wallet_transaction_id = posted.transaction.id
+        if allowance is not None:
+            _use_allowance(session, event, tenant, allowance, balance, processed_at)
 
     # ⑨ 快照、PROCESSED、processed_at、清认领。提交由调用方的 session_scope 做。
     _write_snapshot(
-        event, resolution, charge, tenant.billing_mode, wallet_transaction_id, processed_at
+        event,
+        resolution,
+        charge,
+        tenant.billing_mode,
+        wallet_transaction_id,
+        processed_at,
+        allowance,
     )
     return Outcome.PROCESSED
 

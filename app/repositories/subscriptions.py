@@ -8,14 +8,20 @@
 保证为假。
 
 读取一律带 `tenant_id`：别的租户的项目与不存在的一样，没有额度（INV-8）。
+
+**用量扣额度**（设计闸门 #952 v9 §2.3，AIH-TASK-312）：`lock_usable_periods` 是唯一的例外，按
+`ends_at` 升序 `FOR UPDATE` 读该项目可动用的账期。⚠️ 调用方必须已持有该租户的钱包锁（次序：钱包 →
+账期 → 租户）；它不读、不锁 `project_subscriptions`。
 """
 
 from __future__ import annotations
 
+import datetime as dt
+
 from sqlalchemy import ColumnElement, SQLColumnExpression, and_, select
 from sqlalchemy.orm import Session
 
-from app.models.subscriptions import ProjectSubscription
+from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod
 from app.models.tenancy import Project
 
 
@@ -56,4 +62,33 @@ def allowance_by_project(session: Session, tenant_id: int) -> dict[int, bool]:
     return {int(project_id): bool(available) for project_id, available in rows}
 
 
-__all__ = ["allowance_available", "allowance_by_project", "open_subscription_of"]
+def lock_usable_periods(
+    session: Session, *, tenant_id: int, project_id: int, occurred_at: dt.datetime
+) -> list[SubscriptionPeriod]:
+    """The project's periods with `usable_from ≤ occurred_at < ends_at`, by `ends_at`, locked.
+
+    最多两期（本期与已提前收费的下一期）。不看订阅的状态：上一期的用量晚到，订阅已转 `PAST_DUE`
+    或 `ENDED` 也照样用那一期剩下的额度（§2.2）。走索引 `(project_id, ends_at)`。
+    """
+    # ⚠️ `populate_existing=True`：锁拿到了，读到的也必须是库里的当前值。
+    statement = (
+        select(SubscriptionPeriod)
+        .where(
+            SubscriptionPeriod.project_id == project_id,
+            SubscriptionPeriod.tenant_id == tenant_id,
+            SubscriptionPeriod.ends_at > occurred_at,
+            SubscriptionPeriod.usable_from <= occurred_at,
+        )
+        .order_by(SubscriptionPeriod.ends_at, SubscriptionPeriod.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return list(session.execute(statement).scalars().all())
+
+
+__all__ = [
+    "allowance_available",
+    "allowance_by_project",
+    "lock_usable_periods",
+    "open_subscription_of",
+]
