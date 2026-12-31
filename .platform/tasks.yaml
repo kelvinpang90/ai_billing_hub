@@ -18432,7 +18432,7 @@ tasks:
     title: 管理端订阅接口：开通、改条款、取消、撤回和查看
     purpose: >-
       按 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9），S10b：接口合并并部署后，管理员就能开通订阅，所以排在最后。
-    status: ready
+    status: done
     depends_on:
       - AIH-TASK-305
       - AIH-TASK-306
