@@ -4104,8 +4104,9 @@ SQL
 - 日志：每一轮有动作或有失败时，worker 记一行 INFO `Subscription scan finished`（各跃迁的数量、`skipped`、`failed`）；
   一份订阅失败记一行 ERROR `Subscription scan failed`，只带订阅编号 `subscription_id` 与异常类型 `error_type`，
   **不带金额与异常文本**。同一个编号每分钟都出现，就是它卡住了。
-- 任务在不在跑：`docker compose exec celery-worker celery -A app.worker inspect stats | grep subscriptions.sweep`；
-  beat 本身的判断见[「celery-beat 停止调度」](#celery-beat-停止调度)。
+- 任务有没有注册：`docker compose exec celery-worker celery -A app.worker inspect registered | grep subscriptions.sweep`；
+  这只说明 worker 认得它，不说明它在跑。在不在跑看上面的日志与 beat 日志里每分钟一次的
+  `Scheduler: Sending due task subscription-sweep (app.tasks.subscriptions.sweep)`；beat 本身的判断见[「celery-beat 停止调度」](#celery-beat-停止调度)。
 
 ### 影响什么
 

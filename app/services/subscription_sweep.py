@@ -54,7 +54,6 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import session_scope
-from app.models.auth import AuditAction
 from app.models.notifications import NotificationType
 from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
 from app.models.tenancy import AccountStatus, BillingMode, IntegrationStatus, Project, Tenant
@@ -62,7 +61,6 @@ from app.models.wallet import Wallet
 from app.repositories import subscriptions as subscription_repository
 from app.repositories.wallet import lock_tenant, lock_wallet
 from app.services import subscription_events
-from app.services.auth import record_audit
 from app.services.subscription_rules import (
     PeriodSnapshot,
     ScanAction,
@@ -72,14 +70,12 @@ from app.services.subscription_rules import (
     whole_second,
 )
 from app.services.subscriptions import (
-    ENTITY_SUBSCRIPTION,
-    SYSTEM_ACTOR_ROLE,
-    SYSTEM_CONTEXT,
     Clock,
     charge_period,
     lock_project_shared,
     publish_allowance,
     read_committed,
+    record_status_audit,
 )
 
 logger = logging.getLogger(__name__)
@@ -359,18 +355,12 @@ def _status_audit(
     session: Session, locked: _Locked, before: dict[str, object], after: dict[str, object]
 ) -> None:
     """`SUBSCRIPTION_STATUS_CHANGED` with no actor and no reason (§2.5: written by the scan)."""
-    record_audit(
+    record_status_audit(
         session,
-        action=AuditAction.SUBSCRIPTION_STATUS_CHANGED,
-        context=SYSTEM_CONTEXT,
+        subscription_public_id=locked.subscription.public_id,
+        before=before,
+        after=after,
         now=locked.now,
-        actor=None,
-        actor_role=SYSTEM_ACTOR_ROLE,
-        entity_type=ENTITY_SUBSCRIPTION,
-        entity_id=locked.subscription.public_id,
-        before_state=before,
-        after_state=after,
-        reason=None,
     )
 
 

@@ -1106,6 +1106,30 @@ def _end_past_due(
     session.flush()
 
 
+def record_status_audit(
+    session: Session,
+    *,
+    subscription_public_id: str,
+    before: dict[str, object],
+    after: dict[str, object],
+    now: dt.datetime,
+) -> None:
+    """`SUBSCRIPTION_STATUS_CHANGED` with no actor and no reason (§2.5: written by the scan)."""
+    record_audit(
+        session,
+        action=AuditAction.SUBSCRIPTION_STATUS_CHANGED,
+        context=SYSTEM_CONTEXT,
+        now=now,
+        actor=None,
+        actor_role=SYSTEM_ACTOR_ROLE,
+        entity_type=ENTITY_SUBSCRIPTION,
+        entity_id=subscription_public_id,
+        before_state=before,
+        after_state=after,
+        reason=None,
+    )
+
+
 def _iso(moment: dt.datetime) -> str:
     """A naive UTC moment to the second, as the audit states write it."""
     return moment.replace(microsecond=0).isoformat()
@@ -1132,6 +1156,7 @@ __all__ = [
     "open_subscription",
     "publish_allowance",
     "read_committed",
+    "record_status_audit",
     "request_fingerprint",
     "subscription_view",
     "withdraw_cancel",
