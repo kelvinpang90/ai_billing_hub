@@ -407,6 +407,16 @@ def test_admin_actions_outrank_the_balance() -> None:
     assert result == (BLOCK, ReasonCode.ACCOUNT_DISABLED)
 
 
+@pytest.mark.parametrize(("account", "billing", "mode", "integration"), ALL_COMBINATIONS)
+def test_an_allowance_lifts_only_the_balance_block(account, billing, mode, integration) -> None:
+    """设计闸门 #952 v9 §2.4：有额度只放行余额不足，管理员的停用与原因码不变。"""
+    expected = _expected(account, billing, mode, integration)
+    if expected == (BLOCK, ReasonCode.BALANCE_NOT_POSITIVE):
+        expected = (ALLOW, None)
+    result = compose_effective_status(account, billing, mode, integration, allowance_available=True)
+    assert result == expected
+
+
 def test_the_values_are_the_wire_strings() -> None:
     assert {member.value for member in EffectiveStatus} == {"ALLOW_AI", "BLOCK_AI"}
     assert {member.value for member in ReasonCode} == {

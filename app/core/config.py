@@ -424,7 +424,9 @@ class Settings(BaseSettings):
     # 请求体上限，默认与上限都是 30 MB（§2.5；Anthropic 自己的上限是 32 MB）。
     ai_standard_max_request_bytes: int = Field(default=31_457_280, gt=0, le=31_457_280)
     # `max_tokens` 上限，与现有接口的 `ai_max_output_tokens` 分开（§2.2）。
-    ai_standard_max_output_tokens: int = Field(default=8_192, gt=0)
+    # 设计 v7 写的是 8192；Kelvin 2026-12-30 同意调到 16000（一页很密的菜单照片会被 8192 截断）。
+    # 只拦请求，不参与余额判断；扣费按供应商报回的实际用量。
+    ai_standard_max_output_tokens: int = Field(default=16_000, gt=0)
     # `Content-Length` 超过它的算大请求；不得大于请求体上限（`_ai_standard_limits_fit`）。
     ai_standard_large_request_bytes: int = Field(default=1_048_576, gt=0)
     # 每个进程同时处理的大请求个数，与等名额的秒数（§2.6 的预算 ≤ 5 秒）。

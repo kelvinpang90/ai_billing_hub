@@ -17698,10 +17698,10 @@ tasks:
       - AIH-TASK-304
     acceptance_criteria:
       - '实现与 docs/design/SUBSCRIPTION-BILLING.md（设计闸门 #952 已批准 v9）逐条一致，本任务对应 §2.4（AI 请求路径与租户级显示除外）、§2.6 里租户级事件不读订阅的规则；设计与本契约冲突时以设计文件为准，发现设计本身有问题时停下并在 PR 里说明，不自行改设计'
-      - 'app/models/tenancy.py 的 compose_effective_status 加必填的关键字参数 allowance_available，只在余额那一步起作用，前面的次序不变；ai_service_enabled 同样加必填参数，不设默认值'
+      - 'app/models/tenancy.py 的 compose_effective_status 的关键字参数 allowance_available 已由前置改动加好（带过渡用的默认值），本任务去掉默认值、改成必填，判定不变，只在余额那一步起作用；ai_service_enabled 同样加必填参数，不设默认值'
       - '新增 app/repositories/subscriptions.py：按租户与项目读该项目未结束订阅的 allowance_available（没有就是 False），以及按租户一次读出各项目的值；只做普通读'
       - '按项目的调用处读真实值：app/api/integration_usage.py、app/services/project_integration.py（在租户锁内读）、app/services/status_delivery.py（与现有查询同一条语句或同一个事务取，发出的正文与它带的 status_version 对应）'
-      - '租户级出站事件（app/repositories/wallet.py、account_status.py、internal_billing.py）一律传 False，并注释字段含义；app/ai_api/access.py 与 app/schemas/ 下两处显示本任务先传 False，注释写明分别由 AIH-TASK-310、321 接上'
+      - '租户级出站事件（app/repositories/wallet.py、account_status.py、internal_billing.py）一律传 False，并注释字段含义；app/schemas/ 下两处显示本任务先传 False，注释写明由 AIH-TASK-321 接上；app/ai_api/access.py 已在前置改动里传 False，本任务不改它（CI 不许 AI 模块与计费路径进同一个 PR）'
       - '测试：公式的真值表补一维（账户停用、待激活、已关闭、项目停用时有额度也拦截；余额不足但有额度时放行）；effective-status 与状态 webhook 在余额为 0 且有额度时为 ALLOW_AI；没有订阅时全部现有用例不改断言即通过。后端测试照 CLAUDE.md「写后端测试的约定」：需要真 MySQL 的场景在 BILLING_TEST_DATABASE_URL 未设置时 skip、CI 必跑；共用 fixture 在 conftest 注册；等锁用 performance_schema.data_lock_waits 判断；时间一律注入，不用固定 sleep'
       - 'docs/api.md 写有额度时 billing_status 可能是 SUSPENDED 而 effective_status 仍是 ALLOW_AI'
       - '只改本任务 allowed_change_paths 里的文件；公式加必填参数会同时影响全部调用处，所以路径超过 12 个，多数只改一行；不装依赖；不对任何数据库执行迁移；不连生产；不改 .platform/ 与 .github/；复选框只允许 [ ] / [x]；不改 planning-v1 块；allowed_commands 里的检查全部零退出，skipped 如实报告且不算 passed；后端用例本机跑不了时如实写明、以 CI 为准；以 Draft PR 交付，不合并、不直推。PR 正文的「设计闸门」写 #952'
@@ -17714,7 +17714,6 @@ tasks:
       - app/services/account_status.py
       - app/services/internal_billing.py
       - app/repositories/wallet.py
-      - app/ai_api/access.py
       - app/schemas/customers.py
       - app/schemas/customer_wallet.py
       - tests/backend/test_subscription_effective_status.py

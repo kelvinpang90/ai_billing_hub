@@ -76,12 +76,12 @@ AI_STANDARD_FIELDS = (
 )
 
 
-def test_the_ai_standard_settings_default_to_the_approved_design_values() -> None:
+def test_the_ai_standard_settings_default_to_the_approved_values() -> None:
     settings = Settings()
 
     assert tuple(getattr(settings, field) for field in AI_STANDARD_FIELDS) == (
         31_457_280,
-        8_192,
+        16_000,
         1_048_576,
         2,
         5.0,

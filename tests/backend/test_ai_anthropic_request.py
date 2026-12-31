@@ -21,7 +21,7 @@ from app.ai_api.client_rules import CONVERSATION_ID_PATTERN
 from app.ai_api.messages import FEATURE_PATTERN
 from app.schemas.usage_ingest import REQUEST_ID_PATTERN
 
-LIMIT = 8192
+LIMIT = 16_000
 MODEL = "claude-haiku-5-5"
 SENTINEL = "SENTINEL-7f3a91"
 PNG = "iVBORw0KGgo="

@@ -176,7 +176,7 @@ AI 模块合并后才可签发 AI 密钥；在此之前必须先在宿主机创�
 | `BILLING_AI_PENDING_ALERT_SECONDS` | `900` |
 | `BILLING_AI_HELD_BUFFER_MAX` / `BILLING_AI_HELD_RETRY_SECONDS` | `1000` / `30` |
 | `BILLING_AI_STANDARD_MAX_REQUEST_BYTES` | `31457280`（30 MiB，也是允许的最大值；与 `deploy/nginx/billing.conf` 里 `/anthropic/v1/messages` 的 `client_max_body_size 30m` 相同） |
-| `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS` | `8192` |
+| `BILLING_AI_STANDARD_MAX_OUTPUT_TOKENS` | `16000`（设计 v7 写的是 8192，Kelvin 2026-12-30 同意调高；不参与余额判断，也不改变时限） |
 | `BILLING_AI_STANDARD_LARGE_REQUEST_BYTES` | `1048576`（`Content-Length` 超过它算大请求；不得大于上面的请求体上限，否则进程起不来） |
 | `BILLING_AI_STANDARD_LARGE_REQUEST_SLOTS` / `BILLING_AI_STANDARD_LARGE_REQUEST_WAIT_SECONDS` | `2` / `5.0`（每个进程同时处理的大请求个数与等名额的秒数；秒数最大 5） |
 

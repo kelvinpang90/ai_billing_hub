@@ -80,6 +80,9 @@ def _authenticate_in(session: Session, *, client_id: str, token: str) -> Princip
         tenant.billing_status,
         tenant.billing_mode,
         project.integration_status,
+        # 先按「没有额度」判定：余额条件不满足时多读一次订阅行由 AIH-TASK-310 接上
+        # （设计闸门 #952 v9 §2.4）。
+        allowance_available=False,
     )
     if effective is EffectiveStatus.BLOCK_AI:
         raise ServiceBlocked
