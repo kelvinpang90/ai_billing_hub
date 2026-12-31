@@ -2,7 +2,7 @@
 
 > spec §136 要求 runbook 覆盖 18 个故障场景。**这份文件按场景逐个补，不预留空条目** ——
 > 空标题会让人以为「已经有预案了」。
-> 最后更新：2026-12-30
+> 最后更新：2026-12-31
 
 ---
 
@@ -4070,6 +4070,88 @@ SQL
 - **不要在授权多出时顺手多 GRANT 或改成整库 ALL**：核对要求恰好四项 DML，多出的只按列出的差异逐项 REVOKE
 - **不要手敲或 echo 任何数据库口令**，不要把它们写进命令行参数；不要把 `.env` 贴进工单、聊天或截图
 - **不要把迁移账号或 root 的口令放进任何常驻服务的环境变量**：拆分防的就是常驻进程失守
+
+---
+
+## 订阅扫描停止
+
+**首次编写：2026-12-31（AIH-TASK-316）。依据：设计闸门 #952 v9（[docs/design/SUBSCRIPTION-BILLING.md](design/SUBSCRIPTION-BILLING.md)）
+§2.4、§4「扫描的步骤」、§5。**
+
+订阅的续期、转欠费（`PAST_DUE`）、结束（`ENDED`）与「本项目有没有额度」的公布，全部由 Beat 每 60 秒一次的
+`app.tasks.subscriptions.sweep`（条目 `subscription-sweep`，`expires` 54 秒）完成，逻辑在
+`app/services/subscription_sweep.py`。任务不带内容，每一轮扫库里全部未结束的订阅，所以停多久都不丢工作（INV-14）。
+续期提前 24 小时（`next_charge_at = current_ends_at − 24 小时`）：扫描停了不到 24 小时，客户感觉不到。
+
+### 怎么发现
+
+- 告警由后续任务（S7b，并入 `wallet_negative_balance` 维度）交付。在那之前，以及告警响了之后，用下面两条只读查询确认
+  （只看数量，不导出客户与金额）：
+
+  ```sql
+  -- ACTIVE 的订阅已过账期结束 10 分钟还没有续、没有转欠费，也没有结束：扫描停了
+  SELECT COUNT(*) FROM project_subscriptions
+  WHERE status = 'ACTIVE' AND current_ends_at < UTC_TIMESTAMP() - INTERVAL 10 MINUTE;
+
+  -- 已过收费时刻 2 小时还没续、也不是钱不够（含账户或项目已停用的，这些不收费、属正常）
+  SELECT COUNT(*) FROM project_subscriptions
+  WHERE status = 'ACTIVE' AND cancel_at_period_end = 0
+    AND next_charge_at < UTC_TIMESTAMP() - INTERVAL 2 HOUR
+    AND (shortfall_sequence IS NULL OR shortfall_sequence <> last_sequence + 1);
+  ```
+
+- 第一条大于 0 就是扫描没在跑，或每一轮都在同一份订阅上失败。
+- 日志：每一轮有动作或有失败时，worker 记一行 INFO `Subscription scan finished`（各跃迁的数量、`skipped`、`failed`）；
+  一份订阅失败记一行 ERROR `Subscription scan failed`，只带订阅编号 `subscription_id` 与异常类型 `error_type`，
+  **不带金额与异常文本**。同一个编号每分钟都出现，就是它卡住了。
+- 任务在不在跑：`docker compose exec celery-worker celery -A app.worker inspect stats | grep subscriptions.sweep`；
+  beat 本身的判断见[「celery-beat 停止调度」](#celery-beat-停止调度)。
+
+### 影响什么
+
+- **AI 放行不受影响**：放行只读已公布的 `allowance_available`，扫描停了它保持上一次的值，在用的客户不会被误停（INV-1）。
+- **不续期、不收月费**：账期结束后仍按已公布的「有额度」放行，期间的用量照常处理：账期已过的部分从钱包扣，钱包可以变负。
+- **额度用完后不会公布「无额度」**：多放行的用量从钱包扣（设计 §2.4 接受的延迟，只是变长了）。
+- **钱不够续期、欠费、结束的通知都不会写出**；欠费满 30 天的订阅不会结束。
+- 管理员的开通、改条款、取消、撤回照常可用（它们不经过扫描）；取消欠费的订阅当场生效。
+
+### 立刻做什么
+
+1. 按[「celery-beat 停止调度」](#celery-beat-停止调度)、[「Redis / Celery broker 不可用」](#redis--celery-broker-不可用)、
+   [「MySQL 不可用」](#mysql-不可用)判断是哪一层停了，按那一节恢复。
+2. 如果 beat 与 worker 都正常、只是 ERROR `Subscription scan failed` 每分钟重复出现：记下 `subscription_id` 与
+   `error_type`，开工单交开发排查。其他订阅不受这一份影响，照常续期。
+3. 需要立刻补跑一轮时（不必等下一个 60 秒）：
+
+   ```bash
+   docker compose exec celery-worker python -c "from app.tasks.subscriptions import sweep; print(sweep())"
+   ```
+
+   打印的是这一轮续期、恢复、记欠费、转欠费、结束的份数之和。与 Beat 的那一轮重叠也安全：每份订阅先
+   `SELECT … FOR UPDATE SKIP LOCKED`、锁内重读再判定，续期另有 `(subscription_id, sequence)` 与账本来源两个唯一约束。
+
+### 恢复
+
+恢复后的第一轮自动收口，**不需要人工改数据**。每份订阅按「结束 → 收费 → 转欠费 → 不变」只走一条（设计 §4）：
+
+- 已取消且账期已结束：`ENDED`，不收费。
+- 钱够：直接续，**不经过 `PAST_DUE`，也没有欠费通知**。新一期从旧账期结束时刻接着算；那一期若也已整期过去，就不补收，
+  从此刻起算一期并重置起点（只收一期）。停机期间已处理的用量照旧从钱包扣，不重算。
+- 钱不够，或账户、项目已停用，或客户是内部计量：`PAST_DUE`，`past_due_at` 是恢复后这一刻，30 天从它算起。
+- `PAST_DUE` 已满 30 天：`ENDED`，不收费（哪怕此时钱已够）。
+
+确认：「怎么发现」的第一条查询回到 0；`Subscription scan finished` 的 `failed` 为 0。
+
+### 绝不能做什么
+
+- **不要直接改 `project_subscriptions` 的 `status`、`allowance_available`、`next_charge_at`，也不要手工插入账期**：
+  公布值的每次变化必须与 `status_version`、变化历史、审计、出站事件同一事务，直接改库会让通知判定与放行对不上。
+  CHECK 也不许欠费或已结束的订阅「有额度」。
+- **不要为「停机期间多从钱包扣的钱」或「没收的月费」手工调账**：恢复后的扫描按上面的规则收口，调账会重复。
+  确实要更正时，先按恢复后的结果核对，再按[「钱包核对发现不一致」](#钱包核对发现不一致wallet_negative_balance-告警-p1)
+  与手工调账的流程走。
+- **不要为了「让它快点续」把 `next_charge_at` 改早**：会提前收客户的月费。
+- **不要删除账期或变化历史**：触发器会拒绝；它们是财务记录。
 
 ---
 

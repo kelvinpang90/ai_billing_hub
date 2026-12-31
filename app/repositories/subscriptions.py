@@ -23,6 +23,10 @@
 `lock_unexpired_periods` 是第三把；`has_subscription` 是普通读，
 只用来在没有未结束的订阅时分出 409 `SUBSCRIPTION_ENDED` 与 404。
 
+**扫描**（设计闸门 #952 v9 §4「扫描的步骤」，AIH-TASK-316）：`sweep_candidates` 是第 1 步的普通读，
+在单独的事务里做完就关闭；`lock_subscription_skip_locked` 是每份订阅事务的第一句（`SKIP LOCKED`），
+之后与改条款同一条次序：钱包 → `lock_unexpired_periods` → 租户 → 项目。
+
 **关户与开通内部计量**（设计闸门 #952 v9 §2.6、§4，AIH-TASK-315）：`count_open_subscriptions`
 与 `tenant_has_subscription` 按租户读，都是普通读。⚠️ 调用方必须已持有该租户的钱包锁与租户锁，
 且本事务在拿到这两把锁之前没有做过普通读（REPEATABLE READ 的快照在第一次普通读时建立）：订阅的
@@ -33,7 +37,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import ColumnElement, SQLColumnExpression, and_, func, select
+from sqlalchemy import ColumnElement, SQLColumnExpression, and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.subscriptions import ProjectSubscription, SubscriptionPeriod, SubscriptionStatus
@@ -181,6 +185,43 @@ def lock_unexpired_periods(
     return list(session.execute(statement).scalars().all())
 
 
+def sweep_candidates(session: Session, now: dt.datetime) -> list[tuple[int, str]]:
+    """`(id, public_id)` of every subscription not `ENDED`, in the scan's order. A plain read.
+
+    设计闸门 #952 v9 §4「扫描的步骤」第 1 步（AIH-TASK-316）：先是已到收费或结束时刻的
+    （`next_charge_at ≤ now`、`current_ends_at ≤ now`，以及 `PAST_DUE`：它随时可能恢复或满 30 天），
+    再是其余的，各按 `id` 升序。不设上限。结果只当线索：每份在自己的事务里加锁重读。
+    """
+    due = or_(
+        ProjectSubscription.status == SubscriptionStatus.PAST_DUE,
+        ProjectSubscription.next_charge_at <= now,
+        ProjectSubscription.current_ends_at <= now,
+    )
+    statement = (
+        select(ProjectSubscription.id, ProjectSubscription.public_id)
+        .where(ProjectSubscription.status != SubscriptionStatus.ENDED)
+        .order_by(case((due, 0), else_=1), ProjectSubscription.id)
+    )
+    return [(int(row.id), str(row.public_id)) for row in session.execute(statement)]
+
+
+def lock_subscription_skip_locked(
+    session: Session, subscription_id: int
+) -> ProjectSubscription | None:
+    """`SELECT … FOR UPDATE SKIP LOCKED` one subscription by id, refreshed.
+
+    别的事务正持有这一行时立即返回 `None`（扫描跳过它，下一轮再来）。不看状态：已 `ENDED` 的也照样
+    返回，由调用方判断。SQLite 没有行锁，照常读出。
+    """
+    statement = (
+        select(ProjectSubscription)
+        .where(ProjectSubscription.id == subscription_id)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    return session.execute(statement).scalar_one_or_none()
+
+
 def lock_usable_periods(
     session: Session, *, tenant_id: int, project_id: int, occurred_at: dt.datetime
 ) -> list[SubscriptionPeriod]:
@@ -213,8 +254,10 @@ __all__ = [
     "get_open_subscription",
     "has_subscription",
     "lock_open_subscription",
+    "lock_subscription_skip_locked",
     "lock_unexpired_periods",
     "lock_usable_periods",
     "open_subscription_of",
+    "sweep_candidates",
     "tenant_has_subscription",
 ]
